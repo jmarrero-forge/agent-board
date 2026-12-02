@@ -19624,6 +19624,13 @@ fn publication_memo_preserves_legacy_hold_scope() {
         hold_scope(&config(settings.clone()), "response-scope"),
         "69af4673b43156d69ed74a586da35dfab1318147bb8cdc9d58562dd54bba95fc"
     );
+    // generatedBy only signs what the pass writes, so it rekeys nothing.
+    let mut signed = settings.clone();
+    signed["generatedBy"] = json!("Generated-by: \", generated_by: Footer(\"x\")");
+    assert_eq!(
+        hold_scope(&config(signed), "response-scope"),
+        "69af4673b43156d69ed74a586da35dfab1318147bb8cdc9d58562dd54bba95fc"
+    );
     settings["holds"] =
         json!({"repository": "cgwalters-forge/tracker", "issue": 1, "needsYou": true});
     for memo in [None, Some(false), Some(true)] {

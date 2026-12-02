@@ -5094,11 +5094,14 @@ async fn run_pass<C: Rest + Transport + crate::github::GraphQl + Broker>(
 fn hold_scope(config: &Config, response_scope: &str) -> String {
     // The v1 format predates the separation of publication-only settings and
     // diagnostics; HoldsAt and features::Off preserve their legacy inputs.
+    // generatedBy only signs what the pass writes, so it is left out the
+    // same way. Debug escapes quotes inside strings, so no other field's
+    // text can hold this exact field.
+    let generated_by = format!(", generated_by: {:?}", config.generated_by);
+    let config = format!("{config:?}").replacen(&generated_by, "", 1);
     format!(
         "{:x}",
-        Sha256::digest(format!(
-            "agent-board/holds/v1\0{response_scope}\0{config:?}"
-        ))
+        Sha256::digest(format!("agent-board/holds/v1\0{response_scope}\0{config}"))
     )
 }
 
