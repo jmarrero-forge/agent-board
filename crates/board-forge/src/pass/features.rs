@@ -1,26 +1,62 @@
-//! Diagnostic-only catalog. See docs/pass.md#supported-features-left-off.
+//! Diagnostic-only catalog. See docs/pass/features-left-off.md#supported-features-left-off.
 use super::*;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct Off {
+    legacy: Names,
+    display_only: Names,
+}
+
+#[derive(Default)]
+struct Names {
     unconfigured: BTreeSet<String>,
     disabled: BTreeSet<String>,
 }
 
+// Keep the original holds/v1 hash input. New diagnostic names are classified
+// for display only, not folded into the scope of saved scheduling decisions.
+impl std::fmt::Debug for Off {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Off")
+            .field("unconfigured", &self.legacy.unconfigured)
+            .field("disabled", &self.legacy.disabled)
+            .finish()
+    }
+}
+
 impl Off {
     pub(super) fn summary(&self) -> String {
-        let names = |set: &BTreeSet<String>| {
-            if set.is_empty() {
+        let names = |legacy: &BTreeSet<String>, display: &BTreeSet<String>| {
+            if legacy.is_empty() && display.is_empty() {
                 "none".to_owned()
             } else {
-                set.iter().cloned().collect::<Vec<_>>().join(", ")
+                legacy
+                    .union(display)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         };
         format!(
             "features off: unconfigured [{}]; disabled [{}]",
-            names(&self.unconfigured),
-            names(&self.disabled)
+            names(&self.legacy.unconfigured, &self.display_only.unconfigured),
+            names(&self.legacy.disabled, &self.display_only.disabled)
         )
+    }
+}
+
+impl Names {
+    fn classify(&mut self, source: &Value, name: String, activation: Activation) {
+        let pointer = format!("/{}", name.replace('.', "/"));
+        match source.pointer(&pointer) {
+            None | Some(Value::Null) => {
+                self.unconfigured.insert(name);
+            }
+            Some(value) if !activation.enabled(value) => {
+                self.disabled.insert(name);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -51,27 +87,33 @@ impl Activation {
 
 pub(super) fn classify(source: &Value) -> Result<Off> {
     use Activation::*;
-    // Only implemented features, not required identities, destinations, pool
-    // preferences, paths, ordinary caps, or tuning with working defaults.
+    // Legacy holds/v1 names. Add new diagnostics to display_only below.
     let mut catalog = BTreeMap::new();
     for name in [
         "notifications",
         "issueIntake",
+        "shuffleWalk",
         "reserveScheduling",
         "poolHeadroom",
+        "publicState",
         "skipActiveWork",
         "idleReplan",
         "existingChildPlans",
         "researchPlans",
         "fixPlans",
         "sessionPlans",
+        "stackHeld",
+        "ciRepair",
         "triageClose",
         "replanInvalid",
+        "replanClosedTarget",
         "operatorQuestionsOnly",
         "reserveOperator",
         "assignHolds",
         "readFreeHolds",
+        "scheduleRestReads",
         "leanReads",
+        "reuseGraphqlItems",
         "bodyPlans",
         "leases",
         "reruns",
@@ -89,6 +131,7 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
         "epics.inWorkRepositories",
         "sessions.apply",
         "promote.onApproval",
+        "promote.followUpstream",
         "revisit.repairQuestions",
     ] {
         catalog.insert(name.to_owned(), Bool);
@@ -96,6 +139,8 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
     for name in [
         "authored",
         "openPrCap",
+        "overlapRecoveryHours",
+        "intakeLookbackDays",
         "triageFollowUpDays",
         "triageReplans",
         "replanAfterDays",
@@ -104,7 +149,7 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
     ] {
         catalog.insert(name.to_owned(), Positive);
     }
-    for name in ["mix", "follow"] {
+    for name in ["mix", "follow", "promote.botAuthorEmails"] {
         catalog.insert(name.to_owned(), Nonempty);
     }
     for name in [
@@ -150,7 +195,10 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
     for (name, activation) in [
         ("pr.rebaseRounds", Positive),
         ("pr.staleDays", Positive),
+        ("pr.stalledHeadReports", Positive),
+        ("pr.stalledHeadDiagnoses", Positive),
         ("pr.mergeQueue", Present),
+        ("pr.reviewTurn", Present),
         ("pr.reviewPools", Nonempty),
         ("pr.reviewDispatchRepositories", Nonempty),
         ("pr.maintainers", Nonempty),
@@ -183,16 +231,11 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
         if (forgejo && !FORGEJO.contains(&name.as_str())) || (!forgejo && name == "forgejoIntake") {
             continue;
         }
-        let pointer = format!("/{}", name.replace('.', "/"));
-        match source.pointer(&pointer) {
-            None | Some(Value::Null) => {
-                off.unconfigured.insert(name);
-            }
-            Some(value) if !activation.enabled(value) => {
-                off.disabled.insert(name);
-            }
-            _ => {}
-        }
+        off.legacy.classify(source, name, activation);
+    }
+    if !forgejo {
+        off.display_only
+            .classify(source, "holds.memoEpicActivity".to_owned(), Bool);
     }
     Ok(off)
 }
@@ -210,13 +253,34 @@ mod tests {
         ] {
             assert_eq!(Activation::Triage.enabled(&value), enabled);
         }
-        let github = classify(&json!({})).unwrap();
+        let github = classify(&json!({})).unwrap().legacy;
         assert!(github.unconfigured.contains("openPrCap"));
+        assert!(github.unconfigured.contains("reuseGraphqlItems"));
         assert!(github.unconfigured.contains("pr.agentRecovery"));
+        assert!(github.unconfigured.contains("pr.reviewTurn"));
+        let configured = classify(&json!({"pr": {"reviewTurn": {}}})).unwrap().legacy;
+        assert!(!configured.unconfigured.contains("pr.reviewTurn"));
+        assert!(!configured.disabled.contains("pr.reviewTurn"));
+        assert!(github.unconfigured.contains("promote.botAuthorEmails"));
+        for (emails, disabled) in [
+            (json!([]), true),
+            (json!(["former@example.invalid"]), false),
+        ] {
+            let github = classify(&json!({"promote": {"botAuthorEmails": emails}}))
+                .unwrap()
+                .legacy;
+            assert!(!github.unconfigured.contains("promote.botAuthorEmails"));
+            assert_eq!(
+                github.disabled.contains("promote.botAuthorEmails"),
+                disabled
+            );
+        }
         assert!(!github.unconfigured.contains("pr.quietWaits"));
         assert!(!github.unconfigured.contains("pr.fixRounds"));
         assert!(!github.unconfigured.contains("forgejoIntake"));
-        let forgejo = classify(&json!({"board": {"forge": "forgejo"}})).unwrap();
+        let forgejo = classify(&json!({"board": {"forge": "forgejo"}}))
+            .unwrap()
+            .legacy;
         assert!(forgejo.unconfigured.contains("forgejoIntake"));
         assert!(forgejo.unconfigured.contains("triage"));
         assert!(!forgejo.unconfigured.iter().any(|n| n.starts_with("pr.")));
@@ -242,10 +306,11 @@ mod tests {
         assert!(
             classify(&json!({"openPrCap": null}))
                 .unwrap()
+                .legacy
                 .unconfigured
                 .contains("openPrCap")
         );
-        let on = classify(&json!({"triage": {}, "overlap": {}, "mix": {"variant": {}}, "pr": {"agentRecovery": true}})).unwrap();
+        let on = classify(&json!({"triage": {}, "overlap": {}, "mix": {"variant": {}}, "pr": {"agentRecovery": true}})).unwrap().legacy;
         for name in ["triage", "overlap", "mix", "pr.agentRecovery"] {
             assert!(!on.unconfigured.contains(name) && !on.disabled.contains(name));
         }

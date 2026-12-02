@@ -9,6 +9,20 @@ pub(crate) const OPEN_LIMIT: usize = PAGES * 100;
 pub(crate) const OLDER_LIMIT: usize = 100;
 pub(crate) const FILE_LIMIT: usize = 3000;
 
+/// Refuses an `openPrCap` outside 1 to [`CAP_LIMIT`], in the pass's and the
+/// standalone poll's config alike.
+pub(crate) fn check_cap(cap: usize) -> Result<()> {
+    ensure!(
+        (1..=CAP_LIMIT).contains(&cap),
+        "openPrCap must be 1 to {CAP_LIMIT}"
+    );
+    Ok(())
+}
+
+pub(crate) fn cap_for(cap: Option<usize>, exempt: &BTreeSet<String>, repo: &str) -> Option<usize> {
+    cap.filter(|_| exempt.is_empty() || !exempt.contains(&repo.to_ascii_lowercase()))
+}
+
 fn count(client: &impl Rest, repo: &str, bot: &str) -> Result<usize> {
     let prefix = format!("{API_ROOT}repos/{repo}/pulls?");
     let mut next = Some(format!("{prefix}state=open&per_page=100"));
@@ -63,7 +77,12 @@ impl<C: Rest + Transport> Scheduler<'_, C> {
     /// starts anyway, a start at the cap goes ahead and its start line says
     /// so, with that reason, rather than being held.
     pub(super) fn pr_pressure(&self, (repo, kind): (&str, &str), past: Option<&str>) -> Pressure {
-        let Some(cap) = self.config.open_pr_cap.filter(|_| kind == "implement") else {
+        let cap = cap_for(
+            self.config.open_pr_cap,
+            &self.report.open_pr_cap_exempt,
+            repo,
+        );
+        let Some(cap) = cap.filter(|_| kind == "implement") else {
             return Pressure::Clear;
         };
         let repo = repo.to_ascii_lowercase();

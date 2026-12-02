@@ -218,7 +218,7 @@ make the observation unavailable.
 `reviews` covers open, non-draft PRs by the configured bot or `mergeAuthors` in
 `follow`, using the workflow the poll uses for the PR's base repository:
 `dispatch.yml` where the pass config's `pr.reviewDispatchRepositories` names
-it ([ordinary dispatched reviews](pass.md#ordinary-dispatched-reviews-opt-in)),
+it ([ordinary dispatched reviews](pass/reviews.md#ordinary-dispatched-reviews-opt-in)),
 the existing global `reviewWorkflow` elsewhere. The routes are read from the
 pass config file `agent.passConfig` names, as `held` reads `pr.noMerge`;
 without that setting every repository uses `reviewWorkflow`, and a pass config
@@ -354,7 +354,12 @@ not agent prose. It reserves the attempt with a bot-authored
 for that open bug is refused even after a failed/ambiguous dispatch or completed
 run; an operator must investigate before removing a reservation. Executors must
 remain serialized. Pools come from the current kind/tier eligibility, not a
-default provider. Resulting PRs follow normal review and merge; the supervisor
+default provider. The executor's dispatches never wait on the pass's
+[`openPrCap`](pass/pr-backpressure.md#repository-pr-backpressure). It files pass-code bugs
+labelled `harness-repair`, creating the label if it is missing, so that an
+implementation the pass starts from such a bug's plan goes past that cap too.
+If the label cannot be set up, the bug is filed without it.
+Resulting PRs follow normal review and merge; the supervisor
 neither merges nor changes configuration. A newly filed bug is dispatched on a
 subsequent pass, once its real number is known, never a guessed number in the
 creation batch.
@@ -437,7 +442,7 @@ size bound. Do not pass agent-written text as this argument.
 
 `supervise restart` restarts the pass chain when it has stopped. GitHub drops
 most runs of a frequent cron, so the chain lives on each applying pass's
-[`pass next`](pass.md#the-next-pass); when a GitHub incident outlasted that
+[`pass next`](pass/next-pass.md#the-next-pass); when a GitHub incident outlasted that
 step's tries, nothing started the next pass for 90 minutes (agent-board#715).
 Off unless the supervisor's file sets `restartPass.applyingWorkflow`. The
 concrete threat is preview activity hiding a stopped applying chain, or preview
@@ -912,7 +917,7 @@ be read or fit refuses that request alone, with its reason in the log; the
 batch's other requests, dispatches included, still go ahead.
 With `agent.passConfig`, the path of the pass configuration (docs/pass.md)
 from the caller's checkout, the body ends with the
-[spend split](pass.md#budget-tree) of the same window, from the changes'
+[spend split](pass/budget.md#budget-tree) of the same window, from the changes'
 start to now, in percentages only; the sections are trimmed to make room for
 it under the bound. A split that cannot be read leaves out only
 its line, with the reason on the update's line in the log. Absent, off.

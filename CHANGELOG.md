@@ -31,6 +31,41 @@ Since the workspace started at 0.1.0 it has gained:
   and issue it writes with it, its pull request poll's included, where it
   signed with the default whatever the file said.
 
+- With `pr.agentRecovery`, a draft still checkpointed at its continuation cap
+  goes to re-planning triage rather than getting a fresh continuation budget.
+  Prior rounds still count toward the checkpoint cap after a recovery grant
+  (agent-board#1105).
+
+- `agent-board pass --passes-out FILE` writes the outcome of a live GitHub
+  pass that failed to a new local file as an `agent-board/passes/v1`
+  document: its run, mode, result and confirmed starts. Nothing is written
+  to the forge (agent-board#1015).
+
+- The release train's optional `unreachedWorkflows` names wrappers workflow
+  files no caller runs, such as `ci.yml`. Edits to them no longer stop a
+  train closing for callers following the wrappers' `main` (agent-board#1123).
+
+- A job plan's new `members` names up to five more issues and pull requests
+  for one implement run. No caller takes such a run yet, so the pass holds
+  the plan and `agent-board dispatch` refuses it (agent-board#1082).
+
+- The pass's new GitHub-only `ciRepair` and the job plan's `ci_repair: true`
+  admit at most one CI repair per repository at a time. The claim is a ref in
+  `dispatchRepo`, taken atomically at the dispatch and bound to the repair's
+  pull request. Another repair's start or rerun waits until that pull request
+  closes (agent-board#1173).
+
+- The pass's new `trackingRepo` (`dispatchRepo` unless set) names the host
+  for tracking issues and `midstream` direction staged when a fork has no
+  issues. Dispatch can move within the same owner while tracking receipts
+  stay in place. Run URLs, own-space membership and leases still follow
+  `dispatchRepo` (agent-board#1157).
+
+- The release train's optional `requestLimit` (default 200, at most 2000)
+  raises a pass's GitHub request bound. A pass that runs caller discovery
+  prints how many requests discovery used, and running out during discovery
+  names the repository it had reached (agent-board#1166).
+
 - The pass's new GitHub-only `changeSweepHours` (off at 0, needs `store`
   and `state`) runs the changes diff as stage 0 from watermarks kept in the
   store, and stage 2 then visits only the pull requests it lists, every one
@@ -196,16 +231,16 @@ Since the workspace started at 0.1.0 it has gained:
 
 - An idle pass no longer re-plans an epic early after a plan that had nothing
   to do: the change waits out the backoff, then plans it
-  (docs/pass.md#epic-planning-and-recovery).
+  (docs/pass/epics.md#epic-planning-and-recovery).
 
 - An epic asked about that is not on the board is still commented on and
   labelled, and no longer fails the pass on every run for having no Why to
-  set (docs/pass.md#what-is-built).
+  set (docs/pass/built.md#what-is-built).
 
 - Stage 2 no longer reads a `needs-human` pull request that only a person
   could move, and takes a pull request's comments with its query: a replay of
   the board of 31 October spends 98 requests there, down from 173
-  (docs/pass.md#one-configuration-file).
+  (docs/pass/configuration.md#one-configuration-file).
 
 - Optional native Forgejo revisits after normal stage 4 work, using bounded
   issue/comment reads, shared seeded sampling and the existing claim, lease,

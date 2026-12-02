@@ -169,11 +169,11 @@ enum Command {
     Poll(poll::Poll),
     /// One scheduled pass: follow up pull requests, apply and plan live epics, then choose and start board work by Priority, WIP and pace; previews unless --apply (docs/pass.md).
     Pass(pass::Pass),
-    /// Take a lease on a free slot for a run before any inference, reaping an ended or expired lease to take its slot, or report the one the run holds already; refused, with the reason, when wip, pacing of its pool or the budget leave none (docs/pass.md#leases).
+    /// Take a lease on a free slot for a run before any inference, reaping an ended or expired lease to take its slot, or report the one the run holds already; refused, with the reason, when wip, pacing of its pool or the budget leave none (docs/pass/leases.md#leases).
     Admit(lease::Admit),
     /// Free a run's lease, as its last step.
     Release(lease::Release),
-    /// What each item under the board's open epics has cost, sub-issues included, beside the board's weekly budget and each item's Budget ($) field, or with --split a window's spend split between upstream work and the harness (read-only; docs/pass.md#budget-tree).
+    /// What each item under the board's open epics has cost, sub-issues included, beside the board's weekly budget and each item's Budget ($) field, or with --split a window's spend split between upstream work and the harness (read-only; docs/pass/budget.md#budget-tree).
     Budget(budget::Budget),
     /// What one UTC day's agent runs spent, by kind, model, repository and item, from each run's agent-run artifact, as agent-board/cost-day/v1 JSON (read-only; docs/cost.md).
     #[command(long_about = cost::COST_ABOUT)]
@@ -183,7 +183,7 @@ enum Command {
     CiHealth(ci_health::CiHealth),
     /// Open issues of the board's work repositories that are candidates to close (overtaken, duplicate, stale or triaged done), each with its reasons and evidence, unless labelled keep (read-only; docs/prune.md).
     Prune(prune::Prune),
-    /// Preview operator /promote command evidence on configured forks, or with promote.onApproval the operator's current-head approval of a draft; standalone, not a pass stage. Policy and human-text provenance must pass. With promote.publish=true, --apply and --max-writes, revalidate all gates and the operator's current-head approval, rebase cleanly and add operator sign-offs where needed, then create an upstream draft or update an existing same-head PR with approved fork title/body, less the body's one standalone full-URL source line (Part of or Fixes https://github.com/FORK/issues/N), appending a closing reference for the source issue's optional Upstream: #N link. At most one candidate and four writes; one fork status comment and a create-only publication branch, no approved-ref updates, readiness changes or fork closure. Conflicting rebases hold. Bot-fork acceptance still needs recorded staging verification (docs/architecture.md#promote).
+    /// Preview operator /promote command evidence on configured forks, or with promote.onApproval the operator's current-head approval of a draft; standalone, not a pass stage. Policy and human-text provenance must pass. With promote.publish=true, --apply and --max-writes, revalidate all gates and the operator's current-head approval, rebase cleanly and add operator sign-offs where needed, then create an upstream draft or update an existing same-head PR with approved fork title/body, less the body's one standalone full-URL source line (Part of or Fixes https://github.com/FORK/issues/N) and generated dispatch footer, appending a closing reference for the source issue's optional Upstream: #N link. At most one candidate and four writes; one fork status comment and a create-only publication branch, no approved-ref updates, readiness changes or fork closure. Conflicting rebases hold. Bot-fork acceptance still needs recorded staging verification (docs/architecture.md#promote).
     Promote(promote::Promote),
     /// The controller's supervisor: a read-only health pass, whether its agent runs, and the executor of its dispatch requests.
     Supervise(supervise::Supervise),
@@ -438,8 +438,14 @@ fn main() {
         .enable_all()
         .build()
         .context("start the async runtime");
+    let receipt_output = matches!(&cli.command, Command::Poll(_) | Command::Pass(_));
     if let Err(error) = runtime.and_then(|runtime| execute(cli, &runtime)) {
-        eprintln!("error: {error:#}");
+        if receipt_output {
+            let message = format!("{error:#}");
+            eprintln!("error: {}", poll::escape_stalled_head_delimiter(&message));
+        } else {
+            eprintln!("error: {error:#}");
+        }
         std::process::exit(live::error_exit_code(&error));
     }
 }

@@ -28,7 +28,7 @@ the decisions both follow. Where an older page disagrees, this one wins.
 same facts give the same decisions. One pass refreshes usage, follows pull
 requests (the standalone `poll` becomes this stage of pass rather than a
 separate command), plans epics, derives Status and schedules new work (see
-[what is built](pass.md#what-is-built)).
+[what is built](pass/built.md#what-is-built)).
 
 The supervisor is an agent that answers "is the system working?". It audits
 individual pieces of work from time to time and is who the operator talks to.
@@ -63,6 +63,23 @@ guarded. This conservative check also refuses that token in a comment or literal
 it is for library-owned documents, not arbitrary GraphQL passthrough. Deploy with
 read-only credentials too; this adapter does not constrain an independently
 supplied transport's implementation of reads.
+
+The seam returns the snapshot next to the pass's updated state, what it spent
+and the transports' send count. The adapter forwards the transport's credential
+context (a digest, never the credential) and send count, so that with a
+configured `state` path the
+[disposable response index](poll.md#disposable-rest-responses-partial-794)
+binds for the consumer under every bound of that section, and passing the
+state to the next preview makes that one warm. There a carried state goes
+through the same decode as a state file, so corrupt entries are discarded with a
+diagnostic and an out-of-bounds state is refused. Previews also seal and check
+pass responses, including the GraphQL last editor that a REST 304 cannot verify.
+A changed context or configuration starts cold. If the primary transport's
+context changes during a stateful preview, the preview fails without returning
+decisions or state. A transport without a context gets no responses or quiet
+waits back to carry. Without a `state` path the input state comes back unchanged.
+The library writes no file; persisting the state, as privately as the responses
+it holds, is the caller's job, and the storage choice stays with #794.
 
 Observation time is not source validation time. The snapshot preserves needs-you's
 validation clock, usage's computation clock separately from per-pool observation
@@ -220,7 +237,7 @@ live writes and retirement of fallback remain out of scope.
 
 `agent-board pass --apply` makes its own writes directly; agentic-job's
 independent check and apply is for what an agent produces. Guards and
-caps are in [order and effects](pass.md#order-and-effects).
+caps are in [order and effects](pass/order.md#order-and-effects).
 
 Why: the pass's writes follow from forge facts by fixed rules, so a second
 checker would re-derive the same answer at the cost of another moving part.
@@ -230,7 +247,7 @@ checker would re-derive the same answer at the cost of another moving part.
 Status is derived and written each pass from live facts: Done, Needs human
 and In Progress are never set by hand; Todo, Backlog and Priority are a
 person's choice, and Blocked and Backlog are holds that only Done replaces.
-The rules are pass's [stage 5](pass.md#order-and-effects). Any open pull
+The rules are pass's [stage 5](pass/order.md#order-and-effects). Any open pull
 request for an item makes it In Progress, draft or not, in any repository
 and by any author, so an upstream issue with a fork's pull request is In
 Progress; an issue a person marked Done that is still open goes back to
@@ -253,11 +270,21 @@ tracking issue. Work spanning several projects, and controller/infrastructure
 work, stays in tracker; split out project-specific issues when needed.
 
 When the source is an upstream issue, the fork issue carries exactly one
-`Upstream: #N` line ([association handling](pass.md)).
+`Upstream: #N` line ([association handling](pass/built.md)).
 The repository comes from the fork's verified parent, never issue text. A source
 PR or project task without an upstream issue does not get a fabricated association.
 An implement plan posted on the fork issue uses that fork as `repo` and the fork
 issue number as `item`; it needs neither `issue_repo` nor `target_repo`.
+
+For example, `cgwalters-forge/bootc` is a `bot-midstream` fork of
+`bootc-dev/bootc` with issues enabled. The work to retain guest diagnostics
+after a reboot timeout lives in [cgwalters-forge/bootc#89](https://github.com/cgwalters-forge/bootc/issues/89).
+Its [implement plan](https://github.com/cgwalters-forge/bootc/issues/89#issuecomment-6620819864)
+was posted there with `repo: cgwalters-forge/bootc` and `item: 89`, without
+`issue_repo` or `target_repo`. The [dispatch receipt](https://github.com/cgwalters-forge/bootc/issues/89#issuecomment-6620872195)
+on the same issue records the dispatch of that plan. This is a historical
+example of fork placement and dispatch, not proof that the current intake
+path filed the issue.
 
 A fork with issues disabled retains the existing
 [staged-issue fallback](job-plans.md#issues-staged-outside-the-work-repository).
@@ -376,16 +403,18 @@ work, without weakening the current-head authorization boundary.
   A head that is behind, or carries the fork's own commits, is
   reported ready after a publication rebase when its own commits form a linear
   bot- or operator-authored chain; only `--apply` finds and holds a conflict,
-  and the awaiting queue still holds it. Then the issue's accepted plan's
-  `stacks_on`; DCO facts from required
+  and the awaiting queue still holds it. Then `stacks_on` from the issue's
+  newest accepted implement plan; DCO facts from required
   base-branch checks or base-head check runs; and unchanged title/body text.
   This prevents duplicate publication, stale bases, unmerged dependencies,
    unsafe sign-off rewrites and references changing meaning upstream. Only a
   unique closing or `Part of` reference to an issue in the fork ties a PR to
-  its plan; ambiguous/missing linkage holds. No plan or no `stacks_on` means
-  unstacked. A parent's open fork PR, open upstream PR or closed-unmerged PR
-  holds; only its matching-head upstream PR merged into the configured base
-  passes. Accepted-plan comments require complete edit metadata. DCO never comes from CONTRIBUTING.
+  its plan; ambiguous/missing linkage holds. A later valid fix plan for the
+  PR does not replace the implement plan for this check. No implement plan
+  or no `stacks_on` means unstacked. A parent's open fork PR, open upstream
+  PR or closed-unmerged PR holds; only its matching-head upstream PR merged
+  into the configured base passes. Accepted-plan comments require complete
+  edit metadata. DCO never comes from CONTRIBUTING.
   When required, report missing operator sign-offs; commits needing a sign-off
   that are merges or by neither bot nor operator hold. Empty bodies, bare
   `#N` references, closing references to the fork and any other reference
@@ -408,21 +437,23 @@ work, without weakening the current-head authorization boundary.
 * **The source line** (agent-board#1002). A midstream PR names its source
   issue on one line of its own, canonically
   `Part of https://github.com/FORK/issues/N` (`Fixes` for a slice that
-  completes it), which upstream readers could not follow. Publication removes
-  exactly that line: the whole line, less surrounding whitespace, is `Part of`
+   completes it), which upstream readers could not follow. Publication removes
+   the source line only when the whole line, less surrounding whitespace, is `Part of`
   or `Fixes`, one space and the fork issue's full URL, at most with a
   sentence's period, and it names the issue the source tie above found. One
-  blank line is left where its paragraph was and the result is trimmed;
-  nothing else changes. Two such lines, or one naming another issue, hold;
+   blank line is left where its paragraph was and the result is trimmed.
+   Two such lines, or one naming another issue, hold;
   otherwise punctuated, quoted or listed, it is prose, and a body naming the
   source issue's URL without a source line holds as "source line not
   recognised" (composefs-rs#66). The fork PR keeps the line, so stacking,
   the `Upstream: #N` derivation, the handoff and retries still read the same
-  source. The removal is the one permitted deterministic edit, like the
-  derived closing line: it is not a rewrite of prose, grants no approval and
-  leaves every gate, provenance proof and write bound as above. A source
-  staged outside the fork (an issues-off fork's tracker item) has no fork
-  issue to name and holds for a person.
+   source. Publication also removes tracker dispatch's terminal footer when
+   the apply receipt, visible run link and gh-aw comments match the current
+   wrapper's format for the same run. Older formats still need manual cleanup.
+   Neither removal rewrites prose or grants approval; all gates, provenance
+   proofs and write bounds still apply, and midstream links in author text
+   hold. A source staged outside the fork (an issues-off fork's tracker item)
+   has no fork issue to name and holds for a person.
 * **Writing it.** The pass appends the same instruction to the brief of an
   implement or fix plan whose work repository is a midstream fork stage 2
   read by topic, and to the poll's fix, rebase, continuation and
@@ -538,8 +569,13 @@ work, without weakening the current-head authorization boundary.
   A behind approved head needs no fresh approval after a clean rebase; a
   conflict holds without publishing. Rewriting requires the PR's own commits
   to be a linear chain by the bot or operator; other authors and merge commits
-  hold. The fork's own marker and merge commits under them are never
-  published. Original authors, author dates and existing trailers are preserved.
+  hold. Replay and sign-off share the author check. For an explicitly unmapped
+  author, `promote.botAuthorEmails` can name a former bot email exactly. An email
+  alone is self-asserted, so GitHub must attribute the committer to the configured
+  bot or `github-actions[bot]`. This is attribution, not authentication; current-head
+  approval is still required to publish. The fork's own marker and merge
+  commits under them are never published. Original authors, author dates and
+  existing trailers are preserved.
 * **Noise.** The upstream repository gets the pull request and nothing else.
   The fork pull request, first-party, gets readable state with its machine
   detail alongside ([bookkeeping](#bookkeeping)).
@@ -575,7 +611,11 @@ work, without weakening the current-head authorization boundary.
   resumes, confirms or skips a publication only while it records exactly the
   approved commits and upstream still contains that commit (an older receipt
   without that record only for a direct publication the current comparison
-  proves); the handoff
+  proves, or a confirmed one whose commits beyond upstream form one chain
+  and whose Git trees, including file modes, match a replay of at most ten
+  approved commits onto that chain's base). Normal publication candidates
+  get the request budget before these optional legacy rechecks. The target tip
+  must still match the comparison and contain the replay base after verification. The handoff
   treats an open publication with such a record as current only while
   upstream still contains it. It creates a deterministic
   `bot/promote/APPROVED_OID` branch in the same head repository,
@@ -600,7 +640,8 @@ work, without weakening the current-head authorization boundary.
   base requirements within the existing poll request budget. Red upstream CI
   feeds the original fork PR's bounded fix rounds, even when its approved head
   and branch differ from the publication head and branch. Fixes target the
-  fork PR, never write upstream, and retain its existing holds and round ledger.
+  fork PR, never write upstream, and retain its existing holds and round ledger,
+  unless `promote.followUpstream` hands the fork PR over (below).
   Upstream check reruns are not attempted through the fork's retry machinery.
    Missing or pending upstream CI does not start a repair or certify success.
    A repaired fork head supersedes its old receipt: polling waits for renewed
@@ -640,9 +681,33 @@ work, without weakening the current-head authorization boundary.
   ambiguous POST failure is not retried in the same invocation: the next
   invocation observes existing upstream PRs first, and never creates a second
   one intentionally. Concurrent invocations still need caller serialization;
-  GitHub does not offer an atomic create-if-absent status comment. Nothing
-  except the PR is posted upstream. Fork PRs remain open: capped, recoverable
-  fork closure requires separate acceptance after the handoff replay proof.
+  GitHub does not offer an atomic create-if-absent status comment. Publication
+  posts nothing upstream except the PR. Fork PRs remain open. With
+  `promote.followUpstream` (agent-board#1205), stage 2, finding a fork PR's
+  rewritten publication (on its own `bot/promote/<oid>` branch, which a
+  republished repair keeps) current and open upstream, and finding that its
+  upstream PR passes the checks of that PR's own turns (its repository
+  followed and not handed to its maintainers, its head the bot's fork's or a
+  `pr.headOwners` repository's, no hold, unread labels, operator review hold
+  or draft review, no fix plans routing, and the fix bounds, owner-branches opt-in
+  and shared heads admitting a round), comments on the source issue and
+  records the hand-over in the receipt (`handed_over`). Both PRs are read
+  again before the comment and before the receipt edit; a hold, unread
+  labels, the operator's pending review on the fork PR, a push or a close on
+  either stops the step, and a `--pull` selection never takes it. The
+  receipt is the hand-over: the fork PR stays open, so its stacked children and its
+  source's open-work hold see no change, and its turn only reports the
+  hand-over from then on, whatever the setting says later; publication no
+  longer updates that publication. Until a receipt records it, a bot PR on a
+  promotion branch gets no round or branch update when an open fork PR's
+  receipt, or its pending republication's previous record, names it, since moving it off the published head would refuse the
+  hand-over: stage 2 finds the fork PRs whose receipts may name it among the
+  cross-references the receipt's link leaves, reading only the bot's own
+  references from its own open PRs, at most four. A bot PR that no
+  receipt names gets what it gets without the setting. The upstream PR then
+  takes stage 2's ordinary rounds on its publication branch, within the fix
+  bounds, without another approval; those rounds keep their round-ledger
+  comments on it.
   No unsigned head is published: sign-off completeness is checked independently
   of DCO detection before publication. Live publication and bot-fork staging
   verification remain unverified by the offline fixtures.
@@ -682,7 +747,12 @@ The answers to the brief's open questions:
     its source or conflict with the next slice. These refusals reuse the existing
     unknown-promotion hold, not a new state store. Start rechecks
    use the same verifier. Fork closure is **not delivered**: it needs its own
-   capped, recoverable acceptance after replay proof. Caller rollout and
+   capped, recoverable acceptance after replay proof. An upstream PR may move
+   on from the published head on the recorded branch only when its fork PR's
+   authenticated receipt records the hand-over (`promote.followUpstream`),
+   with or without the setting, and only to a head that GitHub's comparison
+   in the head repository shows still descends from the published one: a
+   replaced or rebased branch refuses the pair. Caller rollout and
    staging acceptance remain tracker#1464, separately approved; no live
    promotion or bot-fork acceptance is claimed by edited response scenarios.
 2. **`--human-text`.** Only the operator's command carries the marker; the
@@ -783,7 +853,7 @@ again.
 
 One automatic rerun of a run that failed for an infrastructure reason is
 kept ([scheduling](pass.md#scheduling)); everything else on the
-[drop list](pass.md#drop-list) is dropped.
+[drop list](pass/drop-list.md#drop-list) is dropped.
 
 Why: an infrastructure failure says nothing about the task, so one retry is
 cheap and usually right; retrying an agent's failure spends the budget again

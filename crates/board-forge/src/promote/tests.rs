@@ -6,6 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const FIXTURE: &str = include_str!("../../../../fixtures/promote/public-2026-11-04.json");
+// https://github.com/cgwalters-forge/ostree/pull/10, after its source-line fix.
+const OSTREE_BODY: &str = include_str!("../../../../fixtures/promote/ostree-10.md");
 const CONFIG: &str = include_str!("../../../../fixtures/promote/config.json");
 const REPO: &str = "cgwalters-forge/composefs-rs";
 const HEAD: &str = "866b6ce9050782c50eb0fec1c08b37cebec93dc6";
@@ -297,7 +299,7 @@ pub(crate) fn awaiting_scenario() -> (Replay, Config) {
     (replay, config)
 }
 
-fn awaiting_pull(replay: &mut Replay) -> &mut Value {
+pub(crate) fn awaiting_pull(replay: &mut Replay) -> &mut Value {
     &mut replay
         .requests
         .iter_mut()
@@ -309,9 +311,25 @@ fn awaiting_pull(replay: &mut Replay) -> &mut Value {
         .unwrap()["answer"]["body"]
 }
 
-pub(crate) fn cancel_awaiting(replay: &mut Replay) {
-    *comments(replay) = json!([{"id":1,"user":{"login":"cgwalters"},"created_at":COMMAND,"updated_at":COMMAND,"body":"/promote"}]);
+pub(crate) fn command_awaiting(replay: &mut Replay, at: &str) {
+    *comments(replay) = json!([{"id":1,"user":{"login":"cgwalters"},"created_at":at,"updated_at":at,"body":"/promote"}]);
     sync_metadata(replay);
+}
+
+pub(crate) fn awaiting_rewritten_receipt(replay: &mut Replay) {
+    let (mut forge, config) = publication();
+    body(&mut forge.replay, "/compare/")["behind_by"] = json!(1);
+    let mut git = FakeRewrite::new(&forge);
+    let lines = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+    assert!(lines[0].starts_with("promoted "), "{lines:?}");
+    let writes = forge.writes.take();
+    keep_rewritten(&mut forge, &writes);
+    *comments(replay) = json!([comments(&mut forge.replay)[1]]);
+    sync_metadata(replay);
+}
+
+pub(crate) fn cancel_awaiting(replay: &mut Replay) {
+    command_awaiting(replay, COMMAND);
     reviews(replay)[0]["state"] = json!("CHANGES_REQUESTED");
     reviews(replay)[0]["submitted_at"] = json!("2026-10-24T00:00:00Z");
 }
@@ -389,9 +407,33 @@ fn awaiting_read_gates() {
         assert!(format!("{error:#}").contains(reason), "{name}: {error:#}");
     }
     let (mut replay, config) = awaiting_scenario();
+    awaiting_ready(&mut replay);
+    assert_eq!(
+        awaiting::Awaiting::new(&config)
+            .reason(&replay, REPO, 34, replay.now)
+            .unwrap(),
+        "ready to publish"
+    );
+
+    // Metadata discovery does not require the legacy map's sign-off identity.
+    let mut config = config;
+    let promotion = config.promote.as_mut().unwrap();
+    body(&mut replay, &format!("repos/{REPO}"))["parent"]["default_branch"] =
+        json!(promotion.forks[REPO].base);
+    promotion.forks.clear();
+    promotion.signoff = None;
+    assert_eq!(
+        awaiting::Awaiting::new(&config)
+            .reason(&replay, REPO, 34, replay.now)
+            .unwrap(),
+        "ready to publish"
+    );
+}
+
+pub(crate) fn awaiting_ready(replay: &mut Replay) {
     // Same-network midstream-owned head, no DCO: hypothetical ready candidate.
-    body(&mut replay, "/check-runs?")["check_runs"] = json!([]);
-    body(&mut replay, "/check-runs?")["total_count"] = json!(0);
+    body(replay, "/check-runs?")["check_runs"] = json!([]);
+    body(replay, "/check-runs?")["total_count"] = json!(0);
     let old = format!("{API}repos/cgwalters-bot/composefs-rs/activity?");
     for e in &mut replay.requests {
         if let Some(url) = e["request"]["get"].as_str().filter(|s| s.starts_with(&old)) {
@@ -399,8 +441,8 @@ fn awaiting_read_gates() {
                 json!(url.replace("repos/cgwalters-bot/", "repos/cgwalters-forge/"));
         }
     }
-    awaiting_pull(&mut replay)["head"]["repo"]["full_name"] = json!(REPO);
-    awaiting_pull(&mut replay)["head"]["repo"]["owner"]["login"] = json!("cgwalters-forge");
+    awaiting_pull(replay)["head"]["repo"]["full_name"] = json!(REPO);
+    awaiting_pull(replay)["head"]["repo"]["owner"]["login"] = json!("cgwalters-forge");
     for e in &mut replay.requests {
         if let Some(url) = e["request"]["get"]
             .as_str()
@@ -409,12 +451,6 @@ fn awaiting_read_gates() {
             e["request"]["get"] = json!(url.replace("cgwalters-bot", "cgwalters-forge"));
         }
     }
-    assert_eq!(
-        awaiting::Awaiting::new(&config)
-            .reason(&replay, REPO, 34, replay.now)
-            .unwrap(),
-        "ready to publish"
-    );
 }
 
 #[test]
@@ -612,6 +648,70 @@ fn source_body_shapes_and_published_text() {
 }
 
 #[test]
+fn publication_drops_dispatch_footer_from_ostree_10() {
+    const FORK: &str = "cgwalters-forge/ostree";
+    const UPSTREAM: &str = "ostreedev/ostree";
+    const TITLE: &str = "prepare-root: Fix build with Amazon Linux 2023 headers";
+    let body = OSTREE_BODY;
+    const RECEIPT: &str = "<!-- agentic-job-applied: 43755780244/0/0d41ee15c4bb76d5 -->";
+    let (author, footer) = body.split_once("\n\n<!-- agentic-job-applied: ").unwrap();
+    let footer = format!("<!-- agentic-job-applied: {footer}");
+    let expected = author.replace(
+        "\n\nPart of https://github.com/cgwalters-forge/ostree/issues/8",
+        "",
+    );
+    let publish = |title: &str, body: &str| {
+        publication_text(FORK, UPSTREAM, &json!({"title": title, "body": body}))
+    };
+    assert_eq!(publish(TITLE, body).unwrap(), expected);
+    assert_eq!(
+        publish(TITLE, &body.replace('\n', "\r\n")).unwrap(),
+        expected.replace('\n', "\r\n")
+    );
+
+    for (title, body) in [
+        ("See cgwalters-forge/tracker#12", body.to_owned()),
+        (TITLE, format!("See cgwalters-forge/tracker#12.\n\n{body}")),
+        (
+            TITLE,
+            format!("{author}\n\n<!-- See cgwalters-forge/tracker#12 -->\n\n{footer}"),
+        ),
+        (TITLE, format!("{body}\nMore author text")),
+        (TITLE, body.replace(" · [◷]", " and see [◷]")),
+        (TITLE, body.replace(&format!("{RECEIPT}\n\n"), "")),
+        (
+            TITLE,
+            body.replace("applied: 43755780244/", "applied: 43755780245/"),
+        ),
+        (TITLE, body.replace("0d41ee15c4bb76d5", "0d41ee15c4bb76dx")),
+        (
+            TITLE,
+            body.replace("\"repo_id\":\"1389152030\"", "\"repo_id\":\"1\""),
+        ),
+        (
+            TITLE,
+            body.replace(
+                "\"version\":1",
+                "\"note\":\"cgwalters-forge/tracker#12\",\"version\":1",
+            ),
+        ),
+        (TITLE, format!("{author}\n\n```md\n\n{footer}")),
+        (TITLE, format!("{author}\n\n```md\n```\u{a0}\n\n{footer}")),
+    ] {
+        let err = publish(title, &body).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("text references cgwalters-forge/tracker"),
+            "{err:#}: {body}"
+        );
+    }
+    // Even a full wrapper-shaped suffix in a fence opened after a bare CR
+    // must stay intact. Without a source line there is no other edit to hold.
+    let example = format!("{expected}\n\n<!-->\r```md\r-->\n\n{footer}");
+    assert_eq!(text::strip(FORK, &example, 8).unwrap(), example);
+}
+
+#[test]
 fn publication_holds_source_metadata_in_code_or_html() {
     for example in [
         format!("```text\nPart of {REPO}#31\n```"),
@@ -684,6 +784,24 @@ fn publication_holds_source_metadata_in_code_or_html() {
 }
 
 #[test]
+fn publication_holds_source_metadata_after_bare_cr() {
+    let body = format!("<!-->\r```md\r-->\n\nPart of https://github.com/{REPO}/issues/31");
+    let pull = json!({"title": "Example", "body": body});
+    let error = publication_text(REPO, "composefs/composefs-rs", &pull).unwrap_err();
+    assert!(error.is::<Held>(), "{error:#}");
+    assert!(
+        error
+            .to_string()
+            .contains("source metadata in code or HTML"),
+        "{error:#}"
+    );
+    assert!(matches!(
+        text::repair(REPO, "composefs/composefs-rs", "Example", &body),
+        text::Repair::Skip(_)
+    ));
+}
+
+#[test]
 fn publication_and_repair_hold_new_closing_adjacency_without_writes() {
     for keyword in ["Fixes", "closes:", "(RESOLVED", "- Closes"] {
         for target in [
@@ -734,6 +852,7 @@ fn legacy_draft_repair_is_explicit_scoped_and_revalidated() {
         "wrong writer",
         "oversized cap",
         "already repaired",
+        "fence after bare CR",
         "numeric code",
         "numeric fragment",
         "fenced example",
@@ -772,6 +891,7 @@ fn legacy_draft_repair_is_explicit_scoped_and_revalidated() {
                 p["body"] = json!("Read https://example.com/page#123\n\nFixes #31")
             }
             "fenced example" => p["body"] = json!("```text\nFixes #31\n```\n\nFixes #31"),
+            "fence after bare CR" => p["body"] = json!("<!-->\r```md\r-->\n\nFixes #31"),
             "HTML example" => {
                 p["body"] = json!("Summary.\n\n<pre>\nFixes #31\n</pre>\n\nPart of #31")
             }
@@ -878,6 +998,7 @@ fn legacy_draft_repair_is_explicit_scoped_and_revalidated() {
                 "numeric code"
                     | "numeric fragment"
                     | "fenced example"
+                    | "fence after bare CR"
                     | "HTML example"
                     | "multiline code"
                     | "HTML code"
@@ -1953,6 +2074,80 @@ fn plan_node(lower: Option<u64>) -> Value {
     json!({"url":format!("https://github.com/{REPO}/issues/31#issuecomment-2"),"author":{"login":"cgwalters-bot"},"editor":null,"lastEditedAt":null,"createdAt":COMMAND,"body":format!("```agent-board-plan\n{plan}\n```")})
 }
 
+fn pr_fix_plan_node() -> Value {
+    let plan = json!({"schema":"agent-board/job-plan/v1","repo":REPO,"item":34,"kind":"fix","runner":"hosted","pool":"openai","brief":"Repair the fork PR"});
+    json!({"url":format!("https://github.com/{REPO}/issues/31#issuecomment-4"),"author":{"login":"cgwalters-bot"},"editor":null,"lastEditedAt":null,"createdAt":"2026-10-23T00:01:00Z","body":format!("```agent-board-plan\n{plan}\n```")})
+}
+
+#[test]
+fn stack_plan_selection_ignores_a_later_pr_fix_plan() {
+    let config = Config::parse(CONFIG).unwrap();
+    let mut mismatch = plan_node(None);
+    mismatch["url"] = json!(format!(
+        "https://github.com/{REPO}/issues/31#issuecomment-3"
+    ));
+    mismatch["createdAt"] = json!("2026-10-23T00:00:30Z");
+    mismatch["body"] = json!(
+        mismatch["body"]
+            .as_str()
+            .unwrap()
+            .replace("\"item\":31", "\"item\":34")
+    );
+    let mut foreign = pr_fix_plan_node();
+    foreign["lastEditedAt"] = foreign["createdAt"].clone();
+    foreign["editor"] = json!({"login":"visitor"});
+    let mut invalid = pr_fix_plan_node();
+    invalid["body"] = json!(
+        invalid["body"]
+            .as_str()
+            .unwrap()
+            .replace("\"item\":34", "\"item\":0")
+    );
+    // A members plan replacing a stacked one must not read as unstacked.
+    let mut members = plan_node(None);
+    members["url"] = json!(format!(
+        "https://github.com/{REPO}/issues/31#issuecomment-5"
+    ));
+    members["createdAt"] = json!("2026-10-23T00:02:00Z");
+    members["body"] = json!(
+        members["body"]
+            .as_str()
+            .unwrap()
+            .replace("\"item\":31", "\"item\":31,\"members\":[{\"pull\":35}]")
+    );
+    for (nodes, expected) in [
+        (json!([pr_fix_plan_node()]), candidate(false)),
+        (
+            json!([plan_node(None), pr_fix_plan_node()]),
+            candidate(false).replace("stack=none (no plan)", "stack=none"),
+        ),
+        (
+            json!([plan_node(None), mismatch, pr_fix_plan_node()]),
+            gate_hold("accepted plan issue mismatch"),
+        ),
+    ] {
+        let mut replay = scenario();
+        plan_comments(&mut replay, nodes);
+        assert_eq!(
+            run(replay, &config).0.unwrap(),
+            [expected, REMAINING.into()]
+        );
+    }
+    for (lower, node, reason) in [
+        (None, foreign, "was last edited by visitor"),
+        (None, invalid, "newest plan"),
+        (Some(30), members, "plan names members"),
+    ] {
+        let mut replay = scenario();
+        plan_comments(&mut replay, json!([plan_node(lower), node]));
+        let lines = run(replay, &config).0.unwrap();
+        assert!(
+            lines[0].starts_with("hold promote") && lines[0].contains(reason),
+            "{lines:?}"
+        );
+    }
+}
+
 #[test]
 fn plan_absence_is_distinct_from_unreadable_or_invalid_plan() {
     let config = Config::parse(CONFIG).unwrap();
@@ -2308,7 +2503,10 @@ fn accepted_plan_is_the_only_stack_source() {
         "merged different head",
     ] {
         let mut replay = scenario();
-        plan_comments(&mut replay, json!([plan_node(Some(30))]));
+        plan_comments(
+            &mut replay,
+            json!([plan_node(Some(30)), pr_fix_plan_node()]),
+        );
         let mut parent = pull(&mut replay).clone();
         parent["number"] = json!(33);
         parent["body"] = json!("Part of #30");
@@ -2415,10 +2613,13 @@ struct PublishingForge {
     fresh: Value,
     moved: bool,
     upstream_rewind_after_writes: Option<usize>,
+    legacy_upstream_tip: Rc<Cell<Option<char>>>,
     returned_head: bool,
     fail: Option<usize>,
     writer: String,
     returned_number: bool,
+    /// Reviews answered from a point on, as if they changed then.
+    late_reviews: Option<(Value, Late)>,
     /// The head repository's `bot/promote/*` branch: absent until a fake
     /// rewrite pushes it, or a scenario plants it.
     promote_ref: Rc<RefCell<Option<String>>>,
@@ -2428,10 +2629,23 @@ struct PublishingForge {
     checked_heads: RefCell<Vec<String>>,
 }
 
+/// When [`PublishingForge::late_reviews`] starts answering.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// Once preparation has read the receipt comments again.
+    Preparing,
+    /// Once the pending receipt is written.
+    Receipt,
+}
+
 /// A rewrite whose head is a function of the upstream base alone, so a base
 /// advance gives another head on the same branch, as the real replay does.
 struct FakeRewrite {
     conflict: bool,
+    legacy_tree_mismatch: bool,
+    move_upstream_during_legacy_replay: Option<char>,
+    legacy_upstream_tip: Rc<Cell<Option<char>>>,
+    legacy_checks: usize,
     /// Every compare prepared: a rebuild is one Git run.
     prepared: Vec<Value>,
     pushed: Rc<RefCell<Option<String>>>,
@@ -2441,6 +2655,10 @@ impl FakeRewrite {
     fn new(forge: &PublishingForge) -> Self {
         FakeRewrite {
             conflict: false,
+            legacy_tree_mismatch: false,
+            move_upstream_during_legacy_replay: None,
+            legacy_upstream_tip: Rc::clone(&forge.legacy_upstream_tip),
+            legacy_checks: 0,
             prepared: vec![],
             pushed: Rc::clone(&forge.promote_ref),
         }
@@ -2468,6 +2686,25 @@ impl rewrite::Rewrite for FakeRewrite {
             rewrite::branch(pull["head"]["sha"].as_str().unwrap()),
         ))
     }
+    fn verify_replay(
+        &mut self,
+        _: &Config,
+        _: &pass::promote::Fork,
+        _: &Value,
+        _: &rewrite::Commits,
+        _: &str,
+        _: &[String],
+    ) -> Result<()> {
+        self.legacy_checks += 1;
+        self.legacy_upstream_tip
+            .set(self.move_upstream_during_legacy_replay);
+        ensure!(
+            !self.legacy_tree_mismatch,
+            "does not match the approved replay tree"
+        );
+        Ok(())
+    }
+
     fn publish(&mut self, _: &str, _: &str, head: &str, previous: Option<&str>) -> Result<()> {
         let mut pushed = self.pushed.borrow_mut();
         if let Some(existing) = pushed.as_deref() {
@@ -2487,16 +2724,26 @@ impl Rest for PublishingForge {
         let value = if url == format!("{API}user") {
             Some(json!({"login":self.writer}))
         } else if url == format!("{API}repos/composefs/composefs-rs/branches/main")
-            && self
-                .upstream_rewind_after_writes
-                .is_some_and(|n| self.writes.borrow().len() >= n)
+            && let Some(tip) = self.legacy_upstream_tip.get().or_else(|| {
+                self.upstream_rewind_after_writes
+                    .filter(|n| self.writes.borrow().len() >= *n)
+                    .map(|_| 'a')
+            })
         {
-            Some(json!({"commit":{"sha":"a".repeat(40)}}))
+            Some(json!({"commit":{"sha":tip.to_string().repeat(40)}}))
         } else if let Some((base, head)) = url
             .strip_prefix(&format!("{API}repos/composefs/composefs-rs/compare/"))
             .and_then(|s| s.strip_suffix("?per_page=100&page=1"))
             .and_then(|s| s.split_once("..."))
             .filter(|(base, head)| oid(base) && oid(head))
+            // A test's own recorded comparison answers as recorded.
+            .filter(|_| {
+                !self
+                    .replay
+                    .requests
+                    .iter()
+                    .any(|r| r["request"]["get"] == url)
+            })
         {
             let branch = self
                 .replay
@@ -2521,6 +2768,21 @@ impl Rest for PublishingForge {
             Some(compare)
         } else if url == format!("{API}repos/{REPO}/pulls/34") {
             Some(self.fresh.clone())
+        } else if let Some((reviews, _)) = self.late_reviews.as_ref().filter(|(_, late)| {
+            url.contains("/pulls/34/reviews?")
+                && match late {
+                    Late::Preparing => {
+                        self.reads
+                            .borrow()
+                            .iter()
+                            .filter(|url| url.contains("/issues/34/comments?"))
+                            .count()
+                            >= 3
+                    }
+                    Late::Receipt => !self.writes.borrow().is_empty(),
+                }
+        }) {
+            Some(reviews.clone())
         } else if url == format!("{API}repos/composefs/composefs-rs/pulls/70")
             && !self.promoted.borrow().is_empty()
         {
@@ -2687,10 +2949,12 @@ fn publication() -> (PublishingForge, Config) {
         writes: RefCell::new(vec![]),
         moved: false,
         upstream_rewind_after_writes: None,
+        legacy_upstream_tip: Rc::new(Cell::new(None)),
         returned_head: false,
         fail: None,
         writer: "cgwalters-bot".into(),
         returned_number: false,
+        late_reviews: None,
         promote_ref: Rc::new(RefCell::new(None)),
         promoted: RefCell::new(vec![]),
         publication_checks: json!({"contexts":{"totalCount":1,"nodes":[{
@@ -2823,6 +3087,131 @@ fn approved_draft_is_published_without_spending_reads_on_waiting_drafts() {
     }
 }
 
+/// A draft published on the operator's approval, rebuilt onto a moved
+/// upstream base when `rewrite`.
+fn approved_draft(rewrite: bool) -> (PublishingForge, Config) {
+    let (mut forge, mut config) = publication();
+    config.promote.as_mut().unwrap().on_approval = true;
+    forge.fresh["draft"] = json!(true);
+    *pull(&mut forge.replay) = forge.fresh.clone();
+    *comments(&mut forge.replay) = json!([]);
+    sync_metadata(&mut forge.replay);
+    timeline(&mut forge.replay, json!([]));
+    if rewrite {
+        body(&mut forge.replay, "/compare/")["behind_by"] = json!(1);
+    }
+    (forge, config)
+}
+
+#[test]
+fn review_change_before_publication_holds_only_when_it_decides() {
+    let approved = json!({"id":5,"user":{"login":"cgwalters"},"state":"APPROVED",
+        "submitted_at":COMMAND,"commit_id":HEAD});
+    let mut dismissed = approved.clone();
+    dismissed["state"] = json!("DISMISSED");
+    let mut edited = approved.clone();
+    edited["body"] = json!("edited later");
+    let other = json!({"id":6,"user":{"login":"someone"},"state":"COMMENTED",
+        "submitted_at":COMMAND,"commit_id":HEAD,"body":"unrelated"});
+    let comment = json!({"id":7,"user":{"login":"cgwalters"},"state":"COMMENTED",
+        "submitted_at":COMMAND,"commit_id":HEAD,"body":"looks good"});
+    let mut changes = comment.clone();
+    changes["state"] = json!("CHANGES_REQUESTED");
+    for late in [Late::Preparing, Late::Receipt] {
+        for (reviews, promoted) in [
+            (json!([dismissed]), false),
+            (json!([approved, changes]), false),
+            (json!([edited, other, comment]), true),
+        ] {
+            for rewrite in [false, true] {
+                let case = format!("{late:?} {reviews} rewrite={rewrite}");
+                let (mut forge, config) = approved_draft(rewrite);
+                forge.late_reviews = Some((reviews.clone(), late));
+                let mut git = FakeRewrite::new(&forge);
+                let lines =
+                    publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+                if promoted {
+                    assert!(lines[0].starts_with("promoted"), "{case}: {lines:?}");
+                    continue;
+                }
+                assert!(
+                    lines[0].contains("review evidence changed before publication"),
+                    "{case}: {lines:?}"
+                );
+                // Neither the ref push nor the upstream PR follows a revoked
+                // approval; a receipt already written says to retry.
+                assert!(forge.promote_ref.borrow().is_none(), "{case}");
+                let writes = forge.writes.borrow();
+                assert!(
+                    writes.iter().all(|(_, url, _)| !url.contains("/pulls")),
+                    "{case}: {writes:?}"
+                );
+                match late {
+                    Late::Preparing => assert!(writes.is_empty(), "{case}"),
+                    Late::Receipt => {
+                        assert_eq!(writes.len(), 2, "{case}");
+                        let status = writes[1].2["body"].as_str().unwrap();
+                        assert!(status.contains("was not confirmed"), "{case}: {status}");
+                        assert!(publish::pending(status).unwrap(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_recheck_is_charged_before_the_first_write() {
+    for rewrite in [false, true] {
+        let run = |limit: Option<usize>| {
+            let (mut forge, mut config) = approved_draft(rewrite);
+            if let Some(limit) = limit {
+                request_share(&mut forge.replay, &mut config, limit);
+            }
+            let mut git = FakeRewrite::new(&forge);
+            let lines =
+                publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+            let reviews = forge
+                .reads
+                .borrow()
+                .iter()
+                .filter(|url| url.contains("/pulls/34/reviews?"))
+                .count();
+            let writes = forge.writes.borrow().clone();
+            (lines, reviews, writes)
+        };
+        // Two evaluations and the recheck before the first write, then one
+        // at each upstream boundary: the push, if any, and the PR write.
+        let (lines, reviews, writes) = run(None);
+        assert!(lines[0].starts_with("promoted"), "{rewrite}: {lines:?}");
+        assert_eq!(
+            (reviews, !writes.is_empty()),
+            (4 + usize::from(rewrite), true),
+            "{rewrite}"
+        );
+        // The tightest share that defers the first recheck has written nothing.
+        let tight = (1..200).find(|&limit| run(Some(limit)).1 >= 3).unwrap();
+        let (lines, reviews, writes) = run(Some(tight - 1));
+        assert_eq!((reviews, writes.len()), (2, 0), "{rewrite}: {lines:?}");
+        assert!(
+            lines.last().unwrap().starts_with("promote deferred:"),
+            "{rewrite}: {lines:?}"
+        );
+        // A share spent at a later boundary leaves the receipt retryable.
+        for limit in tight..tight + 200 {
+            let (lines, _, writes) = run(Some(limit));
+            if lines.last().unwrap().starts_with("promoted") {
+                break;
+            }
+            let status = writes.last().unwrap().2["body"].as_str().unwrap();
+            assert!(
+                status.contains("was not confirmed") && publish::pending(status).unwrap(),
+                "{rewrite} {limit}: {lines:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn publication_budget_defers_discovery_and_candidate_gates_without_failure() {
     for limit in [0, 1, 2, 20, 40, 120] {
@@ -2951,8 +3340,27 @@ pub(crate) fn handoff_scenario() -> (Replay, Config) {
 
 #[test]
 fn publish_creates_or_updates_exact_text_and_one_fork_receipt() {
-    for (existing, linked) in [(false, false), (true, false), (false, true), (true, true)] {
+    let (_, footer) = OSTREE_BODY
+        .split_once("\n\n<!-- agentic-job-applied: ")
+        .unwrap();
+    let footer = footer.replace("%2Fostree+", "%2Fcomposefs-rs+");
+    for (existing, linked, author_reference) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
         let (mut forge, config) = publication();
+        let prefix = if author_reference {
+            "See cgwalters-forge/tracker#12.\n\n"
+        } else {
+            ""
+        };
+        let approved = format!("{prefix}{SOURCED}\n\n<!-- agentic-job-applied: {footer}");
+        forge.fresh["body"] = json!(approved);
+        *pull(&mut forge.replay) = forge.fresh.clone();
         if linked {
             body(&mut forge.replay, "/issues/31")["body"] = json!("Upstream: #9");
             source_evidence(&mut forge.replay, "cgwalters-bot", PUSH);
@@ -2965,6 +3373,16 @@ fn publish_creates_or_updates_exact_text_and_one_fork_receipt() {
             sync_metadata(&mut forge.replay);
         }
         let lines = apply(&forge, &config, forge.replay.now, 3).unwrap();
+        if author_reference {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("text references cgwalters-forge/tracker")),
+                "{lines:?}"
+            );
+            assert!(forge.writes.borrow().is_empty());
+            continue;
+        }
         assert_eq!(
             lines,
             [format!(
@@ -2983,9 +3401,8 @@ fn publish_creates_or_updates_exact_text_and_one_fork_receipt() {
             )
         );
         assert_eq!(publication.2["title"], forge.fresh["title"]);
-        // The fork's source line is the one thing removed; the approved fork
-        // text itself is unchanged.
-        assert_eq!(forge.fresh["body"], SOURCED);
+        // The fork keeps the body that the operator approved.
+        assert_eq!(forge.fresh["body"], approved);
         let expected_body = if linked {
             format!("{PUBLISHED}\n\nFixes composefs/composefs-rs#9")
         } else {
@@ -3149,9 +3566,243 @@ fn publication_rebases_and_signs_independently_of_dco() {
                     assert_eq!(notices.len(), 1);
                     assert!(notices[0].contains("live upstream handoff identity mismatch"));
                     assert_eq!(items[&key].promotion, Some(crate::pass::Promotion::Unknown));
+                    // A receipt that records its hand-over under
+                    // followUpstream (agent-board#1205), edited by the bot
+                    // alone, lets the upstream PR's own rounds move its head
+                    // on the recorded branch, but not off it nor off the
+                    // published commits, even once the setting is off and
+                    // someone closed the fork PR. Without that record, a
+                    // closed fork PR still needs the published head.
+                    for entry in &mut replay.requests {
+                        if entry["request"]["get"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with("/pulls/34"))
+                        {
+                            entry["answer"]["body"]["state"] = json!("closed");
+                        }
+                    }
+                    let receipt = comments(&mut replay)[0].clone();
+                    let record = handoff::decode(receipt["body"].as_str().unwrap())
+                        .unwrap()
+                        .unwrap();
+                    let head_repo = forge.fresh["head"]["repo"]["full_name"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let compare = json!({"get": format!(
+                        "{API}repos/{head_repo}/compare/{}...{}?per_page=1",
+                        record.published_oid,
+                        "d".repeat(40)
+                    )});
+                    let published = record.published_oid.clone();
+                    let handed = handoff::Published {
+                        upstream: Value::Null,
+                        record,
+                        receipt: 99,
+                    }
+                    .handover()
+                    .unwrap()
+                    .1;
+                    const LATER: &str = "2026-10-23T01:00:00Z";
+                    replay
+                        .requests
+                        .push(json!({"request": compare, "answer": {}}));
+                    for (handed_over, branch, editor, status, open) in [
+                        (true, rewrite::branch(HEAD), "cgwalters-bot", "ahead", true),
+                        // The branch was replaced with unrelated commits.
+                        (
+                            true,
+                            rewrite::branch(HEAD),
+                            "cgwalters-bot",
+                            "diverged",
+                            false,
+                        ),
+                        (true, "other".into(), "cgwalters-bot", "ahead", false),
+                        // Someone else wrote the record into the receipt.
+                        (true, rewrite::branch(HEAD), "visitor", "ahead", false),
+                        (
+                            false,
+                            rewrite::branch(HEAD),
+                            "cgwalters-bot",
+                            "ahead",
+                            false,
+                        ),
+                    ] {
+                        let entry = replay
+                            .requests
+                            .iter_mut()
+                            .find(|e| e["request"] == compare)
+                            .unwrap();
+                        let base = if status == "ahead" { &published } else { HEAD };
+                        entry["answer"] = json!({"status": 200, "body": {
+                            "status": status,
+                            "behind_by": if status == "ahead" { 0 } else { 1 },
+                            "merge_base_commit": {"sha": base},
+                        }});
+                        let mut thread = receipt.clone();
+                        if handed_over {
+                            thread["body"] = json!(handed);
+                            thread["updated_at"] = json!(LATER);
+                        }
+                        *comments(&mut replay) = json!([thread]);
+                        sync_metadata(&mut replay);
+                        if handed_over {
+                            let node = &mut comment_metadata(&mut replay)[0];
+                            node["lastEditedAt"] = json!(LATER);
+                            node["editor"] = json!({"login": editor});
+                        }
+                        let config = handoff_scenario().1;
+                        body(&mut replay, "/pulls/70")["head"]["ref"] = json!(branch);
+                        items.get_mut(&key).unwrap().promotion = None;
+                        let notices = handoff::enrich(&replay, &config, &mut items).unwrap();
+                        assert_eq!(
+                            notices.is_empty(),
+                            open,
+                            "{handed_over} {branch} {editor} {status}: {notices:?}"
+                        );
+                        assert_eq!(
+                            matches!(&items[&key].promotion, Some(crate::pass::Promotion::Open(p)) if p.number == 70),
+                            open,
+                            "{handed_over} {branch} {editor} {status}"
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn publication_replays_and_signs_approved_drafts_with_configured_former_bot_authors() {
+    const EMAIL: &str = "agentic-job@users.noreply.github.com";
+    for (case, expected, dco) in [
+        (
+            "former composefs identity with existing sign-off",
+            true,
+            false,
+        ),
+        ("composefs-rs#50 unsigned commit", true, true),
+        ("configured bot committer and null login", true, true),
+        ("off by default", false, true),
+        ("other email", false, false),
+        ("different email case", false, true),
+        ("unexpected committer", false, true),
+        ("unmapped committer", false, false),
+        ("another mapped author", false, true),
+        ("missing author login", false, true),
+        ("unsigned without DCO", true, false),
+        ("missing approval", false, true),
+    ] {
+        let (mut forge, mut config) = publication();
+        let promote = config.promote.as_mut().unwrap();
+        promote.on_approval = true;
+        if case != "off by default" {
+            promote.bot_author_emails = vec![EMAIL.into()];
+        }
+        forge.fresh["draft"] = json!(true);
+        *pull(&mut forge.replay) = forge.fresh.clone();
+        *comments(&mut forge.replay) = json!([]);
+        timeline(&mut forge.replay, json!([]));
+        if !dco {
+            *body(&mut forge.replay, "/rules/branches/") = json!([]);
+            *body(&mut forge.replay, "/check-runs") = json!({"check_runs":[], "total_count":0});
+        }
+        let compare = body(&mut forge.replay, "/compare/");
+        // For DCO refusals, reach the sign-off gate without first going
+        // through the replay author gate.
+        compare["behind_by"] = json!(if dco && !expected { 0 } else { 34 });
+        let commit = &mut compare["commits"][0];
+        commit["author"] = Value::Null;
+        commit["commit"]["author"] = json!({"name":"agentic-job", "email":EMAIL});
+        commit["committer"] = json!({"login":"github-actions[bot]"});
+        if dco || case == "unsigned without DCO" {
+            commit["commit"]["message"] = json!("Implement");
+        }
+        match case {
+            "configured bot committer and null login" => {
+                commit["author"] = json!({"login":null});
+                commit["committer"]["login"] = json!(config.bot);
+            }
+            "other email" => commit["commit"]["author"]["email"] = json!("other@example.invalid"),
+            "different email case" => {
+                commit["commit"]["author"]["email"] = json!(EMAIL.to_uppercase())
+            }
+            "unexpected committer" => commit["committer"]["login"] = json!("visitor"),
+            "unmapped committer" => commit["committer"] = Value::Null,
+            "another mapped author" => commit["author"] = json!({"login":"visitor"}),
+            "missing author login" => commit["author"] = json!({}),
+            "missing approval" => *reviews(&mut forge.replay) = json!([]),
+            _ => {}
+        }
+        sync_metadata(&mut forge.replay);
+        if dco && expected {
+            let preview = preview(&forge, &config, forge.replay.now).unwrap();
+            assert!(
+                preview[0].starts_with("would promote "),
+                "{case}: {preview:?}"
+            );
+            assert!(
+                preview[0].contains("sign-off on 1 of 1 commits"),
+                "{case}: {preview:?}"
+            );
+        }
+        let mut git = FakeRewrite::new(&forge);
+        let lines = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+        let writes = forge.writes.borrow();
+        if expected {
+            assert!(lines[0].starts_with("promoted "), "{case}: {lines:?}");
+            assert_eq!(git.prepared.len(), 1, "{case}");
+            assert_eq!(git.prepared[0]["commits"][0]["sha"], HEAD, "{case}");
+            assert_eq!(
+                writes[1].2["head"],
+                format!("cgwalters-bot:{}", rewrite::branch(HEAD))
+            );
+            assert_eq!(writes[1].2["draft"], true);
+        } else {
+            assert!(writes.is_empty() && git.prepared.is_empty(), "{case}");
+            let reason = match case {
+                "missing approval" => None,
+                _ if dco => Some("dco=required: missing sign-off"),
+                _ => Some("promotion refuses another author's commit"),
+            };
+            if let Some(reason) = reason {
+                assert!(lines[0].contains(reason), "{case}: {lines:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn former_bot_author_email_configuration_is_bounded() {
+    let mut config: Value = serde_json::from_str(CONFIG).unwrap();
+    assert!(
+        Config::parse(CONFIG)
+            .unwrap()
+            .promote
+            .unwrap()
+            .bot_author_emails
+            .is_empty()
+    );
+    config["promote"]["botAuthorEmails"] = json!(vec!["former@example.invalid"; 16]);
+    assert_eq!(
+        Config::parse(&config.to_string())
+            .unwrap()
+            .promote
+            .unwrap()
+            .bot_author_emails
+            .len(),
+        16
+    );
+    for (entries, reason) in [
+        (
+            json!(vec!["former@example.invalid"; 17]),
+            "at most 16 entries",
+        ),
+        (json!([" "]), "must not be blank"),
+    ] {
+        config["promote"]["botAuthorEmails"] = entries;
+        let err = Config::parse(&config.to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
     }
 }
 
@@ -3718,12 +4369,160 @@ fn without_cut(receipt: &str) -> String {
     format!("{}{}", &receipt[..start], &receipt[end..])
 }
 
+/// Record a confirmed rewritten publication on an older upstream base.
+fn legacy_publication(forge: &mut PublishingForge, case: &str) {
+    let tip = body(&mut forge.replay, "composefs-rs/branches/main")["commit"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let published = forge.promote_ref.borrow().clone().unwrap();
+    // As for composefs-rs#66, upstream moved on from the replay's base.
+    let onto = "9".repeat(40);
+    let count = match case {
+        "ten commits" => 10,
+        "legacy forward" => 2,
+        _ => 1,
+    };
+    let mut parent = onto.clone();
+    let mut commits = Vec::new();
+    for i in 1..=count {
+        let sha = if i == count {
+            published.clone()
+        } else {
+            format!("{:040x}", i + 100)
+        };
+        commits.push(json!({"sha": sha, "parents": [{"sha": parent}]}));
+        parent = sha;
+    }
+    let dropped = "c".repeat(40);
+    match case {
+        // An upstream commit dropped since: the publication carries it too.
+        "extra" => {
+            commits[0]["parents"] = json!([{ "sha": dropped }]);
+            commits.insert(0, json!({"sha": dropped, "parents": [{"sha": onto}]}));
+        }
+        // The one commit sits on a commit outside upstream.
+        "chain" => commits[0]["parents"] = json!([{ "sha": dropped }]),
+        _ => {}
+    }
+    let base = if case == "wrong base" { &dropped } else { &tip };
+    let rewind = "a".repeat(40);
+    forge.replay.requests.extend([
+        json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{tip}...{published}?per_page=100&page=1")},
+            "answer":{"status":200,"body":{"base_commit":{"sha":base},"merge_base_commit":{"sha":onto},
+                "ahead_by":commits.len(),"total_commits":commits.len(),"behind_by":1,"commits":commits}}}),
+        json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{onto}...{tip}?per_page=1")},
+            "answer":{"status":200,"body":{"base_commit":{"sha":onto},"merge_base_commit":{"sha":onto},"behind_by":0}}}),
+        json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{onto}...{rewind}?per_page=1")},
+            "answer":{"status":200,"body":{"base_commit":{"sha":onto},"merge_base_commit":{"sha":rewind},"behind_by":1}}}),
+    ]);
+    if case == "legacy forward" {
+        // Upstream integrates the first approved commit but not its rewrite.
+        // The same publication now has two commits against an approved suffix of one.
+        let advance = "d".repeat(40);
+        let mut suffix = body(&mut forge.replay, "/compare/").clone();
+        suffix["base_commit"]["sha"] = json!(advance);
+        suffix["merge_base_commit"]["sha"] = suffix["commits"][1]["sha"].clone();
+        suffix["commits"] = json!([suffix["commits"][2]]);
+        suffix["ahead_by"] = json!(1);
+        suffix["total_commits"] = json!(1);
+        forge.replay.requests.extend([
+            json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{onto}...{advance}?per_page=1")},
+                "answer":{"status":200,"body":{"base_commit":{"sha":onto},"merge_base_commit":{"sha":onto},"behind_by":0}}}),
+            json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{advance}...{HEAD}?per_page=100&page=1")},
+                "answer":{"status":200,"body":suffix}}),
+            json!({"request":{"get":format!("{API}repos/composefs/composefs-rs/compare/{advance}...{published}?per_page=100&page=1")},
+                "answer":{"status":200,"body":{"base_commit":{"sha":advance},"merge_base_commit":{"sha":onto},
+                    "ahead_by":count,"total_commits":count,"behind_by":2,"commits":commits}}}),
+        ]);
+    }
+}
+
+#[test]
+fn legacy_receipt_does_not_starve_new_publication_at_fixed_request_share() {
+    let setup = |case| {
+        let (mut forge, config) = publication();
+        with_second(&mut forge);
+        body(&mut forge.replay, "/compare/")["behind_by"] = json!(1);
+        let mut git = FakeRewrite::new(&forge);
+        let first = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+        assert!(first[0].contains("#34 ->"), "{first:?}");
+        let mut writes = forge.writes.take();
+        writes[2].2["body"] = json!(without_cut(writes[2].2["body"].as_str().unwrap()));
+        keep_rewritten(&mut forge, &writes);
+        body(&mut forge.replay, "/compare/")["behind_by"] = json!(0);
+        legacy_publication(&mut forge, case);
+        forge.reads.take();
+        (forge, config)
+    };
+    let (baseline, config) = setup("chain");
+    let lines = apply(&baseline, &config, baseline.replay.now, 4).unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("#35 ->")),
+        "{lines:?}"
+    );
+    // Fix the share at the requests needed to publish #35 without proving
+    // the old receipt, including the four requests reserved for writes.
+    let limit = baseline.reads.borrow().len() + baseline.writes.borrow().len() + 4;
+    let (mut forge, mut config) = setup("legacy");
+    request_share(&mut forge.replay, &mut config, limit);
+    let mut git = FakeRewrite::new(&forge);
+    let lines = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("#35 ->")),
+        "{lines:?}"
+    );
+    let writes = forge.writes.borrow();
+    assert_eq!(writes.len(), 3);
+    assert!(writes[0].1.ends_with("/issues/35/comments"));
+    assert_eq!(git.legacy_checks, 0);
+}
+
 #[test]
 fn confirmed_publication_is_reused_only_while_it_carries_the_approved_commits() {
-    for case in ["advanced", "reset", "rewound", "legacy"] {
+    for case in [
+        "advanced",
+        "reset",
+        "rewound",
+        "legacy",
+        "unequal",
+        "extra",
+        "chain",
+        "wrong base",
+        "legacy rewind",
+        "legacy forward",
+        "legacy text rewind",
+        "legacy text update",
+        "ten commits",
+        "eleven commits",
+    ] {
         let (mut forge, config) = publication();
         fork_marker(&mut forge, BASE_SET);
         let marker = "e".repeat(40);
+        let count = match case {
+            "ten commits" => 10,
+            "eleven commits" => 11,
+            "legacy forward" => 2,
+            _ => 1,
+        };
+        let compare = body(&mut forge.replay, "/compare/");
+        let rows = compare["commits"].as_array_mut().unwrap();
+        let template = rows[1].clone();
+        let mut parent = marker.clone();
+        let mut approved = Vec::new();
+        for i in 1..count {
+            let sha = format!("{i:040x}");
+            let mut commit = template.clone();
+            commit["sha"] = json!(sha);
+            commit["parents"] = json!([{"sha":parent}]);
+            rows.insert(i, commit);
+            approved.push(sha.clone());
+            parent = sha;
+        }
+        approved.push(HEAD.into());
+        rows[count]["parents"] = json!([{"sha":parent}]);
+        compare["ahead_by"] = json!(count + 1);
+        compare["total_commits"] = json!(count + 1);
         let mut git = FakeRewrite::new(&forge);
         let lines = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
         assert!(lines[0].starts_with("promoted "), "{lines:?}");
@@ -3733,12 +4532,25 @@ fn confirmed_publication_is_reused_only_while_it_carries_the_approved_commits() 
         let tip = body(&mut forge.replay, "composefs-rs/branches/main")["commit"]["sha"].clone();
         assert_eq!(
             serde_json::to_value(record.cut.unwrap()).unwrap(),
-            json!({"fork_base": marker, "commits": [HEAD], "onto": tip})
+            json!({"fork_base": marker, "commits": approved, "onto": tip})
         );
-        if case == "legacy" {
+        let legacy = !matches!(case, "advanced" | "reset" | "rewound");
+        if legacy {
             writes[2].2["body"] = json!(without_cut(&receipt));
         }
         keep_rewritten(&mut forge, &writes);
+        if legacy {
+            legacy_publication(&mut forge, case);
+        }
+        git.legacy_tree_mismatch = case == "unequal";
+        git.move_upstream_during_legacy_replay = match case {
+            "legacy rewind" | "legacy text rewind" => Some('a'),
+            "legacy forward" => Some('d'),
+            _ => None,
+        };
+        if matches!(case, "legacy text rewind" | "legacy text update") {
+            forge.promoted.borrow_mut()[0]["title"] = json!("Different upstream title");
+        }
         let reason = match case {
             // A fork base that advanced off the head's history leaves the
             // PR's one commit; one reset below the marker adds the marker.
@@ -3767,15 +4579,59 @@ fn confirmed_publication_is_reused_only_while_it_carries_the_approved_commits() 
                 move_upstream_base(&mut forge, true);
                 Some("upstream no longer contains the publication's base")
             }
-            _ => Some("confirmed publication does not record the approved commits"),
+            // composefs-rs#66: replayed before receipts recorded a cut, its
+            // one commit has the approved replay tree on an older base.
+            "legacy" | "legacy text update" | "ten commits" => None,
+            "unequal" => Some("does not match the approved replay tree"),
+            "extra" => Some("carries 2 commits beyond upstream, not the PR's 1"),
+            "wrong base" => Some("publication comparison base mismatch"),
+            "legacy rewind" | "legacy text rewind" => Some("upstream no longer contains"),
+            "legacy forward" => Some("upstream base moved during legacy verification"),
+            "eleven commits" => Some("11 commits exceed the 10 a migration compares"),
+            _ => Some("its commits are not one chain on upstream"),
         };
         let lines = publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
         match reason {
             Some(reason) => assert!(lines[0].contains(reason), "{case}: {lines:?}"),
+            None if case == "legacy text update" => {
+                assert!(lines[0].starts_with("promoted "), "{lines:?}");
+                let writes = forge.writes.borrow();
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].0, "PATCH");
+                assert!(writes[0].1.ends_with("/pulls/70"));
+            }
             None => assert!(lines[0].starts_with("already promoted "), "{lines:?}"),
         }
-        assert!(forge.writes.borrow().is_empty(), "{case}");
+        if case != "legacy text update" {
+            assert!(forge.writes.borrow().is_empty(), "{case}");
+        }
         assert_eq!(git.prepared.len(), 1, "{case}");
+        assert_eq!(
+            git.legacy_checks,
+            usize::from(matches!(
+                case,
+                "legacy"
+                    | "unequal"
+                    | "legacy rewind"
+                    | "legacy forward"
+                    | "legacy text rewind"
+                    | "legacy text update"
+                    | "ten commits"
+            )),
+            "{case}"
+        );
+        if case == "legacy forward" {
+            forge.legacy_upstream_tip.set(None);
+            advance_base(&mut forge);
+            let lines =
+                publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).unwrap();
+            assert!(
+                lines[0].contains("carries 2 commits beyond upstream, not the PR's 1"),
+                "{lines:?}"
+            );
+            assert!(forge.writes.borrow().is_empty());
+            assert_eq!(git.legacy_checks, 1);
+        }
         if case == "rewound" {
             // Neither the handoff nor a stacked child takes it as current.
             let comments = comments(&mut forge.replay).as_array().unwrap().clone();

@@ -18,10 +18,14 @@ use crate::{Footer, overlap};
 use anyhow::{Context, Result, bail, ensure};
 use board_core::{NEEDS_HUMAN_LABEL as LABEL, admission};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) mod action_first;
+mod priority_turn;
+use priority_turn::{PrioritySkip, PriorityTurn};
+pub use priority_turn::{RedChecks, ReviewTurn};
 pub mod approval;
 pub mod bounds;
 pub mod comments;
@@ -31,14 +35,17 @@ pub mod drafts;
 pub mod lock;
 pub mod notify;
 mod operator_keys;
+mod overlap_recovery;
 pub mod pace;
 mod publication;
 pub mod quiet;
 mod recovery;
+mod recurring_blockers;
 pub mod report;
 mod reviews;
 pub mod stale;
 
+pub use overlap_recovery::Seen as OverlapObservation;
 pub use reviews::routed_review_workflow;
 use reviews::{ordinary_reviews, review_key, review_reserves, review_workflow};
 
@@ -55,6 +62,9 @@ pub const POLL_REPOSITORY_LIMIT: usize = 50;
 const PULL_SHARE_MARGIN: usize = 32;
 const FIX_CHECKED_OUTPUTS: &str = "dispatch-fix-checked-outputs";
 const FIX_REPORT_BYTES: u64 = 128 * 1024;
+/// A plain stop's own bound on the run's quoted reason, whatever the length
+/// of the stop's reason.
+const STOP_RUN_REASON_BYTES: usize = 1000;
 /// The gap after a pass that saw anything change: poll.yml's wait today.
 pub const MIN_INTERVAL_SECONDS: i64 = 5 * 60;
 /// The gap the idle backoff stops doubling at: four passes a day.
@@ -80,15 +90,18 @@ pub(crate) const OPERATOR_APPROVAL_LABEL: &str = "needs-operator-approval";
 /// `pr.operatorPaths` without the operator's approval of its head.
 const OPERATOR_PATHS_WAIT: &str = "pr.operatorPaths: ";
 /// Fix rounds of one pull request before its budget is exhausted, unless
-/// `fixRounds` says otherwise: the two the tracker's polling job may start
-/// without approval (AGENTS.md).
+/// `fixRounds` says otherwise.
 pub const FIX_ROUNDS: u64 = 2;
 /// The fixed budget markers were written under before `fixRounds`
 /// ([`Marker::diagnosed`]).
 const LEGACY_FIX_ROUNDS: u64 = 2;
 /// The most `fixRounds` may ask for: each round is an agent run, and a
-/// change that keeps failing cannot start runs without end.
+/// change that keeps failing cannot start runs without end. Also the
+/// tracker's polling job's approval-free bound (AGENTS.md).
 pub const FIX_ROUNDS_LIMIT: u64 = 5;
+
+const STALLED_HEAD_REPORT_LIMIT: usize = 3;
+pub const STALLED_HEAD_SUFFIX: &str = "; stalled-head: ";
 /// The ref fix runs are started at, as poll.cjs starts dispatch.yml.
 const DISPATCH_REF: &str = "main";
 /// fix.toml's replacement_max_commits: the series a fix may hand back.
@@ -200,7 +213,7 @@ pub const QUEUE_TRIES: u64 = 3;
 /// The most `mergeQueue.tries` may ask for.
 pub const QUEUE_TRIES_LIMIT: u64 = 10;
 /// The queue entries read for an overlap ahead, and the files of each.
-const QUEUE_READS: u64 = 50;
+pub(crate) const QUEUE_READS: u64 = 50;
 /// Merge-group runs of one entry whose jobs are read, and the merge-group
 /// runs of the repository listed (one page) to find them.
 const QUEUE_RUN_READS: usize = 3;
@@ -364,16 +377,29 @@ pub const FOLD_LIMIT: usize = 20;
 /// What `PULL_QUERY` and `CHECKS_QUERY` read of each check, so a later page
 /// is read as the first one is.
 macro_rules! check_fields {
-    () => {
-        r#"nodes {
+    ($run_age:literal, $status_age:literal) => {
+        concat!(r#"nodes {
         __typename
-        ... on CheckRun { id databaseId name status conclusion detailsUrl checkSuite { app { databaseId } workflowRun { event workflow { databaseId } } } isRequired(pullRequestNumber: $number) }
-        ... on StatusContext { id context state targetUrl description isRequired(pullRequestNumber: $number) }
-      } totalCount pageInfo { hasNextPage endCursor }"#
+        ... on CheckRun { id databaseId name status conclusion detailsUrl "#, $run_age, r#"checkSuite { app { databaseId } workflowRun { event workflow { databaseId } } } isRequired(pullRequestNumber: $number) }
+        ... on StatusContext { id context state targetUrl description "#, $status_age, r#"isRequired(pullRequestNumber: $number) }
+      } totalCount pageInfo { hasNextPage endCursor }"#)
     };
 }
 
-pub(crate) const PULL_QUERY: &str = concat!(
+/// Add the workflow run's canonical path (including its REST run ID) only
+/// for review failure attribution. Keep older recordings usable with it off.
+fn review_failure_query(query: &'static str, enabled: bool) -> Cow<'static, str> {
+    if enabled {
+        query
+            .replace("workflowRun { event", "workflowRun { resourcePath event")
+            .into()
+    } else {
+        query.into()
+    }
+}
+
+macro_rules! pull_query {
+    ($draft:expr, $stack:expr, $run_age:literal, $status_age:literal) => { concat!(
     r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -388,17 +414,63 @@ pub(crate) const PULL_QUERY: &str = concat!(
       closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } labels(first: 50) { nodes { name } pageInfo { hasNextPage } } } pageInfo { hasNextPage } }
       autoMergeRequest { enabledAt }
       mergeQueueEntry { state }
-      files(first: 100) { nodes { path changeType } pageInfo { hasNextPage } }
+      files(first: 100) { nodes { path changeType } pageInfo { hasNextPage } }"#,
+    $draft,
+    r#"
       timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id createdAt reason beforeCommit { oid } } } }
       baseChange: timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) { nodes { ... on BaseRefChangedEvent { createdAt } } }
-      reviews(last: 100) { nodes { state body submittedAt author { __typename login ... on Bot { databaseId } } commit { oid } } pageInfo { hasPreviousPage } }
+"#, $stack,
+    r#"      reviews(last: 100) { nodes { state body submittedAt author { __typename login ... on Bot { databaseId } } commit { oid } } pageInfo { hasPreviousPage } }
       series: commits(first: 100) { nodes { commit { oid messageHeadline } } pageInfo { hasNextPage } }
       commits(last: 1) { nodes { commit { oid committedDate message statusCheckRollup { state contexts(first: 100) { "#,
-    check_fields!(),
+    check_fields!($run_age, $status_age),
     r#" } } } } }
     }
   }
 }"#
+) };
+}
+
+macro_rules! draft_origin_fields {
+    () => {
+        "\n      updatedAt redrafts: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) { nodes { __typename } pageInfo { hasPreviousPage } }"
+    };
+}
+
+// A deleted lower branch can produce an automatic retarget instead of a
+// BaseRefChangedEvent. A rewrite of the lower branch under its name is a
+// BaseRefForcePushedEvent on the upper pull request; those have their own
+// window so that default-branch force-pushes cannot crowd out a retarget.
+macro_rules! stack_change_fields {
+    () => {
+        r#"      stackChange: timelineItems(last: 100, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) {
+        nodes { __typename ... on BaseRefChangedEvent { id createdAt previousRefName } ... on AutomaticBaseChangeSucceededEvent { id createdAt oldBase } }
+        pageInfo { hasPreviousPage }
+      }
+      stackRewrite: timelineItems(last: 100, itemTypes: [BASE_REF_FORCE_PUSHED_EVENT]) {
+        nodes { __typename ... on BaseRefForcePushedEvent { id createdAt ref { name } } }
+        pageInfo { hasPreviousPage }
+      }
+"#
+    };
+}
+
+// Keep the existing query variants stable for callers replaying recordings.
+pub(crate) const PULL_QUERY: &str = pull_query!("", "", "", "");
+const TIMED_PULL_QUERY: &str = pull_query!("", "", "startedAt ", "createdAt ");
+pub(crate) const STACK_PULL_QUERY: &str = pull_query!("", stack_change_fields!(), "", "");
+const TIMED_STACK_PULL_QUERY: &str =
+    pull_query!("", stack_change_fields!(), "startedAt ", "createdAt ");
+const DRAFT_ORIGIN_QUERY: &str = pull_query!(draft_origin_fields!(), "", "", "");
+const TIMED_DRAFT_ORIGIN_QUERY: &str =
+    pull_query!(draft_origin_fields!(), "", "startedAt ", "createdAt ");
+const STACK_DRAFT_ORIGIN_QUERY: &str =
+    pull_query!(draft_origin_fields!(), stack_change_fields!(), "", "");
+const TIMED_STACK_DRAFT_ORIGIN_QUERY: &str = pull_query!(
+    draft_origin_fields!(),
+    stack_change_fields!(),
+    "startedAt ",
+    "createdAt "
 );
 
 /// What one list query says of a repository's open pull requests labelled
@@ -448,17 +520,22 @@ const STOP_WRITES_SECONDS: i64 = 60;
 /// The rest of a head's checks, a page after `$after` (cgwalters-forge/agent-board#129):
 /// re-running a review adds a second set of check runs, which can take a pull
 /// request past one page.
-const CHECKS_QUERY: &str = concat!(
+macro_rules! checks_query {
+    ($($age:literal),+) => { concat!(
     r#"query($owner: String!, $name: String!, $number: Int!, $after: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { "#,
-    check_fields!(),
+    check_fields!($($age),+),
     r#" } } } } }
     }
   }
 }"#
-);
+) };
+}
+
+const CHECKS_QUERY: &str = checks_query!("", "");
+const TIMED_CHECKS_QUERY: &str = checks_query!("startedAt ", "createdAt ");
 /// The most pages of checks read for one head, the first included. Past them
 /// the pull request waits, as it did before any were read on.
 const CHECK_PAGES: usize = 5;
@@ -472,12 +549,13 @@ const LOWER_QUERY: &str = r#"query($owner: String!, $name: String!, $branch: Str
     }
   }
 }"#;
+
 /// Pull requests read from one branch; the bot opens one per branch.
 const LOWER_READS: u64 = 10;
 
 /// The entries of a base branch's merge queue, in its order, and their files:
 /// what an approved pull request that changes the same files waits behind.
-const QUEUE_QUERY: &str = r#"query($owner: String!, $name: String!, $branch: String!, $entries: Int!, $files: Int!) {
+pub(crate) const QUEUE_QUERY: &str = r#"query($owner: String!, $name: String!, $branch: String!, $entries: Int!, $files: Int!) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: $branch) { entries(first: $entries) {
       nodes { pullRequest { number files(first: $files) { nodes { path } pageInfo { hasNextPage } } } }
@@ -494,6 +572,13 @@ pub struct Config {
     pub bot: String,
     /// Where the fix runs that markers name run.
     pub dispatch_repo: String,
+    /// Where the tracking issues of threads outside our own space and of
+    /// someone else's pull requests are filed and found again, with their
+    /// claims, and where a midstream fork with issues disabled stages its
+    /// upstream's direction ([`comments::Pass::tracking_repository`]): the
+    /// pass's `trackingRepo`, `dispatchRepo` unless set. Our own space is
+    /// still `dispatch_repo`'s organization.
+    pub tracking_repo: String,
     /// The review job's workflow file in each followed repository, whose runs'
     /// reviews of a head count as its verdict; none counts only the operator's.
     pub review_workflow: Option<String>,
@@ -576,6 +661,9 @@ pub const POLL_OPTIONS: &[&str] = &[
     "dispatchWorkflow",
     "generatedBy",
     "maintainerReport",
+    // The pass's top-level keys of the same name, for PR follow-up only.
+    "assignHolds",
+    "openPrCap",
     // The pass's `pr` keys of [`PrOptions`].
     "maintainers",
     "queueOnlyRepository",
@@ -585,11 +673,14 @@ pub const POLL_OPTIONS: &[&str] = &[
     "ownerBranches",
     "ownSpaceOnly",
     "actionFirst",
+    "redChecks",
+    "reviewTurn",
     "quietWaits",
     "foldRounds",
     "reviewPools",
     "reviewDispatchRepositories",
     "draftReviewRepositories",
+    "readyFirstPartyDrafts",
     "headOwners",
     "noMerge",
     "operatorPaths",
@@ -597,7 +688,13 @@ pub const POLL_OPTIONS: &[&str] = &[
     "holdDependencies",
     "agentRecovery",
     "holdMissingData",
+    "stopReasons",
+    "reviewFailureReruns",
+    "stackRecovery",
     "fixRounds",
+    "stalledHeadReports",
+    "holdRecurringBlockers",
+    "waitPriorFix",
 ];
 
 /// `key` of a config object, refused unless `table` lists it.
@@ -657,16 +754,40 @@ pub fn option<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>> {
     known(POLL_OPTIONS, value, key)
 }
 
+/// Where pass intake stages direction for a topic-admitted fork.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntakeRoute {
+    /// The fork has its own issues, so upstream issue numbers are meaningful.
+    Direct(String),
+    /// The named fork has issues disabled; stage in the configured tracking repository.
+    Fallback { fork: String, work: bool },
+}
+
+impl IntakeRoute {
+    pub(crate) fn repository<'a>(&'a self, tracker: &'a str) -> &'a str {
+        match self {
+            Self::Direct(fork) => fork,
+            Self::Fallback { .. } => tracker,
+        }
+    }
+}
+
 /// Optional settings from the caller's repository-owned agent-board.json.
 /// Pool selection affects cost only, never fix authority or round limits.
 #[derive(Clone, Debug, Default)]
 pub struct PollPolicy {
+    /// Leave current and former stacks to the operator.
+    pub stack_recovery: bool,
     /// Exact base repositories left to their own maintainer (lowercase).
     pub maintainers: BTreeSet<String>,
     /// CLI-only selection, never authority to bypass the followed envelope.
     pub pull: Option<PullSelector>,
-    /// Pass-only opt-in repository backpressure; no new fix authority.
+    /// `openPrCap`: opt-in repository backpressure on PR follow-up, the
+    /// pass's setting or the standalone poll's; no new fix authority.
     pub open_pr_cap: Option<usize>,
+    /// Pass-only: verified midstream forks, keyed by lowercase repository.
+    pub open_pr_cap_exempt: BTreeSet<String>,
+    pub overlap_recovery_hours: Option<u16>,
     /// Avoid parking mechanical queue failures and exhausted work on the operator.
     /// Off by default; two triages and one bounded round grant per PR.
     pub agent_recovery: bool,
@@ -679,6 +800,11 @@ pub struct PollPolicy {
     /// Prevent upstream/draft reads from starving ready own-space merges.
     /// Off by default; discovery and actions retain the poll's request bounds.
     pub action_first: bool,
+    /// Prevent a spent walk from indefinitely deferring failed bot PRs.
+    /// Off by default; discovery stays inside the existing PR authority and caps.
+    pub red_checks: Option<RedChecks>,
+    /// Give fresh change requests a bounded turn before ordinary PR follow-up.
+    pub review_turn: Option<ReviewTurn>,
     /// Prevent re-reading, pass after pass, pull requests unchanged since a
     /// read that left them waiting on the operator alone ([`quiet`]). On unless
     /// the config sets it to `false`; each is read whole again within
@@ -709,6 +835,10 @@ pub struct PollPolicy {
     /// Pass-only promotion targets: authenticated publication CI feeds the
     /// original fork PR's existing bounded fix rounds. Empty by default.
     pub publication_forks: BTreeMap<String, crate::pass::promote::Fork>,
+    /// Pass-only `promote.followUpstream`: a fork PR whose publication is
+    /// current and open upstream is handed over to it instead
+    /// ([`publication::Promoted::Upstream`]). Off by default.
+    pub follow_promoted: bool,
     /// Pass-only fail-closed scope when publication discovery is unavailable.
     pub unavailable_publication_forks: Vec<String>,
     /// The pass's `pr.operatorPaths` (agent-board#683): paths, or with a
@@ -743,6 +873,16 @@ pub struct PollPolicy {
     /// [`FIX_ROUNDS_LIMIT`]; none is [`FIX_ROUNDS`]. Read with
     /// [`Self::fix_rounds`].
     pub fix_rounds: Option<u64>,
+    /// `stalledHeadReports`: maximum public fix-limit log receipts per pass;
+    /// zero disables them. This does not start research.
+    pub stalled_head_reports: usize,
+    /// Pause automatic fixes for a repeated PR metadata blocker.
+    pub hold_recurring_blockers: bool,
+    /// `waitPriorFix` (agent-board#1169): the ordinary walk starts no round
+    /// on a new head while the fix recorded for the previous head may still
+    /// be running, so a second round's run does not push the same branch.
+    /// Off by default.
+    pub wait_prior_fix: bool,
     /// `operatorComments.repositories`: where the operator's comments start
     /// runs ([`comments`]), as `OWNER/*` or `OWNER/REPO`. Empty (the default)
     /// reads none.
@@ -751,10 +891,13 @@ pub struct PollPolicy {
     /// are routed to the operator's handling, a peer's research run or a
     /// line for a person ([`notify`]); none (the default) reads none.
     pub notifications: Option<notify::Notifications>,
-    /// Pass-only operator-direction search: upstream repository to topic-admitted
-    /// fork. None preserves standalone poll routing; empty admits only ours.
+    /// Pass-only operator-direction search: upstream repository to staging route
+    /// for its topic-admitted fork. None preserves standalone poll routing;
+    /// empty admits only ours.
     /// Reuses the operator search cursor; `notifications` stays optional.
-    pub notification_intake: Option<BTreeMap<String, String>>,
+    pub notification_intake: Option<BTreeMap<String, IntakeRoute>>,
+    /// Whether stage 4 can consider issues in the fallback tracker.
+    pub(crate) notification_tracker_work: bool,
     /// `brokerOutage`: where the inference broker's outages are recorded, so
     /// that a run they failed is not charged; none (the default) charges it.
     pub broker_outage: Option<BrokerOutage>,
@@ -767,7 +910,7 @@ pub struct PollPolicy {
     /// the bot's PR to its bounded fix rounds, not intake triage. Off by default.
     pub operator_review_fixes: bool,
     /// The pass's existing `assignHolds`: request the operator's review instead
-    /// of labelling a stop. Off by default; no standalone poll setting.
+    /// of labelling a stop, or the standalone poll's `assignHolds`. Off by default.
     pub assign_holds: bool,
     /// `rebaseRounds`: the rebase rounds of a pull request whose
     /// only failure is a conflict with its base,
@@ -830,6 +973,16 @@ pub struct PollPolicy {
     /// Stop repeated recovery spending after an exact-run missing-data handback.
     /// Off by default; only the trusted apply job's annotation is evidence.
     pub hold_missing_data: bool,
+    /// The pass's `pr.stopReasons` (agent-board#1119): a stop on the head a
+    /// completed run left unchanged quotes that run's checked reason, which
+    /// decides nothing. Off by default.
+    pub stop_reasons: bool,
+    /// The pass's `pr.reviewFailureReruns` (agent-board#1119): where every
+    /// failed check of the bot's unreviewed head is a job of the review
+    /// workflow's `pull_request_target` run, that run is re-run once as
+    /// [`Self::unstall`]'s review rerun is, instead of a fix round. Off by
+    /// default.
+    pub review_failure_reruns: bool,
     /// The caller's dispatch workflow, including during previews.
     pub fix_caller_workflow: Option<String>,
     /// The pass's `pr.directionFirst` (agent-board#840): the operator's
@@ -865,6 +1018,8 @@ pub struct PollPolicy {
     /// Explicit base-repository opt-in to ordinary dispatched review intake.
     pub review_dispatch_repositories: Vec<String>,
     pub draft_review_repositories: Vec<String>,
+    /// Return unheld first-party bot drafts without checkpoints to normal review.
+    pub ready_first_party_drafts: bool,
     /// Caller workflow already inventoried by pass, to avoid counting its reviews twice.
     pub review_caller_workflow: Option<String>,
     /// The pass's `wip` as its fix, rebase, continuation, answer, triage and
@@ -1157,20 +1312,36 @@ pub const OPERATOR_PATHS_LIMIT: usize = 50;
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrOptions {
+    #[serde(default)]
+    pub stalled_head_reports: usize,
     #[serde(default, deserialize_with = "maintainer_names")]
     pub maintainers: Vec<String>,
     #[serde(default)]
     pub agent_recovery: bool,
     #[serde(default)]
+    pub stack_recovery: bool,
+    #[serde(default)]
     pub queue_only_repository: Option<String>,
     #[serde(default)]
     pub hold_missing_data: bool,
+    #[serde(default)]
+    pub stop_reasons: bool,
+    #[serde(default)]
+    pub review_failure_reruns: bool,
     #[serde(default)]
     pub hold_dependencies: bool,
     #[serde(default)]
     pub supervisor_holds: bool,
     #[serde(default)]
     pub action_first: bool,
+    #[serde(default)]
+    pub red_checks: Option<RedChecks>,
+    #[serde(
+        default,
+        deserialize_with = "priority_turn::review_turn_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_turn: Option<ReviewTurn>,
     /// On unless set to `false` (agent-board#1019).
     #[serde(default)]
     pub quiet_waits: Option<bool>,
@@ -1195,6 +1366,8 @@ pub struct PrOptions {
     #[serde(default)]
     pub draft_review_repositories: Vec<String>,
     #[serde(default)]
+    pub ready_first_party_drafts: bool,
+    #[serde(default)]
     pub head_owners: Vec<String>,
     #[serde(default)]
     pub no_merge: Vec<String>,
@@ -1204,6 +1377,10 @@ pub struct PrOptions {
     pub stale_days: u64,
     #[serde(default)]
     pub fix_rounds: Option<u64>,
+    #[serde(default)]
+    pub hold_recurring_blockers: bool,
+    #[serde(default)]
+    pub wait_prior_fix: bool,
 }
 
 fn maintainer_names<'de, D: serde::Deserializer<'de>>(
@@ -1226,7 +1403,13 @@ impl PrOptions {
     /// The keys, as JSON names them.
     fn keys() -> Vec<String> {
         match serde_json::to_value(Self::default()) {
-            Ok(Value::Object(map)) => map.into_iter().map(|(key, _)| key).collect(),
+            Ok(Value::Object(map)) => map
+                .into_iter()
+                .map(|(key, _)| key)
+                // Unlike the other optional fields, an explicit null is
+                // invalid, so an unset reviewTurn is omitted on serialization.
+                .chain(["reviewTurn".to_owned()])
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1305,6 +1488,16 @@ impl PrOptions {
             self.review_pools.is_empty() || review_workflow,
             "{at}reviewPools needs {at}reviewWorkflow, the workflow it starts"
         );
+        ensure!(
+            !self.review_failure_reruns || review_workflow,
+            "{at}reviewFailureReruns needs {at}reviewWorkflow, the workflow whose runs it re-runs"
+        );
+        // A pooled review runs from the default branch, so its failure is
+        // not on the head's checks; its own reruns are `reviewPools`'.
+        ensure!(
+            !self.review_failure_reruns || self.review_pools.is_empty(),
+            "{at}reviewFailureReruns is not supported with {at}reviewPools"
+        );
         for owner in &self.head_owners {
             ensure!(
                 is_github_login(owner),
@@ -1333,6 +1526,9 @@ impl PrOptions {
                 );
             }
         }
+        if let Some(red) = self.red_checks {
+            red.validate(at)?;
+        }
         ensure!(
             self.stale_days <= stale::STALE_DAYS_LIMIT,
             "{at}staleDays is not 0 to {}",
@@ -1342,6 +1538,10 @@ impl PrOptions {
             self.fix_rounds
                 .is_none_or(|r| (1..=FIX_ROUNDS_LIMIT).contains(&r)),
             "{at}fixRounds is not 1 to {FIX_ROUNDS_LIMIT}"
+        );
+        ensure!(
+            self.stalled_head_reports <= STALLED_HEAD_REPORT_LIMIT,
+            "{at}stalledHeadReports is not 0 to {STALLED_HEAD_REPORT_LIMIT}"
         );
         Ok(())
     }
@@ -1353,9 +1553,14 @@ impl PrOptions {
             agent_recovery,
             queue_only_repository,
             hold_missing_data,
+            stop_reasons,
+            review_failure_reruns,
+            stack_recovery,
             hold_dependencies,
             supervisor_holds,
             action_first,
+            red_checks,
+            review_turn,
             quiet_waits,
             check_reruns,
             unstall,
@@ -1367,11 +1572,15 @@ impl PrOptions {
             review_pools,
             review_dispatch_repositories,
             draft_review_repositories,
+            ready_first_party_drafts,
             head_owners,
             no_merge,
             operator_paths,
             stale_days,
             fix_rounds,
+            stalled_head_reports,
+            hold_recurring_blockers,
+            wait_prior_fix,
         } = self.clone();
         policy.maintainers = maintainers
             .into_iter()
@@ -1381,7 +1590,12 @@ impl PrOptions {
         policy.agent_recovery = agent_recovery;
         policy.hold_dependencies = hold_dependencies;
         policy.hold_missing_data = hold_missing_data;
+        policy.stop_reasons = stop_reasons;
+        policy.review_failure_reruns = review_failure_reruns;
+        policy.stack_recovery = stack_recovery;
         policy.action_first = action_first;
+        policy.red_checks = red_checks;
+        policy.review_turn = review_turn;
         policy.quiet_waits = quiet_waits.unwrap_or(true);
         policy.supervisor_holds = supervisor_holds;
         policy.check_reruns = check_reruns;
@@ -1394,15 +1608,23 @@ impl PrOptions {
         policy.review_pools = review_pools;
         policy.review_dispatch_repositories = review_dispatch_repositories;
         policy.draft_review_repositories = draft_review_repositories;
+        policy.ready_first_party_drafts = ready_first_party_drafts;
         policy.head_owners = head_owners;
         policy.no_merge = no_merge;
         policy.operator_paths = operator_paths;
         policy.stale_days = stale_days;
         policy.fix_rounds = fix_rounds;
+        policy.stalled_head_reports = stalled_head_reports;
+        policy.hold_recurring_blockers = hold_recurring_blockers;
+        policy.wait_prior_fix = wait_prior_fix;
     }
 }
 
 impl PollPolicy {
+    fn cap_for(&self, repository: &str) -> Option<usize> {
+        crate::pass::pressure::cap_for(self.open_pr_cap, &self.open_pr_cap_exempt, repository)
+    }
+
     pub(crate) fn handed_over(&self, repo: &str) -> bool {
         !self.maintainers.is_empty() && self.maintainers.contains(&repo.to_ascii_lowercase())
     }
@@ -1469,8 +1691,20 @@ impl PollPolicy {
         let mut policy = Self {
             pull: None,
             publication_forks: BTreeMap::new(),
+            follow_promoted: false,
             unavailable_publication_forks: vec![],
-            open_pr_cap: None,
+            open_pr_cap: get("openPrCap")?
+                .map(|cap| {
+                    let cap = cap
+                        .as_u64()
+                        .and_then(|cap| usize::try_from(cap).ok())
+                        .context("openPrCap is not a positive integer")?;
+                    crate::pass::pressure::check_cap(cap)?;
+                    anyhow::Ok(cap)
+                })
+                .transpose()?,
+            open_pr_cap_exempt: BTreeSet::new(),
+            overlap_recovery_hours: None,
             queue_only_repository: None,
             maintainer_report: report::Destination::from_json(get("maintainerReport")?)?,
             merge_queue,
@@ -1494,6 +1728,7 @@ impl PollPolicy {
             operator_comments: comments::scopes(get("operatorComments")?)?,
             notifications: notify::Notifications::from_json(get("notifications")?)?,
             notification_intake: None,
+            notification_tracker_work: false,
             broker_outage: BrokerOutage::from_json(get("brokerOutage")?)?,
             operator_answers: get("operatorAnswers")?
                 .map(|a| a.as_bool().context("operatorAnswers is not a boolean"))
@@ -1548,15 +1783,23 @@ impl PollPolicy {
             operator_paths: Vec::new(),
             stale_days: 0,
             fix_rounds: None,
+            stalled_head_reports: 0,
+            hold_recurring_blockers: false,
+            wait_prior_fix: false,
             check_reruns: false,
             unstall: false,
             hold_missing_data: false,
+            stop_reasons: false,
+            review_failure_reruns: false,
+            stack_recovery: false,
             fix_caller_workflow: None,
             direction_first: false,
             owner_branches: false,
             fix_plans: false,
             own_space_only: false,
             action_first: false,
+            red_checks: None,
+            review_turn: None,
             quiet_waits: false,
             hold_dependencies: false,
             agent_recovery: false,
@@ -1564,8 +1807,12 @@ impl PollPolicy {
             review_pools: Vec::new(),
             review_dispatch_repositories: Vec::new(),
             draft_review_repositories: Vec::new(),
+            ready_first_party_drafts: false,
+            assign_holds: get("assignHolds")?
+                .map(|a| a.as_bool().context("assignHolds is not a boolean"))
+                .transpose()?
+                .unwrap_or(false),
             // The pass's only.
-            assign_holds: false,
             reruns: false,
             review_caller_workflow: None,
             wip: None,
@@ -1703,7 +1950,10 @@ pub trait Rest {
     }
 
     /// Opaque binding to the API host, representation and credential context.
-    /// Implementations must never return the credential itself.
+    /// Implementations must never return the credential itself. A transport
+    /// that opts into scoped caching must bind the live context check to the
+    /// credential actually used by the ensuing GET (including retries). If it
+    /// cannot prevent rotation between that check and the request, return None.
     fn cache_context(&self) -> Option<String> {
         None
     }
@@ -1721,6 +1971,9 @@ pub trait Rest {
     fn preview_pool_start(&self, _pool: &str) {}
 
     fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse>;
+    /// A listing body the poll just revalidated with its own validator.
+    fn revalidated_listing(&self, _url: &str, _body: &Value) {}
+
     /// Bypass every conditional cache, including a pass-wide wrapper. Claims
     /// need current pagination even when the first page's body is unchanged.
     fn get_fresh(&self, url: &str) -> Result<RestResponse> {
@@ -1812,9 +2065,11 @@ fn walk<'r>(follow: &BTreeSet<&'r String>, cursor: Option<&str>) -> Vec<(&'r Str
         Some(None) => (cursor.clone(), None),
         None => (None, None),
     };
-    let (before, after): (Vec<&String>, Vec<&String>) = follow
+    let (mut before, mut after): (Vec<&String>, Vec<&String>) = follow
         .iter()
         .partition(|r| at.as_ref().is_some_and(|c| r.to_ascii_lowercase() < *c));
+    before.sort_by_cached_key(|r| r.to_ascii_lowercase());
+    after.sort_by_cached_key(|r| r.to_ascii_lowercase());
     let mut turns: Vec<(&String, Turn)> = Vec::new();
     let mut last = None;
     for repo in after.into_iter().chain(before) {
@@ -1828,6 +2083,35 @@ fn walk<'r>(follow: &BTreeSet<&'r String>, cursor: Option<&str>) -> Vec<(&'r Str
     }
     turns.extend(last);
     turns
+}
+
+/// Use the high bits of a golden-ratio Weyl sequence, rather than slot mod
+/// count. A fixed stride through slots then sweeps the range even when the
+/// stride and the count share a factor. Call only with a nonempty inventory.
+fn clock_start_index(now: OffsetDateTime, count: usize) -> usize {
+    const GOLDEN_RATIO_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+    let slot = now
+        .unix_timestamp()
+        .div_euclid(crate::pass::authored::SLOT_MINUTES * 60);
+    let phase = (slot as u64).wrapping_mul(GOLDEN_RATIO_STEP);
+    ((u128::from(phase) * count as u128) >> u64::BITS) as usize
+}
+
+/// A cache-only caller loses both cursors. Vary the first repository by
+/// clock until the caller can carry the actual cut forward.
+fn clock_walk_start(
+    follow: &BTreeSet<&String>,
+    state: &State,
+    now: OffsetDateTime,
+) -> Option<String> {
+    if follow.len() < 2 || state.share_cursor.is_some() || state.action_first_cursor.is_some() {
+        return None;
+    }
+    let mut names: Vec<_> = follow.iter().map(|r| r.to_ascii_lowercase()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let start = clock_start_index(now, names.len());
+    Some(names.swap_remove(start))
 }
 
 /// A share cursor: a repository, or a pull request in one.
@@ -1888,6 +2172,8 @@ pub struct State {
     pub interval_seconds: i64,
     /// Disposable responses only; cursors and pending asks are not scoped away.
     pub response_scope: Option<String>,
+    /// Configuration and response scope for the pass's derived holds.
+    pub hold_scope: Option<String>,
     /// Responses by URL: `etag`, `last_modified`, `next` and `body`.
     pub responses: BTreeMap<String, Value>,
     /// Raw pass GET responses, separate from the poll's slimmed bodies.
@@ -1930,6 +2216,8 @@ pub struct State {
     /// response scope ([`Self::bind_responses`]), drops them; losing them
     /// costs each pull request one whole read.
     pub quiet_waits: BTreeMap<String, quiet::Quiet>,
+    /// Diagnostic-only age, keyed by the digest of a complete component.
+    pub overlap_recovery: BTreeMap<String, OverlapObservation>,
     /// `repositoriesPerPass`: the followed repository the next pass's
     /// envelope starts from ([`board_core::admission`]); none starts over.
     /// Only an applying pass moves it, and a pass without the option drops
@@ -1952,6 +2240,8 @@ pub struct State {
     /// scan resumes after it, so that the stops of a few passes cover the
     /// board. None scans in order. Losing it only starts the scan over.
     pub scan_cursor: Option<String>,
+    /// Seed of the unfinished scheduling scan, absent for a clock-ordered scan.
+    pub scan_seed: Option<u64>,
     /// The pass's `leanReads` ([`crate::pass::lean`]): stage 4's holds held
     /// again while the board shows their candidates unchanged, by issue key,
     /// at most [`crate::pass::lean::CARRY_LIMIT`]. They hold and never
@@ -1990,17 +2280,21 @@ pub struct State {
     /// The changes diff's watermarks, which the caller reads from the store
     /// and never from this file: not serialized.
     pub changes: Option<crate::changes::diff::State>,
+    /// `publicState`'s positions, which the caller reads from and writes to
+    /// its own file and never this one: not serialized.
+    pub public: Option<crate::pass::public_state::Position>,
 }
 
 impl State {
-    /// Discard only responses on a host/credential/representation/config change.
+    /// Discard responses and derived holds on a fetch scope change.
     /// In particular, pending intake and fairness cursors must survive cache loss.
     pub fn bind_responses(&mut self, scope: &str) {
         if let Some(line) = self.rebind_line(scope) {
             eprintln!("{line}");
             self.responses.clear();
             self.pass_responses.clear();
-            // Decided under another configuration or identity.
+            // Decided using a different fetch context or representation.
+            self.hold_scope = None;
             self.quiet_waits.clear();
             self.carried_holds.clear();
             self.response_scope = Some(scope.to_owned());
@@ -2022,6 +2316,19 @@ impl State {
             self.responses.len(),
             self.pass_responses.len()
         ))
+    }
+
+    /// Discard scoped responses where no credential context can confirm the
+    /// scope: a 304 is not an identity check. Other state survives, as above.
+    pub fn unbind_responses(&mut self) {
+        if self.response_scope.take().is_some() {
+            eprintln!("cache: no credential context to confirm the response scope; cold reads");
+            self.responses.clear();
+            self.pass_responses.clear();
+            self.hold_scope = None;
+            self.quiet_waits.clear();
+            self.carried_holds.clear();
+        }
     }
 
     pub fn from_json(value: &Value) -> Result<Self> {
@@ -2047,11 +2354,13 @@ impl State {
                     "operator_direction",
                     "lock_refused",
                     "quiet_waits",
+                    "overlap_recovery",
                     "follow_cursor",
                     "share_cursor",
                     "action_first_cursor",
                     "action_first_positions",
                     "scan_cursor",
+                    "scan_seed",
                     "carried_holds",
                     "issue_intake",
                     "holds_pending",
@@ -2074,24 +2383,38 @@ impl State {
             .and_then(Value::as_i64)
             .filter(|s| (MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(s))
             .context("poll state interval_seconds is missing or out of bounds")?;
+        // Keep the existing on-disk field so older binaries can read durable
+        // state and treat the combined scope as a cold cache on rollback.
+        let scope = object.get("response_scope").and_then(Value::as_str);
+        let signed = scope.is_some();
+        let (response_scope, hold_scope) = match scope {
+            Some(scope) => match scope.split_once(':') {
+                Some((responses, holds)) => (Some(responses), Some(holds)),
+                None => (Some(scope), None),
+            },
+            None => (None, None),
+        };
         let mut responses = object
             .get("responses")
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(|responses| responses.iter())
             .filter_map(|(url, entry)| {
-                if !url.starts_with(API_ROOT)
-                    || !crate::pass::cache::intact(entry)
-                    || (object.get("response_scope").is_some_and(Value::is_string)
-                        && !entry.get("digest").is_some_and(Value::is_string))
-                {
+                if !crate::pass::cache::admissible(url, entry, signed) {
                     eprintln!("cache: invalid disposable response discarded; cold read");
                     return None;
                 }
                 Some((url.clone(), entry.clone()))
             })
             .collect::<BTreeMap<_, _>>();
-        let evicted = !crate::pass::cache::bound(&mut responses).evicted.is_empty();
+        let response_limit = if signed {
+            crate::pass::cache::MAX_BYTES
+        } else {
+            crate::pass::cache::LEGACY_MAX_BYTES
+        };
+        let evicted = !crate::pass::cache::bound(&mut responses, response_limit)
+            .evicted
+            .is_empty();
         if evicted || !object.get("responses").is_some_and(Value::is_object) {
             eprintln!("cache: missing, oversized or evicted disposable responses; cold reads");
         }
@@ -2201,6 +2524,7 @@ impl State {
                 .collect::<Result<_>>()?,
         };
         let quiet_waits = quiet::from_json(object.get("quiet_waits"))?;
+        let overlap_recovery = overlap_recovery::from_json(object.get("overlap_recovery"))?;
         let cursor = |key: &str| {
             object
                 .get(key)
@@ -2242,6 +2566,14 @@ impl State {
                     .context("poll state scan_cursor is not an issue")
             })
             .transpose()?;
+        let scan_seed = object
+            .get("scan_seed")
+            .map(|seed| seed.as_u64().context("poll state scan_seed is not a u64"))
+            .transpose()?;
+        ensure!(
+            scan_seed.is_none() || scan_cursor.is_some(),
+            "poll state scan_seed requires scan_cursor"
+        );
         let carried_holds = crate::pass::lean::from_json(object.get("carried_holds"))?;
         let authored_cursor = cursor("authored_cursor")?;
         let issue_intake: BTreeMap<String, String> = object
@@ -2287,9 +2619,9 @@ impl State {
             .map(crate::pass::maintain::Day::from_json)
             .transpose()?;
         Ok(Self {
-            response_scope: object
-                .get("response_scope")
-                .and_then(Value::as_str)
+            response_scope: response_scope.map(str::to_owned),
+            hold_scope: hold_scope
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(str::to_owned),
             interval_seconds,
             responses,
@@ -2303,11 +2635,13 @@ impl State {
             operator_direction,
             lock_refused,
             quiet_waits,
+            overlap_recovery,
             follow_cursor,
             share_cursor,
             action_first_cursor,
             action_first_positions,
             scan_cursor,
+            scan_seed,
             carried_holds,
             issue_intake,
             holds_pending,
@@ -2323,6 +2657,7 @@ impl State {
                 .get("changes_sweep")
                 .and_then(|v| serde_json::from_value(v.clone()).ok()),
             changes: None,
+            public: None,
         })
     }
 
@@ -2336,7 +2671,10 @@ impl State {
             state["pass_responses"] = json!(self.pass_responses);
         }
         if let Some(scope) = &self.response_scope {
-            state["response_scope"] = scope.as_str().into();
+            state["response_scope"] = match &self.hold_scope {
+                Some(holds) => format!("{scope}:{holds}").into(),
+                None => scope.as_str().into(),
+            };
         }
         if let Some(cursor) = &self.operator_cursor {
             state["operator_cursor"] = cursor.as_str().into();
@@ -2365,6 +2703,9 @@ impl State {
         if !self.quiet_waits.is_empty() {
             state["quiet_waits"] = json!(self.quiet_waits);
         }
+        if !self.overlap_recovery.is_empty() {
+            state["overlap_recovery"] = json!(self.overlap_recovery);
+        }
         if let Some(cursor) = &self.follow_cursor {
             state["follow_cursor"] = cursor.as_str().into();
         }
@@ -2379,6 +2720,9 @@ impl State {
         }
         if let Some(cursor) = &self.scan_cursor {
             state["scan_cursor"] = cursor.as_str().into();
+            if let Some(seed) = self.scan_seed {
+                state["scan_seed"] = seed.into();
+            }
         }
         if !self.carried_holds.is_empty() {
             state["carried_holds"] = json!(self.carried_holds);
@@ -2448,6 +2792,21 @@ fn nodes<'a>(value: &'a Value, pointer: &str) -> &'a [Value] {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// The one issue in `repo` that `pull` closes, from a complete closing
+/// references page; none where it closes none, several, or one elsewhere.
+/// A stalled-head receipt names it so that a diagnosis has its target.
+fn linked_issue(pull: &Value, repo: &str) -> Option<u64> {
+    if pull.pointer("/closingIssuesReferences/pageInfo/hasNextPage") != Some(&json!(false)) {
+        return None;
+    }
+    match nodes(pull, "/closingIssuesReferences/nodes") {
+        [issue] if text(issue, "/repository/nameWithOwner").eq_ignore_ascii_case(repo) => {
+            issue["number"].as_u64().filter(|n| *n > 0)
+        }
+        _ => None,
+    }
 }
 
 fn short(sha: &str) -> &str {
@@ -2539,7 +2898,7 @@ pub struct Checks {
 /// false on drafts, so it is not enough alone). A repository that requires
 /// nothing is judged on all its checks.
 pub fn classify_checks(pull: &Value, required: &[Value]) -> Checks {
-    judge_checks(pull, required, false)
+    judge_checks(pull, required, false, None)
 }
 
 /// [`classify_checks`] for a head the poll merges itself: every check on it
@@ -2549,7 +2908,7 @@ pub fn classify_checks(pull: &Value, required: &[Value]) -> Checks {
 /// checks would otherwise let a failed one through (cgwalters-forge/actions#79
 /// merged with its `egress-policy` job failing).
 pub fn classify_all_checks(pull: &Value, required: &[Value]) -> Checks {
-    judge_checks(pull, required, true)
+    judge_checks(pull, required, true, None)
 }
 
 /// Whether a base branch's rules (`GET rules/branches/{b}`) merge through a
@@ -2562,10 +2921,8 @@ fn merge_queued(rules: &Value) -> Result<bool> {
         .any(|r| r["type"] == "merge_queue"))
 }
 
-fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
-    // Name, URL, required flag, state, app, and whether it is the review
-    // status (a StatusContext; a check run of that name is an ordinary check).
-    type Check<'a> = (&'a str, Option<&'a str>, bool, &'a str, Option<u64>, bool);
+/// The same rollup entries are used to judge checks and attribute failures.
+fn current_check_contexts(pull: &Value) -> impl Iterator<Item = &Value> {
     let all_runs = nodes(
         pull,
         "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes",
@@ -2598,12 +2955,33 @@ fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
             *top = (*top).max(id);
         }
     }
-    let superseded = |c: &Value| matches!((run_key(c).and_then(|k| newest.get(&k)), id(c)), (Some(top), Some(this)) if *top > this);
-    let checks: Vec<Check<'_>> = all_runs
-        .iter()
-        .filter(|c| !superseded(c))
+    all_runs.iter().filter(move |c| {
+        !matches!((run_key(c).and_then(|k| newest.get(&k)), id(c)), (Some(top), Some(this)) if *top > this)
+    })
+}
+
+fn judge_checks(
+    pull: &Value,
+    required: &[Value],
+    every: bool,
+    timeout: Option<(RedChecks, OffsetDateTime)>,
+) -> Checks {
+    // Name, URL, required flag, state, app, and whether it is the review
+    // status (a StatusContext; a check run of that name is an ordinary check).
+    type Check<'a> = (
+        &'a str,
+        Option<&'a str>,
+        bool,
+        &'a str,
+        Option<u64>,
+        bool,
+        bool,
+    );
+    let checks: Vec<Check<'_>> = current_check_contexts(pull)
         .map(|c| {
             let flag = c["isRequired"].as_bool().unwrap_or(false);
+            let expired =
+                |field: &str| timeout.is_some_and(|(red, now)| red.expired(c[field].as_str(), now));
             if c["__typename"] == "CheckRun" {
                 let state = if c["status"] == "COMPLETED" {
                     c["conclusion"].as_str().unwrap_or("")
@@ -2618,12 +2996,21 @@ fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
                     c.pointer("/checkSuite/app/databaseId")
                         .and_then(Value::as_u64),
                     false,
+                    state == "PENDING" && expired("startedAt"),
                 )
             } else {
                 let name = text(c, "/context");
                 let review = name == REVIEW_CONTEXT;
                 let state = text(c, "/state");
-                (name, c["targetUrl"].as_str(), flag, state, None, review)
+                (
+                    name,
+                    c["targetUrl"].as_str(),
+                    flag,
+                    state,
+                    None,
+                    review,
+                    matches!(state, "PENDING" | "EXPECTED") && expired("createdAt"),
+                )
             }
         })
         .collect();
@@ -2638,7 +3025,7 @@ fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
                 .and_then(Value::as_u64)
                 .is_none_or(|id| Some(id) == integration)
     };
-    for (name, _, flag, _, integration, _) in &checks {
+    for (name, _, flag, _, integration, _, _) in &checks {
         if *flag && !names.iter().any(|r| matches(r, name, *integration)) {
             names.push(json!({"context": name, "integration_id": integration}));
         }
@@ -2648,16 +3035,22 @@ fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
     // an explicitly required status remains an independent merge requirement.
     let relevant = checks
         .iter()
-        .filter(|(name, _, _, _, integration, review)| {
+        .filter(|(name, _, _, _, integration, review, _)| {
             (all && !review) || names.iter().any(|r| matches(r, name, *integration))
         });
     let mut out = Checks {
         every,
         ..Checks::default()
     };
-    for (name, url, _, state, _, _) in relevant {
+    for (name, url, _, state, _, _, expired) in relevant {
         if FAILED.contains(state) {
             out.failed.push(((*name).into(), url.map(str::to_owned)));
+        } else if *expired && let Some((red, _)) = timeout {
+            // A pending job has no failure log and cannot be rerun.
+            out.failed.push((
+                format!("{name} (pending for over {}h)", red.pending_hours()),
+                None,
+            ));
         } else if !PASSED.contains(state) {
             out.pending.push((*name).into());
         }
@@ -2666,12 +3059,60 @@ fn judge_checks(pull: &Value, required: &[Value], every: bool) -> Checks {
     for name in names {
         if !checks
             .iter()
-            .any(|(n, _, _, _, integration, _)| matches(&name, n, *integration))
+            .any(|(n, _, _, _, integration, _, _)| matches(&name, n, *integration))
         {
             out.pending.push(context(&name));
         }
     }
     out
+}
+
+/// Whether each of the head's `failed` checks ([`judge_checks`]) is only a
+/// failed job of the exact `pull_request_target` review run, by its path,
+/// workflow and event in the head's rollup:
+/// a check's name, link or title is anyone's to copy. A name some other
+/// check failed under too, a status, or a check not in the rollup (such as
+/// a merge-group one or a check pending past `redChecks`) is not, and
+/// neither is no failure.
+fn review_failures_only(
+    pull: &Value,
+    failed: &[(String, Option<String>)],
+    run_path: &str,
+    workflow: u64,
+) -> bool {
+    let name = |c: &Value| {
+        if c["__typename"] == "CheckRun" {
+            text(c, "/name").to_owned()
+        } else {
+            text(c, "/context").to_owned()
+        }
+    };
+    let failing = |c: &Value| {
+        let state = if c["__typename"] != "CheckRun" {
+            text(c, "/state")
+        } else if c["status"] == "COMPLETED" {
+            text(c, "/conclusion")
+        } else {
+            ""
+        };
+        FAILED.contains(&state)
+    };
+    let review = |c: &Value| {
+        c["__typename"] == "CheckRun"
+            && c["checkSuite"]["workflowRun"]["event"] == REVIEW_EVENT
+            && c["checkSuite"]["workflowRun"]["resourcePath"] == run_path
+            && c["checkSuite"]["workflowRun"]["workflow"]["databaseId"].as_u64() == Some(workflow)
+    };
+    if failed.is_empty() {
+        return false;
+    }
+    let rollup: Vec<_> = current_check_contexts(pull)
+        .filter(|c| failing(c))
+        .collect();
+    failed.iter().all(|(failed, _)| {
+        let mut same = rollup.iter().copied().filter(|c| name(c) == *failed);
+        same.clone().next().is_some() && same.all(review)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2731,10 +3172,10 @@ fn head_verdict<'a>(pull: &'a Value, config: &Config, review_run: Option<&Value>
 /// the old base's workflow, which could wait out the retarget to approve. A
 /// change whose time cannot be read is taken to be newer than any review.
 fn reviewed_on_base(pull: &Value, config: &Config, review_run: Option<&Value>) -> bool {
-    let Some(change) = nodes(pull, "/baseChange/nodes").last() else {
+    let Some(changed) = base_changed(pull) else {
         return true;
     };
-    let Some(changed) = timestamp(change["createdAt"].as_str()) else {
+    let Some(changed) = changed else {
         return false;
     };
     let after = |at: Option<&str>| timestamp(at).is_some_and(|at| at > changed);
@@ -2742,6 +3183,92 @@ fn reviewed_on_base(pull: &Value, config: &Config, review_run: Option<&Value>) -
     head_verdict(pull, config, review_run).is_some_and(|(_, r)| {
         after(r["submittedAt"].as_str())
             && (operator || after(review_run.and_then(|run| run["run_started_at"].as_str())))
+    })
+}
+
+/// Whether a base is, or was, a stack branch: any `dispatch/` branch other
+/// than the default. This reads GitHub's refs, so it is deliberately wider
+/// than [`crate::stack::validate_branch`], which bounds workflow inputs.
+fn stack_base(branch: &str, default: &str) -> bool {
+    branch != default && branch.starts_with(crate::stack::STACK_BRANCH_PREFIX)
+}
+
+/// When the pull request's base last changed: `None` if it never did, and
+/// `Some(None)` if a change's time cannot be read. With stack recovery the
+/// pull request also carries GitHub's automatic retargets, which
+/// `baseChange` leaves out, and force-pushes of a stack base, but not of
+/// another; every freshness gate reads them here.
+fn base_changed(pull: &Value) -> Option<Option<OffsetDateTime>> {
+    let changes: Vec<&Value> = nodes(pull, "/baseChange/nodes")
+        .last()
+        .into_iter()
+        .chain(nodes(pull, "/stackChange/nodes"))
+        .chain(stack_rewrites(pull))
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    changes
+        .iter()
+        .map(|c| timestamp(c["createdAt"].as_str()))
+        .collect::<Option<Vec<_>>>()
+        .map(|times| times.into_iter().max())
+        .or(Some(None))
+}
+
+/// The read force-pushes of a stack base, or of a branch GitHub no longer
+/// names while the pull request may have had a stack base, oldest first.
+fn stack_rewrites(pull: &Value) -> impl Iterator<Item = &Value> {
+    let default = text(pull, "/baseRepository/defaultBranchRef/name");
+    nodes(pull, "/stackRewrite/nodes").iter().filter(move |c| {
+        let rewritten = text(c, "/ref/name");
+        if rewritten.is_empty() {
+            stack_base_until(pull, timestamp(c["createdAt"].as_str()))
+        } else {
+            stack_base(rewritten, default)
+        }
+    })
+}
+
+/// The branch a stack-recovery retarget event moved the pull request off.
+fn retarget_from(event: &Value) -> Option<&str> {
+    match text(event, "/__typename") {
+        "AutomaticBaseChangeSucceededEvent" => Some(text(event, "/oldBase")),
+        "BaseRefChangedEvent" => Some(text(event, "/previousRefName")),
+        _ => None,
+    }
+}
+
+/// Whether the pull request may have had a stack base at any time up to
+/// `at` (`None`: any time). Only complete retarget history with readable
+/// times can rule one out; force-push evidence that does not name its
+/// branch rests on it.
+fn stack_base_until(pull: &Value, at: Option<OffsetDateTime>) -> bool {
+    if pull.pointer("/stackChange/pageInfo/hasPreviousPage") != Some(&Value::Bool(false))
+        || !pull["stackChange"]["nodes"].is_array()
+    {
+        return true;
+    }
+    let default = text(pull, "/baseRepository/defaultBranchRef/name");
+    // Each retarget's source was the base from the previous retarget (or
+    // the start) until it; the current base has been since the last. A
+    // time that cannot be read may be before `at`.
+    let mut since = None;
+    let mut bases = Vec::new();
+    for event in nodes(pull, "/stackChange/nodes") {
+        let Some(from) = retarget_from(event) else {
+            return true;
+        };
+        bases.push((from, since));
+        since = Some(timestamp(event["createdAt"].as_str()));
+    }
+    bases.push((text(pull, "/baseRefName"), since));
+    bases.into_iter().any(|(base, since)| {
+        stack_base(base, default)
+            && since
+                .flatten()
+                .zip(at)
+                .is_none_or(|(since, at)| since <= at)
     })
 }
 
@@ -2769,16 +3296,22 @@ type ReviewStep = (Decision, Option<(u64, Option<String>)>);
 fn verdicts<'a>(pull: &'a Value, config: &Config) -> (Verdict<'a>, Verdict<'a>) {
     let at_head = reviews_at_head(pull);
     // An app's slug may be a user's login too: the type tells them apart.
-    let operator_review = |r: &Value| {
-        text(r, "/author/__typename") == "User" && text(r, "/author/login") == config.operator
-    };
-    let job_counts = config.review_workflow.is_some()
-        && from_fork(pull, &config.bot)
-        && pull["baseRepository"]["isPrivate"] == false;
     (
-        newest_verdict(&at_head, operator_review, false),
-        job_counts.then(|| job_verdict(pull)).flatten(),
+        newest_verdict(&at_head, |r| operator_review(r, config), false),
+        job_can_review(pull, config)
+            .then(|| job_verdict(pull))
+            .flatten(),
     )
+}
+
+fn job_can_review(pull: &Value, config: &Config) -> bool {
+    config.review_workflow.is_some()
+        && from_fork(pull, &config.bot)
+        && pull["baseRepository"]["isPrivate"] == false
+}
+
+fn operator_review(review: &Value, config: &Config) -> bool {
+    text(review, "/author/__typename") == "User" && text(review, "/author/login") == config.operator
 }
 
 /// The pull request's reviews of its head.
@@ -2793,11 +3326,12 @@ fn reviews_at_head(pull: &Value) -> Vec<&Value> {
 /// The review job's newest verdict on the head, whether or not it counts
 /// ([`verdicts`] says where it may).
 fn job_verdict(pull: &Value) -> Verdict<'_> {
-    let job_review = |r: &Value| {
-        text(r, "/author/__typename") == "Bot"
-            && r.pointer("/author/databaseId").and_then(Value::as_u64) == Some(ACTIONS_BOT_ID)
-    };
     newest_verdict(&reviews_at_head(pull), job_review, true)
+}
+
+fn job_review(review: &Value) -> bool {
+    text(review, "/author/__typename") == "Bot"
+        && review.pointer("/author/databaseId").and_then(Value::as_u64) == Some(ACTIONS_BOT_ID)
 }
 
 /// The repository and id of the run named by the one gh-aw marker in a
@@ -3007,6 +3541,8 @@ pub struct Marker {
     pub queue: Option<QueueState>,
     /// Continuation rounds used, counted apart from fix rounds.
     pub continued: u64,
+    /// Rounds carried across a machine grant for the checkpoint cap only.
+    pub continued_before_grant: u64,
     /// Whether the run `sha` and `run` name is a continuation, not a fix.
     pub continuing: bool,
     /// Whether a continuation round ran on this branch before its counts
@@ -3184,6 +3720,9 @@ impl Marker {
         if self.continued > 0 {
             state["continued"] = self.continued.into();
         }
+        if self.continued_before_grant > 0 {
+            state["continued_before_grant"] = self.continued_before_grant.into();
+        }
         if self.continuing {
             state["continuing"] = true.into();
         }
@@ -3261,6 +3800,11 @@ impl Marker {
         self.continued > 0 || self.continued_before
     }
 
+    /// A machine grant renews other continuation rounds, not the checkpoint cap.
+    fn checkpoint_rounds_used(&self) -> u64 {
+        self.continued.saturating_add(self.continued_before_grant)
+    }
+
     /// The marker an operator reset starts from: fresh counts, keeping only
     /// whether a continuation ran here, which the reset does not undo.
     fn reset(&self) -> Marker {
@@ -3281,6 +3825,16 @@ impl Marker {
         } else {
             format!("fix round {}", self.rounds)
         }
+    }
+
+    /// `rounds` without the diagnostic round counted in it.
+    fn ordinary_rounds(&self) -> u64 {
+        self.rounds.saturating_sub(u64::from(self.diagnosed))
+    }
+
+    /// Whether the ordinary fix rounds of [`PollPolicy::fix_rounds`] are spent.
+    fn fix_limit(&self, config: &Config) -> bool {
+        self.ordinary_rounds() >= config.policy.fix_rounds()
     }
 }
 
@@ -3358,6 +3912,9 @@ pub fn find_marker(comments: &[Value], login: &str) -> Marker {
             queue: QueueState::from_json(&state["queue"]),
             // More than any cap reads as the cap reached, not as none used.
             continued: state["continued"]
+                .as_u64()
+                .map_or(0, |c| c.min(CONTINUATION_ROUNDS_LIMIT)),
+            continued_before_grant: state["continued_before_grant"]
                 .as_u64()
                 .map_or(0, |c| c.min(CONTINUATION_ROUNDS_LIMIT)),
             continuing: state["continuing"].as_bool().unwrap_or(false),
@@ -3480,6 +4037,23 @@ fn is_held(pull: &Value) -> bool {
     holds(nodes(pull, "/labels/nodes"))
 }
 
+/// A receipt claims a fresh stop only when the label read establishes that
+/// neither a stop nor a hold is already on the PR. This does not gate writes.
+fn stall_labels_clear(pull: &Value) -> bool {
+    pull.pointer("/labels/pageInfo/hasNextPage") == Some(&Value::Bool(false))
+        && pull
+            .pointer("/labels/nodes")
+            .and_then(Value::as_array)
+            .is_some_and(|labels| {
+                !holds(labels)
+                    && labels.iter().all(|label| {
+                        label["name"]
+                            .as_str()
+                            .is_some_and(|name| !name.eq_ignore_ascii_case(LABEL))
+                    })
+            })
+}
+
 /// The bot's own pull request from its fork, whatever the head branch: a
 /// dispatch run's `dispatch/` head, or another the bot pushed, such as the
 /// release train's bumps (agent-board#142). Who can push to a head of the
@@ -3573,18 +4147,19 @@ fn placeholder_commits(pull: &Value) -> bool {
         .any(|n| is_placeholder(text(n, "/commit/messageHeadline")))
 }
 
+fn partial_handback(title: &str, body: &str) -> bool {
+    title.trim_start().starts_with(PARTIAL_TITLE_PREFIX)
+        || body.trim_start().starts_with(PARTIAL_BODY_PREFIX)
+}
+
 /// What is wrong with the title and description, which no fix run can change.
 fn undescribed(pull: &Value) -> Vec<&'static str> {
     let title = text(pull, "/title").trim();
-    let partial = title.starts_with(PARTIAL_TITLE_PREFIX)
-        || text(pull, "/body")
-            .trim_start()
-            .starts_with(PARTIAL_BODY_PREFIX);
     let mut out = Vec::new();
     if is_placeholder(title) {
         out.push("its title is the harness placeholder");
     }
-    if partial {
+    if partial_handback(title, text(pull, "/body")) {
         out.push("it is marked as partial work");
     }
     out
@@ -3690,8 +4265,7 @@ fn head_description(pull: &Value) -> Option<(String, String)> {
         && !body.is_empty()
         && body.chars().count() <= BODY_LIMIT;
     let harness = is_placeholder(subject)
-        || subject.starts_with(PARTIAL_TITLE_PREFIX)
-        || body.starts_with(PARTIAL_BODY_PREFIX)
+        || partial_handback(subject, &body)
         || !matches!(find_checkpoint(message), Ok(None));
     (fits && !harness).then(|| (subject.to_owned(), body.to_owned()))
 }
@@ -4189,6 +4763,14 @@ pub struct Decision {
     pub waiting: WaitReason,
     /// Controller-owned category, never inferred from diagnostic prose.
     pub infrastructure: Option<crate::stop::Cause>,
+    /// A stop because the marker's completed run left the head unchanged,
+    /// whose reason [`PollPolicy::stop_reasons`] quotes. A step that replaces
+    /// the stop, such as a broken stack's, does not carry it.
+    pub empty_run: bool,
+    /// This decision came from exhausting the ordinary fix-round budget.
+    pub fix_limit: bool,
+    /// Exhaustion of a review fix, not of a rebase, continuation or queue retry.
+    fix_exhausted: bool,
 }
 
 /// Wait semantics decided by the poll, independent of diagnostic wording.
@@ -4196,7 +4778,13 @@ pub struct Decision {
 pub enum WaitReason {
     Person,
     Unreviewed,
-    Followed { since: Option<OffsetDateTime> },
+    Followed {
+        since: Option<OffsetDateTime>,
+    },
+    /// A known, overlapping entry in this repository's merge queue.
+    Queue {
+        blocker: u64,
+    },
 }
 
 impl Decision {
@@ -4209,12 +4797,20 @@ impl Decision {
     /// own. An operator's answer or comments that pushed nothing is theirs,
     /// whatever ended the run; so is a stale stop's round, whose close
     /// ([`stale`]) needs the operator's label to stay on.
-    fn empty_round(self, marker: &Marker) -> Self {
+    fn empty_round(mut self, config: &Config, marker: &Marker) -> Self {
+        // Classify the exhausted no-new-head stop wherever the run was checked.
+        self.fix_limit =
+            !marker.answering && !marker.continuing && !marker.rebasing && marker.fix_limit(config);
         if marker.answering || !marker.comments.is_empty() {
             self
         } else {
             self.infrastructure(crate::stop::Cause::EmptyFix)
         }
+    }
+
+    fn empty_run(mut self) -> Self {
+        self.empty_run = true;
+        self
     }
 
     fn followed(mut self, since: Option<OffsetDateTime>) -> Self {
@@ -4253,6 +4849,9 @@ fn step(action: &'static str, reason: impl Into<String>) -> Decision {
         queue: None,
         waiting: WaitReason::Person,
         infrastructure: None,
+        empty_run: false,
+        fix_limit: false,
+        fix_exhausted: false,
     }
 }
 
@@ -4353,23 +4952,26 @@ fn supervisor_text(cause: crate::stop::Cause, reason: &str) -> String {
     )
 }
 
+/// Unicode bidirectional formatting characters, which `char::is_control`
+/// misses: in a run's excerpt they could visually reorder the bot's text.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A run can explain its stop, but must not mint poll markers, mentions or
-/// Markdown links in the bot's comment. Keep the excerpt on the supervisor's
-/// single reason line, within the same bound as the executor's reader.
-fn append_fix_reason(reason: &mut String, message: &str) {
+/// Markdown links in the bot's comment, or reorder its text. The excerpt,
+/// with its ellipsis, takes at most `bytes`.
+fn fix_reason_excerpt(message: &str, bytes: usize) -> Option<String> {
     use std::fmt::Write as _;
 
-    use crate::stop::RUN_REPORTED;
-
     const ELLIPSIS: &str = "…";
-    let limit = crate::stop::SUPERVISOR_REASON_BYTES
-        .saturating_sub("[empty-fix] ".len() + reason.len() + RUN_REPORTED.len() + ELLIPSIS.len());
+    let limit = bytes.saturating_sub(ELLIPSIS.len());
     let mut excerpt = String::new();
     for c in message
         .split_whitespace()
         .flat_map(|word| word.chars().chain([' ']))
     {
-        if c.is_control() {
+        if c.is_control() || is_bidi_control(c) {
             continue;
         }
         let before = excerpt.len();
@@ -4386,10 +4988,8 @@ fn append_fix_reason(reason: &mut String, message: &str) {
             break;
         }
     }
-    if limit > 0 && !excerpt.is_empty() {
-        reason.push_str(RUN_REPORTED);
-        reason.push_str(excerpt.trim_end());
-    }
+    let excerpt = excerpt.trim_end();
+    (limit > 0 && !excerpt.is_empty()).then(|| excerpt.to_owned())
 }
 
 /// The step for a head the marker's run was started for, fix or continuation:
@@ -4502,7 +5102,8 @@ fn started(
                     short(head)
                 ),
             )
-            .empty_round(marker);
+            .empty_round(config, marker)
+            .empty_run();
         }
     }
     if marker.run.is_none() && older_than(now, marker.at.as_deref(), FIX_RUN_TIMEOUT_SECONDS) {
@@ -4513,7 +5114,7 @@ fn started(
                 short(head)
             ),
         )
-        .empty_round(marker);
+        .empty_round(config, marker);
     }
     step("wait", format!("{round}{RUNNING}{}", short(head))).followed(since)
 }
@@ -4615,8 +5216,8 @@ pub fn decide(
     }
     // A draft is a checkpoint now that agentic-job opens complete work ready
     // (agentic-job#691): it is continued before anything else, as its checks
-    // and review are of unfinished work. A draft without one is no longer
-    // marked ready on its checks; see below.
+    // and review are of unfinished work. Green checks are not evidence of
+    // completion and do not authorize taking a draft out of draft.
     let draft = pull["isDraft"].as_bool().unwrap_or(false);
     let midstream = harness && draft && no_merge(config, pull);
     if harness && draft {
@@ -4643,6 +5244,9 @@ pub fn decide(
                     queue: None,
                     waiting: WaitReason::Person,
                     infrastructure: None,
+                    empty_run: false,
+                    fix_limit: false,
+                    fix_exhausted: false,
                 };
                 let refits = !config.policy.agent_recovery
                     && config.policy.unstall
@@ -4661,12 +5265,16 @@ pub fn decide(
                         short(head)
                     ));
                 }
-                if marker.continued >= rounds {
+                let used = if config.policy.agent_recovery {
+                    marker.checkpoint_rounds_used()
+                } else {
+                    marker.continued
+                };
+                if used >= rounds {
                     return recovery::exhausted(
                         config,
                         format!(
-                            "{} of {rounds} continuation rounds used and {} is still a draft ({why})",
-                            marker.continued,
+                            "{used} of {rounds} continuation rounds used and {} is still a draft ({why})",
                             short(head)
                         ),
                     );
@@ -4679,6 +5287,9 @@ pub fn decide(
                     queue: None,
                     waiting: WaitReason::Person,
                     infrastructure: None,
+                    empty_run: false,
+                    fix_limit: false,
+                    fix_exhausted: false,
                 };
             }
         }
@@ -4752,6 +5363,9 @@ pub fn decide(
                 queue: None,
                 waiting: WaitReason::Person,
                 infrastructure: None,
+                empty_run: false,
+                fix_limit: false,
+                fix_exhausted: false,
             };
         }
         // The diagnostic round is one more, counted in `rounds` as the next
@@ -4770,6 +5384,9 @@ pub fn decide(
                 queue: None,
                 waiting: WaitReason::Person,
                 infrastructure: None,
+                empty_run: false,
+                fix_limit: false,
+                fix_exhausted: false,
             };
         }
         if marker.rounds >= rounds || marker.diagnosed {
@@ -4781,10 +5398,14 @@ pub fn decide(
             } else {
                 format!("{} fix rounds", marker.rounds)
             };
-            return recovery::exhausted(
-                config,
-                format!("{used} used and {} still fails ({why})", short(head)),
-            );
+            return Decision {
+                fix_limit: marker.fix_limit(config),
+                fix_exhausted: review == Some(Review::ChangesRequested),
+                ..recovery::exhausted(
+                    config,
+                    format!("{used} used and {} still fails ({why})", short(head)),
+                )
+            };
         }
         return Decision {
             action: "fix",
@@ -4801,6 +5422,9 @@ pub fn decide(
             queue: None,
             waiting: WaitReason::Person,
             infrastructure: None,
+            empty_run: false,
+            fix_limit: false,
+            fix_exhausted: false,
         };
     }
     let unwritten = undescribed(pull);
@@ -4892,8 +5516,20 @@ pub fn decide(
     // no checkpoint says nothing of how to go on: a person marks it ready or
     // continues it. Marking it ready on green checks, as before, would send
     // unfinished work to review and the merge queue.
+    // `readyFirstPartyDrafts` only replaces this fallback, after every
+    // recovery path above has passed it by; what it refuses stays here.
     if draft {
-        return if harness {
+        return if harness && first_party_draft(config, pull) && !placeholder_commits(pull) {
+            match draft_readiness_hold(pull) {
+                Some(why) => draft_handoff(why),
+                None if marker.sha.as_deref() == Some(head)
+                    && fix_run.is_none_or(|run| run["conclusion"] != "success") =>
+                {
+                    draft_handoff(UNSUCCESSFUL_DRAFT_ROUND)
+                }
+                None => step("ready", "first-party bot draft has no checkpoint").followed(None),
+            }
+        } else if harness {
             step(
                 "needs-human",
                 "a draft with no checkpoint; mark it ready if the work is complete",
@@ -5059,7 +5695,7 @@ fn slim_runs(list: &Value) -> Value {
         .map_or(&[][..], Vec::as_slice);
     let slim = |run: &Value| {
         let mut slim = slim_run(run);
-        for key in ["conclusion", "run_attempt", "created_at"] {
+        for key in ["conclusion", "run_attempt", "created_at", "workflow_id"] {
             slim[key] = run[key].clone();
         }
         slim
@@ -5131,15 +5767,62 @@ fn describe(repo: &str, event: &Value, config: &Config) -> Option<String> {
 /// Read-only backpressure observations shared by the pass's poll phases.
 #[derive(Clone, Default)]
 struct Pressure {
+    recovery: BTreeMap<String, overlap_recovery::Observations>,
+    /// Cap waiters whose round scope the overlap diagnostic has yet to check.
+    scope_checks: Vec<(String, (String, String, u64), Value)>,
+    /// Repositories this pass merged or queued a pull request in, or a
+    /// preview would have: their census predates the base it leaves.
+    landed: BTreeSet<String>,
+    /// The repairs this pass started, in any turn, and the head branches a
+    /// run or branch update can push: a census naming either predates them.
+    /// Judged only by the final census, so no later observation hides one.
+    started: Starts,
+    /// The head branch of the pull request [`Pass::pull`] read last.
+    read: Option<Branch>,
     open: BTreeMap<String, Vec<Value>>,
     files: BTreeMap<(String, u64), Option<BTreeSet<String>>>,
     stopped: BTreeMap<(String, u64), bool>,
+}
+
+/// A pull request's head branch: its lowercased repository and ref.
+pub(crate) type Branch = (String, String);
+
+pub(crate) fn head_branch(pull: &Value) -> Branch {
+    (
+        text(pull, "/headRepository/nameWithOwner").to_ascii_lowercase(),
+        text(pull, "/headRefName").to_owned(),
+    )
+}
+
+/// The runs a pass started, or a preview would have: the items each went
+/// out for and, where its start read them, the head branches each can push.
+#[derive(Clone, Default)]
+pub(crate) struct Starts {
+    pub(crate) items: BTreeSet<(String, u64)>,
+    pub(crate) branches: BTreeSet<Branch>,
+}
+
+impl Pressure {
+    /// Runs started on pull requests after their observation, by this poll
+    /// or the enclosing pass: that evidence no longer says a repair stalls.
+    fn started(&mut self, started: &Starts) {
+        self.started.items.extend(
+            started
+                .items
+                .iter()
+                .map(|(repo, number)| (repo.to_ascii_lowercase(), *number)),
+        );
+        self.started
+            .branches
+            .extend(started.branches.iter().cloned());
+    }
 }
 
 /// The result of one pass.
 #[derive(Clone, Default)]
 pub struct Outcome {
     pressure: Pressure,
+    pub(crate) overlap: Option<PendingOverlap>,
     pub(crate) open_pr_counts: BTreeMap<String, usize>,
     pub(crate) approved_read: bool,
     pub(crate) decided: BTreeSet<(String, u64)>,
@@ -5155,6 +5838,8 @@ pub struct Outcome {
     /// Fenced maintainer report, printed verbatim by the CLI in a dry run.
     pub maintainer_report: Option<String>,
     pub lines: Vec<String>,
+    /// Receipt data keyed by its decision line's index in `lines`.
+    pub stalled_heads: BTreeMap<usize, Value>,
     pub errors: usize,
     pub failed_operations: Vec<String>,
     pub activity: usize,
@@ -5174,6 +5859,8 @@ pub struct Outcome {
     /// The step this pass decided for each followed pull request of the
     /// bot it decided one for.
     pub steps: Vec<Stepped>,
+    /// Merge-queue decisions for the pass, including non-bot merge authors.
+    pub(crate) queue_observations: BTreeMap<(String, u64), QueueObservation>,
     /// The followed repositories, lower case, of which this pass decided no
     /// step for some pull request: outside its envelope, or a read that
     /// failed. Any of those may wait on the operator too.
@@ -5184,6 +5871,46 @@ pub struct Outcome {
     pub unchanged: BTreeMap<String, usize>,
     /// The state to keep for the next pass; its interval is the next gap.
     pub state: State,
+}
+
+/// A hosted poll's census, awaiting checks that may use only the resources
+/// left after the enclosing pass has finished ordinary forge work.
+#[derive(Clone)]
+pub(crate) struct PendingOverlap {
+    pressure: Pressure,
+    history: overlap_recovery::History,
+    followed: BTreeSet<String>,
+}
+
+impl PendingOverlap {
+    pub(crate) fn finish<R: Rest, G: Transport>(
+        self,
+        (rest, graphql): (&R, &G),
+        config: &Config,
+        now: OffsetDateTime,
+        (undecided, started): (&BTreeSet<String>, &Starts),
+        lines: &mut Vec<String>,
+    ) -> overlap_recovery::History {
+        let Some(hours) = config.policy.overlap_recovery_hours else {
+            return BTreeMap::new();
+        };
+        let mut pass = Pass::new(rest, graphql, config, now);
+        pass.pressure = self.pressure;
+        pass.followed = self.followed;
+        // The enclosing pass's final stage owns the remaining budget. A cut
+        // in the PR stage affects only the repositories it left undecided.
+        pass.remaining = usize::MAX;
+        pass.check_overlap_scope(undecided, lines);
+        pass.pressure.started(started);
+        overlap_recovery::advance(
+            &pass.pressure,
+            &self.history,
+            (undecided, lines),
+            (&config.dispatch_repo, &config.operator, &config.bot),
+            hours,
+            now,
+        )
+    }
 }
 
 impl Outcome {
@@ -5261,6 +5988,18 @@ pub struct Stepped {
     pub waiting: WaitReason,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueObservation {
+    Waiting(u64),
+    HeldMerge,
+}
+
+#[derive(Default)]
+struct PullObservations {
+    stalled_head: Option<Value>,
+    queue: Option<QueueObservation>,
+}
+
 /// How a [`Stepped`] pull request goes on, as one that waits on it sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -5287,7 +6026,7 @@ impl Stepped {
             "needs-human" => Progress::Person,
             "blocked" => Progress::Waiting,
             "skip" | "wait" => match self.waiting {
-                WaitReason::Followed { .. } => Progress::Waiting,
+                WaitReason::Followed { .. } | WaitReason::Queue { .. } => Progress::Waiting,
                 WaitReason::Unreviewed => Progress::Unreviewed,
                 WaitReason::Person => Progress::Person,
             },
@@ -5364,6 +6103,9 @@ fn operator_wait(config: &Config, pull: &Value, decision: &Decision) -> Option<&
         }
         "wait" if decision.reason == PROMOTE_WAIT => Some("promote"),
         "wait" if decision.reason == UNTESTED_WAIT => Some("untested"),
+        "wait" if decision.reason.starts_with(recurring_blockers::WAIT_PREFIX) => {
+            Some("needs-human")
+        }
         _ => None,
     }
 }
@@ -5466,6 +6208,78 @@ fn no_merge(config: &Config, pull: &Value) -> bool {
             .any(|r| r.eq_ignore_ascii_case(repository))
 }
 
+fn first_party_draft(config: &Config, pull: &Value) -> bool {
+    let repo = text(pull, "/baseRepository/nameWithOwner");
+    config.policy.ready_first_party_drafts
+        && pull["isDraft"] == true
+        && is_harness(pull, config)
+        && !config.policy.merge_authors.contains(&config.bot)
+        && config.ours(repo)
+        && !no_merge(config, pull)
+        && !config
+            .policy
+            .midstreams
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(repo))
+}
+
+const UNSUCCESSFUL_DRAFT_ROUND: &str =
+    "draft round did not complete successfully; verify its hand-back before marking ready";
+
+/// A first-party draft that readiness cannot release, short of a live round,
+/// goes to the operator as it would without `readyFirstPartyDrafts`: a plain
+/// wait would publish no ask for it.
+fn draft_handoff(why: &str) -> Decision {
+    step(
+        "needs-human",
+        format!("a draft with no checkpoint, not marked ready: {why}"),
+    )
+}
+
+/// Evidence needed on both the decision read and the final pre-write read.
+fn draft_readiness_hold(pull: &Value) -> Option<&'static str> {
+    // The rule recovers drafts opened as drafts, not PRs deliberately taken
+    // out of review. Even one conversion suffices; no actor attribution or
+    // full timeline traversal is needed. Missing history cannot authorize it.
+    if !pull["redrafts"]["nodes"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+        || pull.pointer("/redrafts/pageInfo/hasPreviousPage") != Some(&Value::Bool(false))
+    {
+        return Some("pull request was converted to draft or its draft origin is unreadable");
+    }
+    let head = text(pull, "/headRefOid");
+    let commit = &pull["commits"]["nodes"][0]["commit"];
+    if head.is_empty()
+        || commit["oid"] != head
+        || !commit["message"].is_string()
+        || !pull["title"].is_string()
+        || !pull["body"].is_string()
+    {
+        return Some("draft checkpoint evidence was not read whole");
+    }
+    let message = text(commit, "/message");
+    let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
+    if is_placeholder(subject.trim())
+        || partial_handback(subject, body)
+        || [text(pull, "/title"), text(pull, "/body"), message]
+            .iter()
+            .any(|text| says_untested(text).is_some())
+    {
+        return Some("draft hand-back says the work is unfinished or unverified");
+    }
+    if pull.pointer("/labels/pageInfo/hasNextPage") != Some(&Value::Bool(false))
+        || !pull["labels"]["nodes"].is_array()
+        || !pull.get("autoMergeRequest").is_some_and(Value::is_null)
+        || !pull.get("mergeQueueEntry").is_some_and(Value::is_null)
+        || is_held(pull)
+        || dependencies::draft_hold_label(pull)
+    {
+        return Some("draft is held or its hold evidence was not read whole");
+    }
+    None
+}
+
 fn queue_only(policy: &PollPolicy, repository: &str) -> bool {
     policy
         .queue_only_repository
@@ -5555,8 +6369,13 @@ struct Pass<'a, R, G> {
     /// Where the pass's share stopped the walk ([`Rest::share_left`]), as
     /// [`State::share_cursor`] names it; nothing more is walked after it.
     cut: Option<String>,
+    /// `publicState`'s start repository and how far its open pull requests
+    /// are rotated ([`crate::pass::public_state::Position::pull_rotation`]),
+    /// in place of a cursor naming a pull request.
+    rotation: Option<(String, u64)>,
     apply: Option<Apply<'a, R>>,
     dispatched: usize,
+    stalled_heads_reported: usize,
     /// See [`Outcome::merged`].
     merged: usize,
     /// Preview merge decisions, including followed non-bot authors.
@@ -5608,6 +6427,9 @@ struct Pass<'a, R, G> {
     /// decided, which [`Pass::follow`] places.
     deferred: Vec<Deferred>,
     deferring: Option<Deferred>,
+    /// The red-check turn's admission floor: reads stop above it until the
+    /// decision's first write, which then finishes under the pass's bounds.
+    turn_floor: Option<usize>,
     /// The review starts and reruns a preview plans, as an applying pass
     /// counts them in `dispatched`.
     planned: usize,
@@ -5725,7 +6547,85 @@ struct FailedJob {
     url: Option<String>,
 }
 
+/// Branch admission fails closed for ordinary rounds. The diagnostic also
+/// needs to know whether the refusal proves ineligibility or leaves it unknown.
+enum RoundScope {
+    Allowed,
+    Excluded(String),
+    Unread(String),
+}
+
+impl RoundScope {
+    fn refusal(self) -> Option<String> {
+        match self {
+            Self::Allowed => None,
+            Self::Excluded(why) | Self::Unread(why) => Some(why),
+        }
+    }
+}
+
 impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
+    fn observe_overlap(&mut self, repo: &str, number: u64, seen: overlap_recovery::Observation) {
+        if self.config.policy.overlap_recovery_hours.is_some() && self.config.ours(repo) {
+            self.pressure
+                .recovery
+                .entry(repo.to_ascii_lowercase())
+                .or_default()
+                .insert(number, seen);
+        }
+    }
+
+    /// Every start of a run that can repair a pull request records it here,
+    /// whichever turn starts it; `branch` where the start read it.
+    fn repair_started(&mut self, repo: &str, number: u64, branch: Option<Branch>) {
+        self.pressure.started(&Starts {
+            items: BTreeSet::from([(repo.to_owned(), number)]),
+            branches: branch
+                .filter(|(at, name)| !at.is_empty() && !name.is_empty())
+                .into_iter()
+                .collect(),
+        });
+    }
+
+    /// The diagnostic's deferred scope reads, on the leftover budget only.
+    /// A confirmed denial excludes one member; unknown scope defers the census.
+    fn check_overlap_scope(&mut self, undecided: &BTreeSet<String>, lines: &mut Vec<String>) {
+        let mut deferred = 0;
+        for (repo, (owner, name, number), pull) in std::mem::take(&mut self.pressure.scope_checks) {
+            if overlap_recovery::eligible_open(
+                &self.pressure,
+                undecided,
+                &repo.to_ascii_lowercase(),
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let left = self.cut.is_none()
+                && self.remaining >= PULL_SHARE_MARGIN
+                && self
+                    .rest
+                    .share_left()
+                    .is_none_or(|left| left >= PULL_SHARE_MARGIN);
+            let observation = if left {
+                match self.round_scope(&repo, (&owner, &name, number), &pull) {
+                    RoundScope::Allowed => continue,
+                    RoundScope::Excluded(_) => overlap_recovery::Observation::excluded(&pull),
+                    RoundScope::Unread(_) => overlap_recovery::Observation::Unread,
+                }
+            } else {
+                deferred += 1;
+                overlap_recovery::Observation::Unread
+            };
+            self.observe_overlap(&repo, number, observation);
+        }
+        if deferred > 0 {
+            lines.push(format!(
+                "overlap recovery: {deferred} scope check(s) deferred for lack of budget; their repositories' ages reset"
+            ));
+        }
+    }
+
     /// A pass that has read and written nothing, with no cache, applies
     /// nothing and follows no repository.
     fn new(rest: &'a R, graphql: &'a G, config: &'a Config, now: OffsetDateTime) -> Self {
@@ -5741,8 +6641,10 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             evicted: 0,
             remaining: POLL_REQUEST_LIMIT,
             cut: None,
+            rotation: None,
             apply: None,
             dispatched: 0,
+            stalled_heads_reported: 0,
             merged: 0,
             preview_merges: 0,
             queues: BTreeMap::new(),
@@ -5764,6 +6666,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             review_unread: None,
             deferred: Vec::new(),
             deferring: None,
+            turn_floor: None,
             planned: 0,
             folds: Vec::new(),
             report_pulls: BTreeMap::new(),
@@ -5845,7 +6748,21 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         if self.remaining == 0 {
             return Err(crate::pass::ShareSpent("poll request budget exhausted".into()).into());
         }
+        if self.turn_floor.is_some_and(|floor| self.remaining <= floor) {
+            return Err(
+                crate::pass::ShareSpent("priority turn reached its request floor".into()).into(),
+            );
+        }
         self.remaining -= 1;
+        Ok(())
+    }
+
+    /// One write's request. A write that starts must finish its operation,
+    /// so it lifts the priority turn's floor ([`Pass::turn_floor`]).
+    fn spend_write(&mut self) -> Result<()> {
+        self.turn_floor = None;
+        self.spend()?;
+        self.writes += 1;
         Ok(())
     }
 
@@ -5867,8 +6784,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             }
             caps.count(Kind::Write);
         }
-        self.spend()?;
-        self.writes += 1;
+        self.spend_write()?;
         self.previous.clear();
         self.used.clear();
         let (status, response) = client.send(method, &format!("{API_ROOT}{path}"), &body)?;
@@ -5925,8 +6841,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     }
 
     fn mutate(&mut self, mutation: &str, variables: Value) -> Result<()> {
-        self.spend()?;
-        self.writes += 1;
+        self.spend_write()?;
         self.graphql.graphql(mutation, variables)?;
         Ok(())
     }
@@ -6176,16 +7091,34 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 "It is labelled `{LABEL}`; remove the label to have the poll start again on it, with fresh fix rounds."
             )
         };
-        let mut text = format!("The poll stopped following this pull request: {reason}. {release}");
-        if let Some(cause) = cause {
-            let mut reason = reason.to_owned();
-            if cause == crate::stop::Cause::EmptyFix
-                && let Some(message) = self.empty_fix_message.take()
-            {
-                append_fix_reason(&mut reason, &message);
+        // Set only for the stop on the head a run left ([`Pass::empty_fix_reason`]).
+        // A supervisor's excerpt fits on its single reason line after
+        // `reason`, within the same bound as the executor's reader; a plain
+        // stop's has its own bound.
+        let run_reason = self.empty_fix_message.take().and_then(|message| {
+            let bytes = match cause {
+                Some(_) => crate::stop::SUPERVISOR_REASON_BYTES.saturating_sub(
+                    "[empty-fix] ".len() + reason.len() + crate::stop::RUN_REPORTED.len(),
+                ),
+                None => STOP_RUN_REASON_BYTES,
+            };
+            fix_reason_excerpt(&message, bytes)
+        });
+        let mut text = match (cause, run_reason) {
+            (Some(cause), Some(run_reason)) => supervisor_text(
+                cause,
+                &format!("{reason}{}{run_reason}", crate::stop::RUN_REPORTED),
+            ),
+            (Some(cause), None) => supervisor_text(cause, reason),
+            // Below the release instructions, so that the run's text cannot
+            // stand in for or run into them.
+            (None, Some(run_reason)) => format!(
+                "The poll stopped following this pull request: {reason}. {release}\n\nThe run reported (unverified): {run_reason}"
+            ),
+            (None, None) => {
+                format!("The poll stopped following this pull request: {reason}. {release}")
             }
-            text = supervisor_text(cause, &reason);
-        }
+        };
         // CI output, fenced so that nothing in it renders, mentions or links;
         // without its backticks, it cannot close the fence either, and
         // without `<!--`, it cannot carry a marker or claim of the bot's.
@@ -6318,9 +7251,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 }
                 caps.count(Kind::Dispatch);
             }
-            self.spend()?;
-            self.writes += 1;
-            Ok(())
+            self.spend_write()
         };
         match github.start(start, admit, |path, body| {
             dispatcher.send("POST", &format!("{API_ROOT}{path}"), body)
@@ -6465,6 +7396,8 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 return Ok(format!("not started: {why}"));
             }
             self.dispatched += 1;
+            let number = pull["number"].as_u64().unwrap_or_default();
+            self.repair_started(repo, number, Some(head_branch(pull)));
             if let Some(pool) = &pool {
                 self.rest.preview_pool_start(pool);
             }
@@ -6541,6 +7474,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         };
         // Counted once the round is this pass's to start, whatever follows.
         self.dispatched += 1;
+        self.repair_started(repo, number, Some(head_branch(pull)));
         let superseded = marker;
         let mut marker = Marker {
             recovery: carried.recovery.clone(),
@@ -6563,6 +7497,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             pool: pool.clone(),
             queue: marker.queue.clone(),
             continued: if continuing { round } else { carried.continued },
+            continued_before_grant: carried.continued_before_grant,
             continuing,
             continued_before: carried.continued_before,
             raised,
@@ -6661,8 +7596,11 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         let number = pull["number"]
             .as_u64()
             .context("pull request has no number")?;
-        if !matches!(decision.action, "skip" | "wait" | "refund" | "needs-human")
-            && let Some(why) = self.dependency_work_hold(repo, pull)?
+        // Readiness already made this admission before its final draft read.
+        if !matches!(
+            decision.action,
+            "skip" | "wait" | "refund" | "needs-human" | "ready"
+        ) && let Some(why) = self.dependency_work_hold(repo, pull)?
         {
             return Ok(Some(format!("not taken: {why}")));
         }
@@ -6686,6 +7624,10 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             None => marker,
         };
         match decision.action {
+            "ready" => {
+                self.mutate(dependencies::READY, json!({"id": id}))?;
+                Ok(Some("marked ready for review".into()))
+            }
             "merge" => {
                 let rules = self.get(&format!(
                     "repos/{repo}/rules/branches/{}",
@@ -6833,6 +7775,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                     || review_hold(self.config, &current).is_some()
                 {
                     return Ok(Some("not granted: head changed or held".into()));
+                }
+                if recovery::capped_checkpoint(self.config, &current, marker) {
+                    return Ok(Some("not granted: draft is at its continuation cap".into()));
                 }
                 let state = json!({"from": claim_from(marker), "triage_grant": head});
                 let claim = match self.claim(
@@ -7197,6 +8142,15 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// the repository has no such workflow, whose runs answer 404: there is
     /// no review job's verdict, only the operator's (agent-board#1088).
     fn review_rerun(&mut self, repo: &str, pull: &Value) -> Result<Option<(Decision, u64)>> {
+        let Some((runs, whole)) = self.review_head_runs(repo, pull)? else {
+            return Ok(None);
+        };
+        self.review_rerun_of(repo, pull, &runs, whole)
+    }
+
+    /// The review job's `pull_request_target` runs of `pull`'s head, newest
+    /// first, and whether they are all of them; none without the workflow.
+    fn review_head_runs(&mut self, repo: &str, pull: &Value) -> Result<Option<(Vec<Value>, bool)>> {
         let Some(workflow) = &self.config.review_workflow else {
             return Ok(None);
         };
@@ -7215,10 +8169,51 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             }
             Err(error) => return Err(error),
         };
-        let runs = nodes(&list, "/workflow_runs");
+        let runs = nodes(&list, "/workflow_runs").to_vec();
         // A full read may leave out an older run that was re-run.
         let whole = (runs.len() as u64) < REVIEW_RUN_READS;
-        self.review_rerun_of(repo, pull, runs, whole)
+        Ok(Some((runs, whole)))
+    }
+
+    /// With [`PollPolicy::review_failure_reruns`], for the bot's `pull`
+    /// that would wait for its review but for failed `checks`, each of them
+    /// a job of the review job's `pull_request_target` run of its head
+    /// ([`review_failures_only`]): that run's [`Pass::review_rerun`] step,
+    /// or a wait while the head's newest such run is still going. None
+    /// leaves the failures to the step they would get, as where another
+    /// check failed too: a branch's own CI failure is never hidden.
+    fn review_failure(
+        &mut self,
+        repo: &str,
+        pull: &Value,
+        checks: &Checks,
+    ) -> Result<Option<(Decision, Option<u64>)>> {
+        let Some((runs, whole)) = self.review_head_runs(repo, pull)? else {
+            return Ok(None);
+        };
+        let Some(run) = runs.first().filter(|r| reviews_head(pull, r, self.config)) else {
+            return Ok(None);
+        };
+        let (Some(id), Some(workflow)) = (run["id"].as_u64(), run["workflow_id"].as_u64()) else {
+            return Ok(None);
+        };
+        let repository = text(run, "/repository/full_name");
+        let path = format!("/{repository}/actions/runs/{id}");
+        if !review_failures_only(pull, &checks.failed, &path, workflow) {
+            return Ok(None);
+        }
+        if run["status"] != "completed" {
+            let why = format!(
+                "the review job's run https://github.com/{repo}/actions/runs/{id}{REVIEWS_THE_HEAD}"
+            );
+            return Ok(Some((
+                step("wait", why).followed(run_wait_since(run)),
+                None,
+            )));
+        }
+        Ok(self
+            .review_rerun_of(repo, pull, &runs, whole)?
+            .map(|(step, run)| (step, Some(run))))
     }
 
     /// [`Pass::review_rerun`] of the head's runs `runs`, newest first, all
@@ -7243,9 +8238,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             text(r, "/commit/oid") == head
                 && cited_run(text(r, "/body")).is_some_and(|(at, cited)| at == repo && cited == id)
         });
-        let since_base = match nodes(pull, "/baseChange/nodes").last() {
+        let since_base = match base_changed(pull) {
             None => true,
-            Some(change) => timestamp(change["createdAt"].as_str())
+            Some(changed) => changed
                 .zip(timestamp(run["created_at"].as_str()))
                 .is_some_and(|(changed, created)| created > changed),
         };
@@ -7644,9 +8639,17 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         }
         let before = self.writes;
         let (repo, pull) = (review.repo.as_str(), &review.pull);
-        if ordinary_reviews(self.config, repo) || self.config.policy.hold_dependencies {
+        let stack_guard =
+            self.config.policy.stack_recovery && text(pull, "/author/login") == self.config.bot;
+        if stack_guard
+            || ordinary_reviews(self.config, repo)
+            || self.config.policy.hold_dependencies
+        {
             let (owner, name) = repo.split_once('/').context("review repository")?;
             let current = self.read_pull(owner, name, review.number)?;
+            if let Some(why) = self.stack_admission(pull, &current) {
+                return Ok((Some(format!("not started: {why}")), false));
+            }
             if current["state"] != "OPEN"
                 || (current["isDraft"] != false && !drafts::eligible(self.config, repo, &current))
                 || current["headRefOid"] != pull["headRefOid"]
@@ -7659,7 +8662,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                     false,
                 ));
             }
-            if let Some(why) = self.dependency_work_hold(repo, &current)? {
+            if (ordinary_reviews(self.config, repo) || self.config.policy.hold_dependencies)
+                && let Some(why) = self.dependency_work_hold(repo, &current)?
+            {
                 return Ok((Some(format!("not started: {why}")), false));
             }
         }
@@ -7801,8 +8806,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             return Ok(RE_RUN.into());
         }
         self.writable(&format!("repos/{repo}/"))?;
-        self.spend()?;
-        self.writes += 1;
+        self.spend_write()?;
         let url = format!("{API_ROOT}repos/{repo}/actions/runs/{id}/rerun-failed-jobs");
         if let Some(pool) = &pool {
             self.rest.preview_pool_start(pool);
@@ -7846,6 +8850,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             // The ETag covers the body only: a list that grew past this page
             // answers 304 with a new `Link`. Without one, the cached pages stand.
             (304, Some(mut cached)) => {
+                self.rest.revalidated_listing(url, &cached["body"]);
                 if let Some(link) = response.link {
                     cached["next"] = next_link(&link).into();
                 }
@@ -7861,7 +8866,10 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         };
         let entry = crate::pass::cache::seal(entry);
         self.used.insert(url.to_owned(), entry.clone());
-        self.evicted += crate::pass::cache::bound(&mut self.used).evicted.len();
+        self.evicted +=
+            crate::pass::cache::bound(&mut self.used, crate::pass::cache::LEGACY_MAX_BYTES)
+                .evicted
+                .len();
         Ok((
             entry["body"].clone(),
             entry["next"].as_str().map(str::to_owned),
@@ -8320,7 +9328,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         })
     }
 
-    /// Best effort evidence for a stop already classified as EmptyFix. An
+    /// Best effort evidence for a stop already classified as EmptyFix, or any
+    /// stop on the head the run left ([`PollPolicy::stop_reasons`]): the
+    /// reason of the report's one `noop` or `missing_data`. An
     /// attempt-scoped artifact is not available from this API, so do not
     /// attribute a run-scoped report to a rerun. Never read patches or logs.
     /// Only a public caller's report is quoted: its artifacts are already
@@ -8381,11 +9391,28 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         let Some([item]) = report["items"].as_array().map(Vec::as_slice) else {
             return Ok(None);
         };
-        Ok((report["ok"] == true
-            && report.get("patch") == Some(&Value::Null)
-            && item["type"] == "noop")
-            .then(|| item["message"].as_str().map(str::to_owned))
-            .flatten())
+        if report["ok"] != true || report.get("patch") != Some(&Value::Null) {
+            return Ok(None);
+        }
+        // A rerun started since the run was read may have replaced the
+        // artifact; quote only what the unchanged first attempt left.
+        let (now, _) = self.get_url(
+            &format!("{API_ROOT}repos/{repo}/actions/runs/{id}"),
+            Value::clone,
+            true,
+        )?;
+        if now["status"] != "completed"
+            || now["run_attempt"].as_u64() != Some(1)
+            || now["updated_at"] != run["updated_at"]
+        {
+            return Ok(None);
+        }
+        Ok(match item["type"].as_str() {
+            Some("noop") => item["message"].as_str(),
+            Some("missing_data") if self.config.policy.stop_reasons => item["reason"].as_str(),
+            _ => None,
+        }
+        .map(str::to_owned))
     }
 
     /// Two bounded fresh reads, only for an unchanged head's recorded failed
@@ -8492,7 +9519,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// one is rebased after it, rather than racing it (#88/#89). Paths are
     /// compared as the API gives them, not as `dispatch --bot` reads them from
     /// text; an entry or a file list not read whole is taken to overlap.
-    fn ahead(&mut self, repo: &str, pull: &Value) -> Result<Option<String>> {
+    fn ahead(&mut self, repo: &str, pull: &Value) -> Result<Option<(Option<u64>, String)>> {
         let key = (repo.to_owned(), text(pull, "/baseRefName").to_owned());
         if !self.queues.contains_key(&key) {
             let (owner, name) = repo.split_once('/').context("repository")?;
@@ -8527,16 +9554,26 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                     (Some(mine), Some(theirs)) => {
                         let shared: Vec<String> =
                             mine.intersection(theirs).map(|p| plain(p)).collect();
-                        (!shared.is_empty())
-                            .then(|| format!("{repo}#{n} changes {}", overlap::shown(&shared)))
+                        (!shared.is_empty()).then(|| {
+                            (
+                                Some(*n),
+                                format!("{repo}#{n} changes {}", overlap::shown(&shared)),
+                            )
+                        })
                     }
-                    _ => Some(format!(
-                        "{repo}#{n} may change the same files, as not all were read,"
+                    _ => Some((
+                        Some(*n),
+                        format!("{repo}#{n} may change the same files, as not all were read,"),
                     )),
                 });
         Ok(found.or_else(|| {
             (!whole).then(|| {
-                format!("an entry past the first {QUEUE_READS} read may change the same files,")
+                (
+                    None,
+                    format!(
+                        "an entry past the first {QUEUE_READS} read may change the same files,"
+                    ),
+                )
             })
         }))
     }
@@ -8575,8 +9612,13 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             };
             let after = after.to_owned();
             self.spend()?;
+            let query = if self.config.policy.red_checks.is_some() {
+                TIMED_CHECKS_QUERY
+            } else {
+                CHECKS_QUERY
+            };
             let data = self.graphql.graphql(
-                CHECKS_QUERY,
+                &review_failure_query(query, self.config.policy.review_failure_reruns),
                 json!({"owner": owner, "name": name, "number": number, "after": after}),
             )?;
             let commit = data
@@ -8626,6 +9668,175 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         Ok(())
     }
 
+    /// A retarget event cannot prove which commits the upper PR inherited
+    /// from the branch it left. The opt-in policy leaves a PR moved off a
+    /// stack branch, or whose history is incomplete, to the operator until
+    /// they review its head after the move. A push does not clear it: a fix
+    /// round started before the move can still push the inherited commits.
+    /// A force-push of the stack branch below, such as the lower PR's own
+    /// rebase, leaves its old commits in this one the same way; a branch
+    /// GitHub no longer names counts as one, and so do force-pushes GitHub
+    /// left out of their window, which are no newer than the oldest one
+    /// read, unless complete retarget history shows no stack base by then
+    /// (see [`stack_base_until`]). Otherwise a
+    /// current stack follows [`Self::stacked`] as without the option.
+    fn stack_hold(&self, pull: &Value) -> Option<String> {
+        if !self.config.policy.stack_recovery || text(pull, "/author/login") != self.config.bot {
+            return None;
+        }
+        let default = text(pull, "/baseRepository/defaultBranchRef/name");
+        let incomplete = |window: &str| {
+            pull.pointer(&format!("/{window}/pageInfo/hasPreviousPage"))
+                != Some(&Value::Bool(false))
+                || !pull[window]["nodes"].is_array()
+        };
+        let mut moves = Vec::new();
+        if let Some(event) = stack_rewrites(pull).last() {
+            let rewritten = match text(event, "/ref/name") {
+                "" => "an unnamed base branch".to_owned(),
+                name => format!("stack branch {name}"),
+            };
+            moves.push((
+                format!(
+                    "{rewritten} was force-pushed; verify the inherited work, then review the head"
+                ),
+                timestamp(event["createdAt"].as_str()),
+            ));
+        } else if incomplete("stackRewrite") {
+            let oldest = nodes(pull, "/stackRewrite/nodes")
+                .iter()
+                .map(|event| timestamp(event["createdAt"].as_str()))
+                .min_by_key(|at| (at.is_none(), *at))
+                .flatten();
+            if stack_base_until(pull, oldest) {
+                moves.push((
+                    "base force-push history is incomplete; verify whether this pull request inherited stack work, then review the head".into(),
+                    oldest,
+                ));
+            }
+        }
+        let from_lower = nodes(pull, "/stackChange/nodes")
+            .iter()
+            .rev()
+            .find_map(|event| {
+                let from = retarget_from(event)?;
+                stack_base(from, default).then_some((from, event))
+            });
+        if let Some((from, event)) = from_lower {
+            moves.push((
+                format!(
+                    "retargeted from stack branch {from}; verify the inherited work, then review the head"
+                ),
+                timestamp(event["createdAt"].as_str()),
+            ));
+        } else if incomplete("stackChange") {
+            moves.push((
+                "base retarget history is incomplete; verify whether this pull request inherited stack work, then review the head".into(),
+                base_changed(pull).flatten(),
+            ));
+        }
+        // The latest move counts, and a time that cannot be read is newest.
+        let (reason, moved) = moves
+            .into_iter()
+            .max_by_key(|(_, at)| (at.is_none(), *at))?;
+        // A time that cannot be read is newer than any review.
+        let reviewed = verdicts(pull, self.config).0.is_some_and(|(_, r)| {
+            moved
+                .zip(timestamp(r["submittedAt"].as_str()))
+                .is_some_and(|(moved, at)| at > moved)
+        });
+        if reviewed {
+            return None;
+        }
+        Some(
+            if !pull["autoMergeRequest"].is_null() || !pull["mergeQueueEntry"].is_null() {
+                format!("cancel the pending merge on GitHub first; {reason}")
+            } else {
+                reason
+            },
+        )
+    }
+
+    /// Recheck stack evidence on the same fresh read as other admission
+    /// checks. A rewrite or a trip away and back can leave the base name
+    /// unchanged.
+    fn stack_admission(&self, decided: &Value, current: &Value) -> Option<String> {
+        self.stack_hold(current).or_else(|| {
+            if !self.config.policy.stack_recovery
+                || text(decided, "/author/login") != self.config.bot
+            {
+                return None;
+            }
+            if stack_rewrites(current).ne(stack_rewrites(decided)) {
+                return Some("base force-push history changed after the decision".into());
+            }
+            (current["baseRefName"] != decided["baseRefName"]
+                || current["stackChange"] != decided["stackChange"])
+                .then(|| "base retarget history changed after the decision".into())
+        })
+    }
+
+    fn planned_stack_hold(&self, pull: &Value, head: &str) -> Option<String> {
+        if !self.config.policy.stack_recovery {
+            return None;
+        }
+        if text(pull, "/headRefOid") != head || text(pull, "/author/login") != self.config.bot {
+            return Some("planned fix PR head or author changed".into());
+        }
+        if is_held(pull)
+            || labelled(pull)
+            || pull.pointer("/labels/pageInfo/hasNextPage") != Some(&Value::Bool(false))
+        {
+            return Some("planned fix PR acquired a hold or its labels are unread".into());
+        }
+        // A closed round ledger, such as a promoted midstream PR, keeps its
+        // rounds but not its old retarget: no review on it can clear that.
+        // The open target is checked for its own retarget, and promotion
+        // checks a named `stacks_on` parent; a closed ledger's move off a
+        // stack branch outside a plan is not carried to its target.
+        if pull["state"] != "OPEN" {
+            return None;
+        }
+        self.stack_hold(pull)
+    }
+
+    fn planned_target_hold(
+        &mut self,
+        repo: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Option<String>> {
+        if !self.config.policy.stack_recovery {
+            return Ok(None);
+        }
+        let (owner, name) = repo
+            .split_once('/')
+            .context("planned fix target repository")?;
+        let pull = self.read_pull(owner, name, number)?;
+        if pull["state"] != "OPEN" {
+            return Ok(Some("planned fix PR is no longer open".into()));
+        }
+        Ok(self.planned_stack_hold(&pull, head))
+    }
+
+    /// Planned fixes and the poll share the same round ledger and holds.
+    fn planned_ledger_hold(
+        &mut self,
+        repo: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Option<String>> {
+        if !self.config.policy.stack_recovery && !self.config.policy.hold_dependencies {
+            return Ok(None);
+        }
+        let (owner, name) = repo.split_once('/').context("round ledger repository")?;
+        let pull = self.read_pull(owner, name, number)?;
+        if let Some(why) = self.planned_stack_hold(&pull, head) {
+            return Ok(Some(why));
+        }
+        self.dependency_work_hold(repo, &pull)
+    }
+
     /// For the bot's pull request stacked on another's `dispatch/` branch
     /// ([`crate::stack`]): once the pull request below it merged, the step that
     /// retargets it to the branch that one merged into, and that branch, so its
@@ -8637,8 +9848,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         let base = text(pull, "/baseRefName");
         let default = text(pull, "/baseRepository/defaultBranchRef/name");
         if default.is_empty()
-            || base == default
-            || !base.starts_with(crate::stack::STACK_BRANCH_PREFIX)
+            || !stack_base(base, default)
             || labelled(pull)
             || !is_harness(pull, self.config)
         {
@@ -8709,8 +9919,24 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// app, nor an app as the bot.
     fn read_pull(&mut self, owner: &str, name: &str, number: u64) -> Result<Value> {
         self.spend()?;
+        let draft_origin = self.config.policy.ready_first_party_drafts
+            && self.config.ours(&format!("{owner}/{name}"));
+        let query = match (
+            self.config.policy.stack_recovery,
+            draft_origin,
+            self.config.policy.red_checks.is_some(),
+        ) {
+            (false, false, false) => PULL_QUERY,
+            (false, false, true) => TIMED_PULL_QUERY,
+            (true, false, false) => STACK_PULL_QUERY,
+            (true, false, true) => TIMED_STACK_PULL_QUERY,
+            (false, true, false) => DRAFT_ORIGIN_QUERY,
+            (false, true, true) => TIMED_DRAFT_ORIGIN_QUERY,
+            (true, true, false) => STACK_DRAFT_ORIGIN_QUERY,
+            (true, true, true) => TIMED_STACK_DRAFT_ORIGIN_QUERY,
+        };
         let data = self.graphql.graphql(
-            PULL_QUERY,
+            &review_failure_query(query, self.config.policy.review_failure_reruns),
             json!({"owner": owner, "name": name, "number": number}),
         )?;
         let mut pull = data
@@ -8883,44 +10109,50 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// A read that fails is said too, as [`Self::shared_head`] says its own.
     /// The decoder is looser than apply's, which can only let a round start
     /// that apply then refuses.
-    fn owner_branches(&mut self, head: &str, own: bool) -> Option<String> {
+    fn owner_branches(&mut self, head: &str, own: bool) -> RoundScope {
         if own {
-            return None;
+            return RoundScope::Allowed;
         }
         // The name goes into a path: GitHub's, but checked as any other is.
         if validate_repository(head).is_err() {
-            return Some("its head repository could not be read".into());
+            return RoundScope::Unread("its head repository could not be read".into());
         }
+        let refusal = || {
+            format!(
+                "its head is a branch of {head}, not the bot's fork, and apply pushes there only once {head}'s default branch has {OWNER_BRANCHES} naming it"
+            )
+        };
         let file = match self.get(&format!("repos/{head}/contents/{OWNER_BRANCHES}")) {
-            Ok(file) => Some(file),
-            Err(error) if error.is::<crate::github::NotFound>() => None,
+            Ok(file) => file,
+            Err(error) if error.is::<crate::github::NotFound>() => {
+                return RoundScope::Excluded(refusal());
+            }
             Err(error) => {
-                return Some(format!(
+                return RoundScope::Unread(format!(
                     "{head}'s {OWNER_BRANCHES} could not be read ({error:#})"
                 ));
             }
         };
-        let accepts = file.as_ref().is_some_and(|file| {
-            let content = file["content"].as_str().filter(|_| {
-                file["type"] == "file"
-                    && file["encoding"] == "base64"
-                    && file["size"]
-                        .as_u64()
-                        .is_some_and(|size| size <= OWNER_BRANCHES_MAX as u64)
-            });
-            let bytes = content.and_then(|c| crate::supervise::health::base64_decode(c).ok());
-            bytes.is_some_and(|bytes| {
-                bytes.len() <= OWNER_BRANCHES_MAX
-                    && String::from_utf8_lossy(&bytes)
-                        .split('\n')
-                        .any(|line| line.trim().eq_ignore_ascii_case(head))
-            })
+        let content = file["content"].as_str().filter(|_| {
+            file["type"] == "file"
+                && file["encoding"] == "base64"
+                && file["size"]
+                    .as_u64()
+                    .is_some_and(|size| size <= OWNER_BRANCHES_MAX as u64)
         });
-        (!accepts).then(|| {
-            format!(
-                "its head is a branch of {head}, not the bot's fork, and apply pushes there only once {head}'s default branch has {OWNER_BRANCHES} naming it"
-            )
-        })
+        let Some(bytes) = content.and_then(|c| crate::supervise::health::base64_decode(c).ok())
+        else {
+            return RoundScope::Unread(refusal());
+        };
+        if bytes.len() <= OWNER_BRANCHES_MAX
+            && String::from_utf8_lossy(&bytes)
+                .split('\n')
+                .any(|line| line.trim().eq_ignore_ascii_case(head))
+        {
+            RoundScope::Allowed
+        } else {
+            RoundScope::Excluded(refusal())
+        }
     }
 
     /// Why `pull` gets no round, if its head ref is also the head of an open
@@ -8928,10 +10160,10 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// round's push would change too, such as an upstream's that only an
     /// approved promote may push to (agent-board#562); or if those could not
     /// all be read, which counts the same.
-    fn shared_head(&mut self, owner: &str, name: &str, number: u64) -> Option<String> {
+    fn shared_head(&mut self, owner: &str, name: &str, number: u64) -> RoundScope {
         let pulls = match self.shared_pulls(owner, name, number) {
             Ok(pulls) => pulls,
-            Err(why) => return Some(why),
+            Err(why) => return RoundScope::Unread(why),
         };
         pulls
             .iter()
@@ -8940,17 +10172,55 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 self.config.policy.handed_over(at)
                     || !self.followed.contains(&at.to_ascii_lowercase())
             })
-            .map(|(at, n)| {
+            .map_or(RoundScope::Allowed, |(at, n)| {
                 let why = if self.config.policy.handed_over(at) {
                     "was handed over to its own maintainer"
                 } else {
                     "this pass does not follow"
                 };
-                format!(
+                let refusal = format!(
                     "its head is also the head of {at}#{}, which {why}",
                     n.unwrap_or_default()
-                )
+                );
+                if validate_repository(at).is_ok() && n.is_some_and(|n| n > 0) {
+                    RoundScope::Excluded(refusal)
+                } else {
+                    RoundScope::Unread(refusal)
+                }
             })
+    }
+
+    /// Reuse the round's branch admission even when the cap masks its action.
+    fn round_scope(
+        &mut self,
+        repo: &str,
+        (owner, name, number): (&str, &str, u64),
+        pull: &Value,
+    ) -> RoundScope {
+        let author = text(pull, "/author/login");
+        if let Some(why) =
+            self.config
+                .policy
+                .fix_bounds
+                .refusal(repo, author, text(pull, "/headRefName"))
+        {
+            return RoundScope::Excluded(why);
+        }
+        if self.config.policy.owner_branches {
+            let cross = pull["isCrossRepository"].as_bool().unwrap_or(false);
+            let own = cross
+                && text(pull, "/headRepositoryOwner/login").eq_ignore_ascii_case(&self.config.bot);
+            let head = if cross {
+                text(pull, "/headRepository/nameWithOwner")
+            } else {
+                repo
+            };
+            let scope = self.owner_branches(head, own);
+            if !matches!(scope, RoundScope::Allowed) {
+                return scope;
+            }
+        }
+        self.shared_head(owner, name, number)
     }
 
     /// A branch update on a managed PR can also advance a handed-over PR.
@@ -9063,15 +10333,92 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         Ok(pulls.clone())
     }
 
+    fn base_checks<'r>(
+        &mut self,
+        repo: &str,
+        pull: &Value,
+        required: &'r mut BTreeMap<String, (Vec<Value>, bool)>,
+    ) -> Result<&'r (Vec<Value>, bool)> {
+        use std::collections::btree_map::Entry;
+        let base = text(pull, "/baseRefName");
+        Ok(match required.entry(base.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(base.as_bytes()).collect();
+                let rules = self.get(&format!("repos/{repo}/rules/branches/{encoded}"))?;
+                let branch = self.get(&format!("repos/{repo}/branches/{encoded}"))?;
+                entry.insert((required_checks(&rules, &branch)?, merge_queued(&rules)?))
+            }
+        })
+    }
+
+    fn check_timeout(&self, pull: &Value) -> Option<RedChecks> {
+        self.config.policy.red_checks.filter(|_| {
+            text(pull, "/author/login") == self.config.bot
+                && self
+                    .config
+                    .ours(text(pull, "/baseRepository/nameWithOwner"))
+        })
+    }
+
+    fn head_checks(&self, pull: &Value, required: &[Value], queued: bool) -> Checks {
+        let timeout = self.check_timeout(pull);
+        judge_checks(pull, required, !queued, timeout.map(|red| (red, self.now)))
+    }
+
+    /// Why a fix started for an earlier head may still be running: it can
+    /// push before it finishes. A dispatch without a run id waits out the
+    /// same window [`started`] gives it, from the marker's time. A stop is
+    /// not a dispatch; any new round claimed from it has its own receipt.
+    /// A recorded run that answers 404 is deleted (GitHub deletes only
+    /// finished runs) when this token can list the dispatch repository's
+    /// runs; otherwise it may be a live run hidden from the token, which
+    /// holds the PR with no time limit.
+    fn prior_fix_running(&mut self, marker: &Marker, head: &str) -> Result<Option<&'static str>> {
+        if marker.stopped || marker.sha.is_none() || marker.sha.as_deref() == Some(head) {
+            return Ok(None);
+        }
+        let Some(run) = marker.run else {
+            // A legacy marker without a time has no window to wait out.
+            return Ok(timestamp(marker.at.as_deref())
+                .is_some_and(|at| (self.now - at).whole_seconds() <= FIX_RUN_TIMEOUT_SECONDS)
+                .then_some("an unnamed fix run may still be in flight"));
+        };
+        let repo = self.config.dispatch_repo.clone();
+        let error = match self.get(&format!("repos/{repo}/actions/runs/{run}")) {
+            Ok(found) => {
+                return Ok((found["status"] != "completed")
+                    .then_some("a recorded fix run is still in flight"));
+            }
+            Err(error) if error.is::<crate::github::NotFound>() => error,
+            Err(error) => return Err(error),
+        };
+        // Only whether the list answers matters, so nothing of it is cached.
+        let list = format!("{API_ROOT}repos/{repo}/actions/runs?per_page=1");
+        match self.get_url(&list, |_| Value::Null, false) {
+            Ok(_) => Ok(None),
+            Err(probe) if probe.is::<crate::github::NotFound>() => Ok(Some(
+                "a recorded fix run is hidden from this token and may still be in flight",
+            )),
+            Err(probe) => Err(probe.context(format!(
+                "telling a deleted fix run from a hidden one after: {error:#}"
+            ))),
+        }
+    }
+
     /// One pull request's decision line, and whether it is in flight.
     fn pull(
         &mut self,
         repo: &str,
         number: u64,
-        merge_only: bool,
+        (merge_only, priority): (bool, Option<PriorityTurn>),
         required: &mut BTreeMap<String, (Vec<Value>, bool)>,
+        observations: &mut PullObservations,
     ) -> Result<(String, bool, Option<Wait>, Option<Stepped>)> {
         let (owner, name) = repo.split_once('/').context("repository")?;
+        let red_only = priority == Some(PriorityTurn::RedCheck);
+        let review_only = priority == Some(PriorityTurn::Review);
         // The marker decides what is written, so a pass that applies reads it
         // whole and as it is, not from cached pages a 304 may leave standing.
         // A stop must be read before the label: needs-human labels before it
@@ -9081,6 +10428,26 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         // labels here, or after them, so a new stop with no label reads them
         // again; an older one's label would have shown ([`STOP_WRITES_SECONDS`]).
         let mut pull = self.read_pull(owner, name, number)?;
+        let observe_overlap = self.config.policy.overlap_recovery_hours.is_some()
+            && self.config.ours(repo)
+            && !merge_only;
+        if observe_overlap {
+            // Even when the decision exits early, do not fall back to a REST
+            // draft or label that this whole read may have contradicted.
+            self.observe_overlap(repo, number, overlap_recovery::Observation::parked(&pull));
+        }
+        self.pressure.read = Some(head_branch(&pull));
+        if priority.is_some() && text(&pull, "/author/login") != self.config.bot {
+            return Err(PrioritySkip("fresh PR author is not the configured bot").into());
+        }
+        if review_only {
+            self.review_turn_candidate(repo, number, &pull)?;
+        }
+        if pull["state"] == "OPEN"
+            && let Some(why) = self.stack_hold(&pull)
+        {
+            return Ok(self.person_skip(repo, number, merge_only, &pull, &why));
+        }
         if self.config.policy.pull.is_some()
             && (is_held(&pull) || labelled(&pull) || review_hold(self.config, &pull).is_some())
         {
@@ -9110,7 +10477,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         }
         let mut intake =
             ordinary_reviews(self.config, repo) && self.review_intake.pulls < reviews::INTAKE_PULLS;
-        if intake {
+        if intake && priority.is_none() {
             self.review_intake.pulls += 1;
         }
         let mut comments = if merge_only {
@@ -9137,7 +10504,19 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             && stale::stopped_at(&marker, &comments)
                 .is_none_or(|at| self.now - at < time::Duration::seconds(STOP_WRITES_SECONDS))
         {
-            pull = self.read_pull(owner, name, number)?;
+            let fresh = self.read_pull(owner, name, number)?;
+            if observe_overlap {
+                self.observe_overlap(repo, number, overlap_recovery::Observation::parked(&fresh));
+            }
+            if review_only {
+                if fresh["headRefOid"] != pull["headRefOid"] {
+                    return Err(
+                        PrioritySkip("PR head changed while reading the round ledger").into(),
+                    );
+                }
+                self.review_turn_candidate(repo, number, &fresh)?;
+            }
+            pull = fresh;
         }
         // The open list was read at the start of the repository's walk, which
         // can be minutes ago: a pull request merged or closed since then gets
@@ -9145,6 +10524,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         // included, is skipped. This narrows the window to the reads between
         // here and the write; it does not close it.
         if pull["state"] != "OPEN" {
+            if observe_overlap {
+                self.observe_overlap(repo, number, overlap_recovery::Observation::Unread);
+            }
             return Ok((
                 format!("{repo}#{number} skip: closed since the list was read"),
                 false,
@@ -9152,9 +10534,73 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 None,
             ));
         }
+        if let Some(why) = self.stack_hold(&pull) {
+            return Ok(self.person_skip(repo, number, merge_only, &pull, &why));
+        }
+        // A search hit can be stale. Check the ledger before the
+        // ordinary decision path does anything (including draft/review work).
+        if priority.is_some() {
+            let head = text(&pull, "/headRefOid");
+            if head.is_empty()
+                || !text(&pull, "/baseRepository/nameWithOwner").eq_ignore_ascii_case(repo)
+                || pull["number"].as_u64() != Some(number)
+                || text(&pull, "/author/login") != self.config.bot
+            {
+                return Err(PrioritySkip("fresh PR identity does not match search result").into());
+            }
+            // Removing the stop label resets the rounds even on this head.
+            // Keep the marker's identity for claims made from that reset.
+            if marker.sha.as_deref() == Some(head) && (!marker.stopped || labelled(&pull)) {
+                return Err(PrioritySkip("current head already has a round marker").into());
+            }
+            if earliest_claim(&comments, &self.config.bot, &claim_from(&marker)).is_some() {
+                return Err(PrioritySkip("an existing round claim holds this PR").into());
+            }
+            if review_only
+                && !marker.stopped
+                && (marker.diagnosed || marker.rounds >= self.config.policy.fix_rounds())
+            {
+                return Err(PrioritySkip("fix rounds exhausted").into());
+            }
+            if let Some(why) = self.prior_fix_running(&marker, head)? {
+                return Err(PrioritySkip(why).into());
+            }
+        }
+        let priority_review_run = if review_only {
+            Some(self.pull_review_run(repo, &pull)?)
+        } else {
+            None
+        };
+        let priority_review = if let Some(run) = &priority_review_run {
+            Some(self.review_turn_verdict(&pull, run.as_ref())?)
+        } else {
+            None
+        };
+        // Keep the evidence independently of the mutable PR enrichment below.
+        let priority_review = priority_review.cloned();
+        if red_only {
+            self.more_checks(owner, name, number, &mut pull)?;
+            if !truncated(&pull).is_empty() {
+                return Err(PrioritySkip("fresh PR facts are incomplete").into());
+            }
+            let (base_required, queued) = self.base_checks(repo, &pull, required)?;
+            if self
+                .head_checks(&pull, base_required, *queued)
+                .failed
+                .is_empty()
+            {
+                return Err(PrioritySkip("no current failed or overdue pending check").into());
+            }
+            if intake {
+                self.review_intake.pulls += 1;
+            }
+        }
         if text(&pull, "/author/login") == self.config.bot
             && let Some(hold) = review_hold(self.config, &pull)
         {
+            if observe_overlap && matches!(hold, ReviewHold::Pending) {
+                self.observe_overlap(repo, number, overlap_recovery::Observation::excluded(&pull));
+            }
             return Ok(self.person_skip(
                 repo,
                 number,
@@ -9163,31 +10609,27 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 &hold.reason(&pull, &marker),
             ));
         }
-        if self.config.policy.hold_dependencies
-            && !is_harness(&pull, self.config)
-            && let Some(why) = self.dependency_work_hold(repo, &pull)?
-        {
-            return Ok((format!("{repo}#{number} blocked: {why}"), false, None, None));
-        }
-        if self.config.policy.hold_dependencies
-            && is_harness(&pull, self.config)
-            && !is_held(&pull)
-            && !labelled(&pull)
-            && let Some(result) = self.dependency_hold(repo, number, &pull, &comments)?
-        {
+        if let Some(result) = self.dependency_step(repo, number, &pull, &comments, review_only)? {
             return Ok(result);
         }
-        let publication_checks = if !merge_only && !labelled(&pull) {
-            self.publication_checks(repo, number, &pull, &comments)?
-        } else {
-            None
+        let publication_checks = match (!merge_only && !labelled(&pull))
+            .then(|| self.publication_checks(repo, number, &pull, &comments))
+            .transpose()?
+            .flatten()
+        {
+            Some(publication::Promoted::Upstream(upstream)) => {
+                return self.hand_over(repo, &pull, merge_only, &upstream);
+            }
+            Some(publication::Promoted::Checks(checks)) => Some(checks),
+            None => None,
         };
         if publication_checks.is_none() && drafts::eligible(self.config, repo, &pull) {
             return self.draft_review(repo, &mut pull, &comments, &marker, intake);
         }
         if publication_checks.is_none()
             && intake
-            && let Some(result) = self.ordinary_review(repo, &pull, &comments, &marker)?
+            && let Some(result) =
+                self.ordinary_review(repo, &pull, &comments, &marker, review_only)?
         {
             return Ok(result);
         }
@@ -9214,7 +10656,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         if text(&pull, "/author/login") != self.config.bot {
             marker = Marker::default();
         }
-        self.more_checks(owner, name, number, &mut pull)?;
+        if !red_only {
+            self.more_checks(owner, name, number, &mut pull)?;
+        }
         self.operator_keys(&mut pull);
         let stacked = if merge_only {
             None
@@ -9222,25 +10666,66 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             self.stacked(repo, &pull)?
         };
         let base = text(&pull, "/baseRefName").to_owned();
-        if !required.contains_key(&base) {
-            let encoded: String = url::form_urlencoded::byte_serialize(base.as_bytes()).collect();
-            let rules = self.get(&format!("repos/{repo}/rules/branches/{encoded}"))?;
-            let branch = self.get(&format!("repos/{repo}/branches/{encoded}"))?;
-            let queued = merge_queued(&rules)?;
-            required.insert(base.clone(), (required_checks(&rules, &branch)?, queued));
-        }
-        let (base_required, queued) = &required[&base];
+        let (base_required, queued) = self.base_checks(repo, &pull, required)?;
         // Without a merge queue the poll's own merge is the last gate, so
         // every check on the head holds it, required or not (#163).
         let promoted = publication_checks.is_some();
         let mut checks = if let Some(checks) = publication_checks {
             checks
-        } else if *queued {
-            classify_checks(&pull, base_required)
         } else {
-            classify_all_checks(&pull, base_required)
+            self.head_checks(&pull, base_required, *queued)
         };
         let head = text(&pull, "/headRefOid");
+        // Keep the head's CI evidence separate from later synthetic failures
+        // (such as merge-group failures), which are not in the head rollup.
+        let head_failures = if !promoted
+            && !labelled(&pull)
+            && !checks.failed.is_empty()
+            && self.check_timeout(&pull).is_some()
+        {
+            let mut failed = checks.failed.clone();
+            failed.sort_unstable();
+            Some(failed)
+        } else {
+            None
+        };
+        // A fix can push a new head before it finishes. The ordinary walk
+        // must not use a timeout to start another fix in that window.
+        if !red_only
+            && !promoted
+            && !merge_only
+            && self.config.policy.red_checks.is_some()
+            && !labelled(&pull)
+            && !checks.failed.is_empty()
+        {
+            let untimed = judge_checks(&pull, base_required, !*queued, None);
+            if checks.failed.len() > untimed.failed.len()
+                && let Some(why) = self.prior_fix_running(&marker, head)?
+            {
+                let decision = step("wait", why).followed(None);
+                if self.config.policy.maintainer_report.is_some() {
+                    self.report_pulls.insert(
+                        (repo.to_owned(), number),
+                        report::Pull::observed(repo, number, &pull, &decision, false),
+                    );
+                }
+                return Ok((
+                    format!("{repo}#{number} {} wait: {why}", short(head)),
+                    true,
+                    None,
+                    Some(Stepped {
+                        repository: repo.to_owned(),
+                        number,
+                        head: head.to_owned(),
+                        action: decision.action,
+                        reason: decision.reason,
+                        ran: false,
+                        moved_at: moved_at(&pull),
+                        waiting: decision.waiting,
+                    }),
+                ));
+            }
+        }
         // Removals are read only for the bot's own pull requests from its fork,
         // whose marker can count them; out of the queue and not handed to a
         // human. A head that failed twice in the queue fails like a check.
@@ -9265,6 +10750,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         let queue_stop = removal
             .as_ref()
             .is_some_and(|(removal, _)| matches!(removal, Removal::Stop(_)));
+        let queue_repair = !matches!(&removal, None | Some((Removal::None, _)));
         // Not for a labelled pull request or a stop, which do not read it: an
         // unreadable run must not keep a person from taking the label off.
         let fix_run = match marker.run {
@@ -9282,16 +10768,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         };
         // Kept to the fields the check reads: the cache is kept between passes.
         // Not read for a labelled pull request, as the fix run is not.
-        let review_run = match review_run_id(&pull, self.config) {
-            Some(run) if !labelled(&pull) => Some(
-                self.get_url(
-                    &format!("{API_ROOT}repos/{repo}/actions/runs/{run}"),
-                    slim_run,
-                    false,
-                )?
-                .0,
-            ),
-            _ => None,
+        let review_run = match priority_review_run {
+            Some(run) => run,
+            None => self.pull_review_run(repo, &pull)?,
         };
         let failed = fix_run
             .as_ref()
@@ -9352,6 +10831,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                     short(head)
                 ),
             )
+            .empty_run()
         } else if let Some(decision) = stale_decision {
             decision
         } else if answer.is_empty() {
@@ -9395,6 +10875,56 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             }
             _ => decision,
         };
+        if decision.action == "ready" {
+            // Without the option this draft goes to the operator, so what
+            // readiness cannot read or confirm goes there too.
+            let claim = earliest_claim(&comments, &self.config.bot, &claim_from(&marker));
+            // A round's claim precedes its marker; the same check runs again
+            // before the write, but a preview must not plan one either. One
+            // never recorded is the operator's, as when a round is started.
+            if let Some((id, at)) = claim {
+                decision = if older_than(self.now, at.as_deref(), FIX_RUN_TIMEOUT_SECONDS) {
+                    draft_handoff(&format!(
+                        "draft round was claimed in comment {id} and never recorded"
+                    ))
+                } else {
+                    step("wait", "draft has an unresolved round claim").followed(None)
+                };
+            } else if dependencies::unreleased(&comments, &self.config.bot).unwrap_or(true) {
+                // Only `holdDependencies` releases the hold by itself.
+                decision = if self.config.policy.hold_dependencies {
+                    step("wait", "draft has an unreleased dependency hold")
+                } else {
+                    draft_handoff("draft has an unreleased or unreadable dependency hold")
+                };
+            } else if !marker.stopped && marker.sha.as_deref().is_some_and(|sha| sha != head) {
+                // A round may push its new head before it finishes applying
+                // its hand-back. Only a known successful run releases this
+                // gate; a dispatch without a run ID needs a person to check.
+                let run = marker.run.and_then(|run| {
+                    self.get(&format!(
+                        "repos/{}/actions/runs/{run}",
+                        self.config.dispatch_repo
+                    ))
+                    .ok()
+                });
+                match run {
+                    None => {
+                        decision = draft_handoff(
+                            "draft round on the previous head has no readable run; verify it before marking ready",
+                        );
+                    }
+                    Some(run) if run["status"] != "completed" => {
+                        decision =
+                            step("wait", "draft round pending on the previous head").followed(None);
+                    }
+                    Some(run) if run["conclusion"] != "success" => {
+                        decision = draft_handoff(UNSUCCESSFUL_DRAFT_ROUND);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         if decision.action == "merge" && queue_only(&self.config.policy, repo) && !queued {
             decision = step(
                 "wait",
@@ -9413,18 +10943,22 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         if tries.is_some()
             && (rebase
                 || ((self.config.policy.agent_recovery
-                    || self.config.policy.open_pr_cap.is_some())
+                    || self.config.policy.cap_for(repo).is_some())
                     && decision.action == "merge"))
-            && let Some(ahead) = self.ahead(repo, &pull)?
+            && let Some((blocker, ahead)) = self.ahead(repo, &pull)?
         {
-            decision = step(
-                "wait",
-                format!(
-                    "{ahead}{AHEAD_IN_QUEUE}{} after it",
-                    if rebase { "rebased" } else { "queued" }
-                ),
-            )
-            .followed(None);
+            decision = Decision {
+                waiting: blocker.map_or(WaitReason::Followed { since: None }, |blocker| {
+                    WaitReason::Queue { blocker }
+                }),
+                ..step(
+                    "wait",
+                    format!(
+                        "{ahead}{AHEAD_IN_QUEUE}{} after it",
+                        if rebase { "rebased" } else { "queued" }
+                    ),
+                )
+            };
         }
         // GitHub refuses to merge it directly (#273), and the branch is its
         // author's to update; the bot's own is updated where it is taken,
@@ -9469,12 +11003,60 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         } else {
             None
         };
+        let review_step_taken = review_step.is_some();
         if let Some((step, run)) = review_step {
             review_rerun = run;
             decision = Decision {
                 queue: decision.queue.take(),
                 ..step
             };
+        }
+        // A failure of the review job's own run alone is not the branch's to
+        // fix (agent-board#1119): where the head would otherwise wait for its
+        // review, that run is re-run once as an unreviewed head's is, not
+        // charged a fix round. Not on the head of a round of its own.
+        if self.config.policy.review_failure_reruns
+            && !review_step_taken
+            && self.config.policy.review_pools.is_empty()
+            && !ordinary_reviews(self.config, repo)
+            && !merge_only
+            && !promoted
+            && !missing_data
+            && !stack_step
+            && !queue_stop
+            && stale.is_none()
+            && answer.is_empty()
+            && !recovery::pending(&marker)
+            && marker.sha.as_deref() != Some(head)
+            && matches!(decision.action, "fix" | "needs-human" | "triage")
+            && !checks.failed.is_empty()
+            // Branch CI still to report may yet fail and need the round.
+            && checks.pending.is_empty()
+            && from_fork(&pull, &self.config.bot)
+        {
+            let passed = Checks {
+                every: checks.every,
+                ..Checks::default()
+            };
+            let otherwise = decide(
+                self.config,
+                &pull,
+                &passed,
+                &marker,
+                (fix_run.as_ref(), review_run.as_ref()),
+                &outages,
+                self.now,
+            );
+            if otherwise.action == "wait"
+                && otherwise.reason == NO_REVIEW
+                && let Some((step, run)) = self.review_failure(repo, &pull, &checks)?
+            {
+                review_rerun = run.map(|run| (run, None));
+                decision = Decision {
+                    queue: decision.queue.take(),
+                    ..step
+                };
+            }
         }
         // Retry CI before charging a fix round or stopping, but never replace
         // a stack operation, an operator answer, or an in-flight round.
@@ -9529,6 +11111,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 )
             };
         }
+        // Recovery can replace an exhausted fix with a fresh decision. Keep
+        // its origin until the pass has planned and scoped that next step.
+        let fix_exhausted = decision.fix_exhausted;
         if self.config.policy.agent_recovery
             && !missing_data
             && !queue_stop
@@ -9541,51 +11126,74 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         }
         // A ready head merges past older overlapping work, which then rebases
         // onto it; only work that would fight the older PR waits (#1035).
-        if matches!(
+        let conflict_repair =
+            pull["mergeable"] == CONFLICTING && matches!(decision.action, "fix" | "rebase");
+        let pressure_blocker = if matches!(
             decision.action,
             "fix" | "rebase" | "continue" | "update" | RUN_RERUN
-        ) && let Some(older) = self.pressure_ahead(repo, &pull)?
-        {
+        ) {
+            self.pressure_ahead(repo, &pull)?
+        } else {
+            None
+        };
+        if let Some(older) = pressure_blocker {
             decision = step(
                 "wait",
                 format!("open-pr-cap: land {repo}#{older} first; overlapping paths"),
             );
         }
+        // A fix can push its new head before it finishes, and a verdict on
+        // that head can come first: another round would push the same branch.
+        // A run is timed out past the round's timeout, so an older one is not
+        // read: its record may be gone, which would fail the pull request.
+        if self.config.policy.wait_prior_fix
+            && matches!(decision.action, "fix" | "continue" | "rebase")
+            && !older_than(self.now, marker.at.as_deref(), FIX_RUN_TIMEOUT_SECONDS)
+            && let Some(why) = self.prior_fix_running(&marker, head)?
+        {
+            decision = step("wait", why).followed(None);
+        }
         // Repairs and their triage share the fix scope checks here. The caller
         // independently checks each dispatched kind against its own bounds.
-        let bounds = &self.config.policy.fix_bounds;
+        // A fork PR's hand-over asks the same of its upstream PR
+        // ([`publication`]), and a push here is what it must come before.
         let round = matches!(
             decision.action,
             "fix" | "continue" | "rebase" | "answer" | "triage" | "triage-grant" | RUN_RERUN
         );
-        let mut left = round
-            .then(|| {
-                let author = text(&pull, "/author/login");
-                bounds.refusal(repo, author, text(&pull, "/headRefName"))
-            })
-            .flatten();
-        if round && left.is_none() && self.config.policy.owner_branches {
-            let cross = pull["isCrossRepository"].as_bool().unwrap_or(false);
-            let owner = text(&pull, "/headRepositoryOwner/login");
-            let own = cross && owner.eq_ignore_ascii_case(&self.config.bot);
-            let head = match cross {
-                true => text(&pull, "/headRepository/nameWithOwner"),
-                false => repo,
-            };
-            left = self.owner_branches(head, own);
+        let scope = round.then(|| self.round_scope(repo, (owner, name, number), &pull));
+        let scope_unread = matches!(scope, Some(RoundScope::Unread(_)));
+        let mut left = scope.and_then(RoundScope::refusal);
+        let updates = decision.action == "update"
+            || (decision.action == "merge" && !queued && pull["mergeStateStatus"] == BEHIND);
+        if left.is_none() && (round || updates) {
+            left = self.unhanded_publication(repo, number, &pull);
         }
-        if round && left.is_none() {
-            left = self.shared_head(owner, name, number);
-        }
-        if left.is_none()
-            && (decision.action == "update"
-                || (decision.action == "merge" && !queued && pull["mergeStateStatus"] == BEHIND))
-        {
+        if left.is_none() && updates {
             left = self.handover_shared_head(repo, number);
         }
         if let Some(why) = &left {
             answer.clear();
             decision = step("skip", format!("{LEFT_TO_OPERATOR}{why}"));
+        }
+        if self.config.policy.hold_recurring_blockers
+            && (decision.action == "fix"
+                || fix_exhausted
+                    && match decision.action {
+                        "triage" | "triage-grant" => true,
+                        "needs-human" => !self.config.policy.agent_recovery,
+                        _ => false,
+                    })
+            && checks.failed.is_empty()
+            && pull["mergeable"] == "MERGEABLE"
+            && pull["mergeStateStatus"] != "DIRTY"
+            && !placeholder_commits(&pull)
+            && !queue_repair
+            && !promoted
+            && self.config.held_in(repo).is_none()
+            && let Some(reason) = self.recurring_blocker(repo, &pull, &marker, review_run.as_ref())
+        {
+            decision = step("wait", reason);
         }
         if decision.action == "update"
             && self
@@ -9633,6 +11241,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         // one, and only where the step is taken. A read that fails is said
         // in its place, so that it cannot hold the round or the stop.
         let fix_rounds = self.config.policy.fix_rounds();
+        if review_only && (decision.action != "fix" || decision.round > Some(fix_rounds)) {
+            return Err(PrioritySkip("no ordinary fix round eligible").into());
+        }
         let diagnostic = match decision.action {
             "fix" => decision.round > Some(fix_rounds),
             "needs-human" => marker.diagnosed && !marker.stopped,
@@ -9657,12 +11268,26 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             && !self.config.policy.review_pools.is_empty()
             && matches!(decision.action, REVIEW | REVIEW_RERUN);
         let caps = self.caps.zip(kind).filter(|_| !deferred);
+        if review_only && caps.is_some_and(|(caps, kind)| caps.full(kind)) {
+            return Err(PrioritySkip("dispatch capped").into());
+        }
         let held = caps.and_then(|(caps, kind)| caps.check(kind));
         let (capped, before) = (held.is_some(), self.writes);
         let supervisor_empty_fix = self.config.policy.supervisor_holds
             && self.config.held_in(repo).is_none()
             && decision.action == "needs-human"
             && decision.infrastructure == Some(crate::stop::Cause::EmptyFix);
+        // With `stopReasons`, a stop because a completed run of the marker's
+        // left the head unchanged quotes that run's reason, whoever directed
+        // the round: an operator's too, which has no infrastructure cause.
+        // A stop for another cause, such as a broken stack, keeps its own.
+        let quoted_stop = self.config.policy.stop_reasons
+            && self.config.held_in(repo).is_none()
+            && answer.is_empty()
+            && retarget.is_none()
+            && decision.action == "needs-human"
+            && decision.empty_run
+            && !marker.stopped;
         // A step that replaced the stale one, such as the fix bounds' skip,
         // takes none of its writes.
         let stale = stale.filter(|_| matches!(decision.action, "fix" | "close"));
@@ -9678,7 +11303,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         self.empty_fix_message = None;
         let mut evidence_error = None;
         if writing
-            && supervisor_empty_fix
+            && (supervisor_empty_fix || quoted_stop)
             && marker.sha.as_deref() == Some(head)
             && let (Some(id), Some(run)) = (marker.run, &fix_run)
         {
@@ -9688,28 +11313,145 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             }
         }
         // The hold is read again just before the step's first write: one put
-        // on since the read above stops it too.
-        let hold = if writing {
-            self.read_pull(owner, name, number).map(|p| {
+        // on since the read above stops it too. A quoted reason is the head's,
+        // and so is a stop whose reason could not be read.
+        let revalidate_stop = supervisor_empty_fix || quoted_stop;
+        let mut receipt_reread = !writing;
+        let hold = if writing && decision.action == "ready" {
+            // GitHub has no compare-and-set for readiness. Revalidate the
+            // identity, draft evidence and holds after dependency admission.
+            (|| {
+                if let Some(why) = self.dependency_work_hold(repo, &pull)? {
+                    return Ok(Some(why));
+                }
+                let mut p = self.read_pull(owner, name, number)?;
+                let comments = self.pull_comments(repo, number, &p)?;
+                if dependencies::unreleased(&comments, &self.config.bot)? {
+                    return Ok(Some("draft has an unreleased dependency hold".into()));
+                }
+                if find_marker(&comments, &self.config.bot) != marker {
+                    return Ok(Some("draft round marker changed".into()));
+                }
+                // A round's claim precedes its marker: one already posted may
+                // start a continuation of the checkpoint this read no longer sees.
+                if earliest_claim(&comments, &self.config.bot, &claim_from(&marker)).is_some() {
+                    return Ok(Some("draft has an unresolved round claim".into()));
+                }
+                // A paginated comment read may have taken several requests.
+                // Check the draft again, using its updated time to bind it to
+                // the preceding snapshot and comment read.
+                if p.pointer("/comments/pageInfo/hasPreviousPage") != Some(&Value::Bool(false)) {
+                    let fresh = self.read_pull(owner, name, number)?;
+                    if !p["updatedAt"].is_string()
+                        || fresh["updatedAt"] != p["updatedAt"]
+                        || fresh["comments"] != p["comments"]
+                    {
+                        return Ok(Some("draft changed during the comment read".into()));
+                    }
+                    p = fresh;
+                }
+                if !first_party_draft(self.config, &p)
+                    || !text(&p, "/baseRepository/nameWithOwner").eq_ignore_ascii_case(repo)
+                    || p["number"] != number
+                    || !p["id"].is_string()
+                    || p["id"] != pull["id"]
+                    || p["state"] != "OPEN"
+                    || p["headRefOid"] != head
+                    || p["title"] != pull["title"]
+                    || p["body"] != pull["body"]
+                    || p["baseRefName"] != pull["baseRefName"]
+                    || draft_readiness_hold(&p).is_some()
+                    || !matches!(checkpoint(&p), Ok(None))
+                {
+                    return Ok(Some(
+                        "draft changed, acquired a hold or could not be read whole".into(),
+                    ));
+                }
+                if let Some(hold) = review_hold(self.config, &p) {
+                    return Ok(Some(hold.reason(&p, &marker)));
+                }
+                Ok(self.stack_admission(&pull, &p))
+            })()
+        } else if writing {
+            self.read_pull(owner, name, number).and_then(|mut p| {
+                receipt_reread = p["state"] == "OPEN"
+                    && p["headRefOid"] == head
+                    && p["baseRepository"]["isPrivate"] == false
+                    && stall_labels_clear(&p);
+                if let Some(review) = &priority_review {
+                    self.review_turn_candidate(repo, number, &p)?;
+                    if p["headRefOid"] != head || p["baseRefName"] != base {
+                        return Err(PrioritySkip("PR head or base changed before the fix").into());
+                    }
+                    let run = self.pull_review_run(repo, &p)?;
+                    if self.review_turn_verdict(&p, run.as_ref())? != review {
+                        return Err(PrioritySkip("formal review changed before the fix").into());
+                    }
+                }
                 if is_held(&p) {
-                    Some(format!("labelled {HOLD_LABEL}"))
-                } else if supervisor_empty_fix
+                    return Ok(Some(format!("labelled {HOLD_LABEL}")));
+                }
+                if let Some(why) = self.stack_admission(&pull, &p) {
+                    return Ok(Some(why));
+                }
+                if revalidate_stop
                     && (p["state"] != "OPEN"
                         || p["headRefOid"] != head
                         || labelled(&p)
                         || p.pointer("/labels/pageInfo/hasNextPage") != Some(&Value::Bool(false)))
                 {
-                    Some(
+                    return Ok(Some(
                         "pull request closed, changed head, acquired a hold or has unread labels"
                             .into(),
-                    )
-                } else {
-                    review_hold(self.config, &p).map(|hold| hold.reason(&p, &marker))
+                    ));
                 }
+                if let Some(hold) = review_hold(self.config, &p) {
+                    return Ok(Some(hold.reason(&p, &marker)));
+                }
+                if decision.action == "continue"
+                    && self.config.policy.agent_recovery
+                    && !marker.stopped
+                    && recovery::capped_checkpoint(self.config, &p, &marker)
+                {
+                    return Ok(Some("draft is at its checkpoint continuation cap".into()));
+                }
+                // A failing or overdue check can recover without a push.
+                // Don't claim a round or stop on evidence the fresh read no
+                // longer supports; let the next pass decide from scratch.
+                if let Some(failed) = &head_failures
+                    && matches!(
+                        decision.action,
+                        "fix" | "needs-human" | "triage" | CHECK_RERUN
+                    )
+                {
+                    if p["state"] != "OPEN"
+                        || p["headRefOid"] != head
+                        || p["baseRefName"] != base
+                        || p.pointer("/commits/nodes/0/commit/oid")
+                            .and_then(Value::as_str)
+                            != Some(head)
+                        || labelled(&p)
+                        || p["mergeQueueEntry"] != pull["mergeQueueEntry"]
+                        || p["autoMergeRequest"] != pull["autoMergeRequest"]
+                    {
+                        return Ok(Some(
+                            "pull request changed before the CI decision could be taken".into(),
+                        ));
+                    }
+                    self.more_checks(owner, name, number, &mut p)?;
+                    let mut fresh = self.head_checks(&p, base_required, *queued).failed;
+                    fresh.sort_unstable();
+                    if !truncated(&p).is_empty() || fresh != *failed {
+                        return Ok(Some("CI evidence changed or is incomplete".into()));
+                    }
+                }
+                Ok(None)
             })
         } else {
             Ok(None)
         };
+        let no_late_hold = matches!(&hold, Ok(None));
+        let dispatched_before = self.dispatched;
         let done = match (&self.apply, &retarget, &stale) {
             _ if capped || deferred => Ok(held),
             _ if !matches!(hold, Ok(None)) => {
@@ -9785,7 +11527,10 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                     Ok(Some(format!("not re-run: {why}")))
                 } else {
                     let done = self.rerun(dispatcher, (&caller, run), pool, &fix)?;
-                    self.dispatched += usize::from(done == RE_RUN);
+                    if done == RE_RUN {
+                        self.dispatched += 1;
+                        self.repair_started(repo, number, Some(head_branch(&pull)));
+                    }
                     Ok(Some(done))
                 }
             }
@@ -9823,6 +11568,14 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 .ok()
                 .and_then(Option::as_ref)
                 .is_some_and(|d| d.starts_with("not "));
+        if review_only
+            && self.writes == before
+            && done
+                .as_ref()
+                .is_ok_and(|done| done.as_ref().is_some_and(|d| d.starts_with("not ")))
+        {
+            return Err(PrioritySkip("fix was not started").into());
+        }
         if let Some((caps, kind)) = caps
             && !capped
             && !selection_refused
@@ -9839,11 +11592,102 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 (Some(_), Some(done)) => !done.starts_with("not "),
                 (Some(_), None) => false,
             };
+        if observe_overlap
+            // Keep a typed dependency hold from the fresh work admission,
+            // rather than inferring eligibility from the rendered result.
+            && !self.pressure.recovery.get(&repo.to_ascii_lowercase()).is_some_and(|seen| {
+                matches!(seen.get(&number), Some(overlap_recovery::Observation::DependencyHold(_)))
+            })
+        {
+            let repair = conflict_repair
+                && (pressure_blocker.is_some() || matches!(decision.action, "fix" | "rebase"))
+                && !stack_step
+                && self.writes == before
+                && self.dispatched == dispatched_before
+                && no_late_hold
+                && answer.is_empty()
+                && !marker.stopped
+                // A claim can predate its run marker. Check the same evidence
+                // the repair uses rather than guessing from its report string.
+                && earliest_claim(&comments, &self.config.bot, &claim_from(&marker)).is_none()
+                && !recovery::pending(&marker)
+                && fix_run.as_ref().is_none_or(|r| r["status"] == "completed")
+                && review_run
+                    .as_ref()
+                    .is_none_or(|r| r["status"] == "completed");
+            let observation = if conflict_repair && scope_unread {
+                overlap_recovery::Observation::Unread
+            } else {
+                overlap_recovery::observe(
+                    repo,
+                    &pull,
+                    self.config,
+                    review_run.as_ref(),
+                    repair,
+                    pressure_blocker,
+                )
+            };
+            // The ordinary decision remains a cap wait. An observation also
+            // needs the scope evidence that taking the repair would require,
+            // which costs reads. Defer them until all ordinary forge work
+            // has finished, not just the PR walk in a hosted pass.
+            if pressure_blocker.is_some()
+                && matches!(observation, overlap_recovery::Observation::Candidate(_))
+            {
+                self.pressure.scope_checks.push((
+                    repo.into(),
+                    (owner.into(), name.into(), number),
+                    pull.clone(),
+                ));
+            }
+            self.observe_overlap(repo, number, observation);
+        }
         self.empty_fix_message = None;
         let mut done = done.map(|d| format!(" -> {d}")).unwrap_or_default();
         if let Some(error) = evidence_error.filter(|_| ran) {
             done.push_str(&format!("; run reason not added: {error:#}"));
         }
+        // Give a log consumer an exact head and run to investigate without
+        // parsing stop prose. This neither reads evidence nor reserves work.
+        let reports = self.caps.map_or(self.stalled_heads_reported, |caps| {
+            caps.stalled_head_reports.get()
+        });
+        let report_limit = self.config.policy.stalled_head_reports;
+        let receipt = if reports < report_limit.min(STALLED_HEAD_REPORT_LIMIT)
+            && ran
+            && decision.action == "needs-human"
+            && decision.fix_limit
+            && receipt_reread
+            && stall_labels_clear(&pull)
+            && pull["baseRepository"]["isPrivate"] == false
+            && !merge_only
+            && self.config.policy.pull.is_none()
+            && self.config.ours(repo)
+            && self.config.held_in(repo).is_none()
+            && is_harness(&pull, self.config)
+            && answer.is_empty()
+            && retarget.is_none()
+            && stale.is_none()
+        {
+            if let Some(caps) = self.caps {
+                caps.stalled_head_reports.set(reports + 1);
+            } else {
+                self.stalled_heads_reported += 1;
+            }
+            let failed: Vec<_> = (checks.failed.iter())
+                .map(|(name, url)| json!({"name": name, "untrusted_reported_url": url}))
+                .collect();
+            Some(json!({
+                "kind": "fix-round-limit", "repository": repo, "pull": number,
+                "mode": if self.apply.is_some() { "apply" } else { "preview" },
+                "head": head, "rounds_used": marker.ordinary_rounds(),
+                "round_limit": fix_rounds, "diagnosed": marker.diagnosed,
+                "recorded_run": marker.run, "failed_checks": failed,
+                "linked_issue": linked_issue(&pull, repo),
+            }))
+        } else {
+            None
+        };
         // As in `stop`, which labels nothing where the operator takes it.
         let supervisor = self.config.policy.supervisor_holds
             && decision.action == "needs-human"
@@ -9923,6 +11767,9 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         if self.apply.is_none() && ran && decision.action == "merge" {
             self.preview_merges += 1;
         }
+        if ran && decision.action == "merge" {
+            self.pressure.landed.insert(repo.to_ascii_lowercase());
+        }
         if self.apply.is_none() && ran && decision.action == "update" {
             self.updated.insert((repo.to_owned(), base.to_owned()));
         }
@@ -9969,6 +11816,12 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 at: (0, None),
             });
         }
+        observations.stalled_head = receipt;
+        observations.queue = match (action, decision.waiting) {
+            ("wait", WaitReason::Queue { blocker }) => Some(QueueObservation::Waiting(blocker)),
+            ("merge", _) if !ran => Some(QueueObservation::HeldMerge),
+            _ => None,
+        };
         Ok((
             line,
             text(&pull, "/author/login") == self.config.bot
@@ -10000,7 +11853,8 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
         if !self.share_allows(repo, first) {
             return Ok(());
         }
-        let open = if self.config.policy.open_pr_cap.is_some() {
+        let capped = self.config.policy.cap_for(repo).is_some();
+        let open = if capped {
             self.pressure_open(repo)?
         } else {
             self.paged(
@@ -10008,7 +11862,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 false,
             )?
         };
-        if self.config.policy.open_pr_cap.is_some() {
+        if capped {
             let count = crate::pass::pressure::census(&open, &self.config.bot)?;
             outcome
                 .open_pr_counts
@@ -10030,7 +11884,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     /// Number order is creation order within a GitHub repository. Reading all
     /// older heads also preserves this order across the poll's resume cursor.
     fn pressure_ahead(&mut self, repo: &str, pull: &Value) -> Result<Option<u64>> {
-        let Some(cap) = self.config.policy.open_pr_cap else {
+        let Some(cap) = self.config.policy.cap_for(repo) else {
             return Ok(None);
         };
         let open = self.pressure_open(repo)?;
@@ -10134,9 +11988,23 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
     }
 
     fn follow_open(&mut self, repo: &str, open: Vec<Value>, outcome: &mut Outcome) -> Result<()> {
-        if self.config.policy.maintainer_report.is_some() {
+        self.follow_candidates(repo, open, None, outcome)
+    }
+
+    fn follow_candidates(
+        &mut self,
+        repo: &str,
+        open: Vec<Value>,
+        priority: Option<(PriorityTurn, usize)>,
+        outcome: &mut Outcome,
+    ) -> Result<()> {
+        let kind = priority.map(|(turn, _)| turn.name());
+        let repo_key = repo.to_ascii_lowercase();
+        if priority.is_none() && self.config.policy.maintainer_report.is_some() {
             for p in &open {
-                if let Some(number) = p["number"].as_u64() {
+                if let Some(number) = p["number"].as_u64()
+                    && !outcome.decided.contains(&(repo_key.clone(), number))
+                {
                     self.report_pulls.insert(
                         (repo.to_owned(), number),
                         report::Pull {
@@ -10185,11 +12053,24 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             })
             .collect();
         numbers.sort_unstable();
+        if let Some((_, rotation)) =
+            (self.rotation.as_ref()).filter(|(at, _)| at.eq_ignore_ascii_case(repo))
+            && let Some(len) = u64::try_from(numbers.len()).ok().filter(|len| *len > 0)
+        {
+            numbers.rotate_left(usize::try_from(rotation % len).unwrap_or(0));
+        }
         // Read whether or not a head waits for a review: a run of a head
         // pushed over since, or of a pull request closed, still takes a slot.
-        self.count_reviews(repo, outcome);
+        if priority.is_none() {
+            self.count_reviews(repo, outcome);
+        }
         let mut required = BTreeMap::new();
-        let left = self.left_labelled(repo, &open);
+        // The labelled listing has no stack history or pending merge data.
+        let left = if policy.stack_recovery {
+            BTreeMap::new()
+        } else {
+            self.left_labelled(repo, &open)
+        };
         let on_hold: BTreeSet<u64> = open
             .iter()
             .filter(|p| p["labels"].as_array().is_some_and(|l| holds(l)))
@@ -10208,7 +12089,7 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             {
                 continue;
             }
-            if changed.is_some_and(|changed| !changed.contains(&number)) {
+            if priority.is_none() && changed.is_some_and(|changed| !changed.contains(&number)) {
                 *outcome
                     .unchanged
                     .entry(repo.to_ascii_lowercase())
@@ -10216,10 +12097,28 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 continue;
             }
             // Decided from its listing, it costs no share.
-            let quiet = (!merge_only && !left.contains_key(&number))
-                .then(|| self.quiet_replay(repo, number, listings.get(&number).copied()))
-                .flatten();
+            let quiet = (priority.is_none()
+                && !config.policy.stack_recovery
+                && !merge_only
+                && !left.contains_key(&number))
+            .then(|| self.quiet_replay(repo, number, listings.get(&number).copied()))
+            .flatten();
+            if let Some((turn, floor)) = priority
+                && self.remaining.saturating_sub(floor) < PULL_SHARE_MARGIN
+            {
+                outcome.lines.push(format!(
+                    "{repo}#{number} {} skip: request share spent",
+                    turn.name()
+                ));
+                continue;
+            }
             if quiet.is_none() && !self.share_allows(repo, Some(number)) {
+                if let Some(kind) = kind {
+                    outcome
+                        .lines
+                        .push(format!("{repo}#{number} {kind} skip: request share spent"));
+                    continue;
+                }
                 break;
             }
             self.deferring = None;
@@ -10228,20 +12127,60 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
             } else {
                 LABEL
             };
+            let mut observations = PullObservations::default();
             let read = match (left.get(&number), quiet) {
                 (Some(listed), _) => {
                     Ok(self.labelled_skip(repo, number, merge_only, (listed, label)))
                 }
-                (None, Some(quiet)) => Ok(quiet),
+                (None, Some(quiet)) => {
+                    if self.config.policy.overlap_recovery_hours.is_some()
+                        && let Some(listed) = listings.get(&number)
+                    {
+                        self.observe_overlap(
+                            repo,
+                            number,
+                            overlap_recovery::Observation::quiet(listed),
+                        );
+                    }
+                    Ok(quiet)
+                }
                 (None, None) => {
-                    let read = self.pull(repo, number, merge_only, &mut required);
-                    self.quiet_record(repo, number, listings.get(&number).copied(), &read);
+                    let moves = (self.dispatched, self.writes, self.updated.len());
+                    self.pressure.read = None;
+                    self.turn_floor = priority.map(|(_, floor)| floor);
+                    let read = self.pull(
+                        repo,
+                        number,
+                        (merge_only, priority.map(|(turn, _)| turn)),
+                        &mut required,
+                        &mut observations,
+                    );
+                    self.turn_floor = None;
+                    // A run started here, or a branch update (a preview's
+                    // too), can move a branch other followed pull requests
+                    // share, observed before or after this one.
+                    if (self.dispatched, self.writes, self.updated.len()) != moves
+                        && let Some(branch) = self.pressure.read.take()
+                    {
+                        self.pressure.started.branches.insert(branch);
+                    }
+                    if priority.is_none() {
+                        self.quiet_record(repo, number, listings.get(&number).copied(), &read);
+                    }
                     read
                 }
             };
             // A round's claim made its reads under way ([`Self::claim`]).
             self.rest.under_way(false);
             match read {
+                Ok((line, _, _, ref stepped))
+                    if priority.is_some_and(|(turn, _)| turn == PriorityTurn::Review)
+                        && stepped.as_ref().is_none_or(|step| step.action != "fix") =>
+                {
+                    outcome
+                        .lines
+                        .push(format!("{repo}#{number} review-turn skip: {line}"));
+                }
                 Ok((line, flying, wait, stepped)) => {
                     outcome.decided.insert((repo.to_ascii_lowercase(), number));
                     if let Some(p) = self.report_pulls.get_mut(&(repo.to_owned(), number))
@@ -10256,6 +12195,14 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                         review.at = (outcome.lines.len(), step);
                         self.deferred.push(review);
                     }
+                    if let Some(receipt) = observations.stalled_head {
+                        outcome.stalled_heads.insert(outcome.lines.len(), receipt);
+                    }
+                    if let Some(queue) = observations.queue {
+                        outcome
+                            .queue_observations
+                            .insert((repo.to_ascii_lowercase(), number), queue);
+                    }
                     outcome.lines.push(line);
                     outcome.in_flight += usize::from(flying);
                     outcome.waits.extend(wait);
@@ -10263,7 +12210,19 @@ impl<'a, R: Rest, G: Transport> Pass<'a, R, G> {
                 }
                 Err(error) if crate::pass::budget_spent(&error) => {
                     self.stop_at(repo, Some(number));
+                    if let Some(kind) = kind {
+                        outcome
+                            .lines
+                            .push(format!("{repo}#{number} {kind} skip: {error:#}"));
+                        continue;
+                    }
                     break;
+                }
+                Err(error) if error.is::<PrioritySkip>() => {
+                    let kind = kind.unwrap_or("priority");
+                    outcome
+                        .lines
+                        .push(format!("{repo}#{number} {kind} skip: {error}"));
                 }
                 Err(error) => {
                     outcome.undecided.insert(repo.to_ascii_lowercase());
@@ -10330,6 +12289,11 @@ pub fn run_capped<R: Rest, G: Transport>(
     )?;
     if let Some(line) = config.policy.handover_line() {
         outcome.lines.insert(0, line);
+        outcome.stalled_heads = outcome
+            .stalled_heads
+            .into_iter()
+            .map(|(index, receipt)| (index + 1, receipt))
+            .collect();
     }
     Ok(outcome)
 }
@@ -10354,6 +12318,9 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
     shared_budget: bool,
 ) -> Result<Outcome> {
     let policy = &config.policy;
+    // Only a census that reaches `advance` carries the overlap ages on: any
+    // other return drops them, so the next census cannot span a missed one.
+    let overlap_history = std::mem::take(&mut state.overlap_recovery);
     if let Some(pull) = &policy.pull {
         ensure!(
             follow
@@ -10386,6 +12353,7 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
         validate_repository(&at.repository)?;
         ensure!(at.issue > 0, "maintainerReport.issue must be positive");
     }
+    validate_repository(&config.tracking_repo)?;
     if let Some(workflow) = &config.review_workflow {
         validate_workflow(workflow)?;
     }
@@ -10592,23 +12560,50 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
     {
         outcome.error("pull requests: approved search", &error);
     }
+    if policy.red_checks.is_some() {
+        pass.priority_turn(PriorityTurn::RedCheck, &pr_follow, &missing, &mut outcome);
+    }
+    if policy.review_turn.is_some() {
+        pass.priority_turn(PriorityTurn::Review, &pr_follow, &missing, &mut outcome);
+    }
     // The repositories the pass's share left unwalked, or walked in part.
     let mut waiting = BTreeSet::new();
     let mut upstream_cursor = None;
     let mut action_first_cursor = None;
     let mut action_first_positions = BTreeMap::new();
+    let clock_start = clock_walk_start(&pr_follow, &state, now);
+    if let Some(repo) = &clock_start {
+        outcome.lines.push(format!(
+            "pull requests: clock rotation start point is {repo}"
+        ));
+    }
+    pass.rotation = (state.public.zip(state.share_cursor.as_ref())).map(|(position, start)| {
+        let rotation = position.pull_rotation(follow.len());
+        outcome.lines.push(format!(
+            "pull requests: publicState starts at {start}, its open pull requests rotated by {rotation}"
+        ));
+        (start.to_ascii_lowercase(), rotation)
+    });
     if config.policy.action_first {
-        (action_first_cursor, upstream_cursor, action_first_positions) =
-            pass.action_first(&pr_follow, &state, &missing, &mut outcome);
+        (action_first_cursor, upstream_cursor, action_first_positions) = pass.action_first(
+            &pr_follow,
+            &state,
+            clock_start.as_deref(),
+            &missing,
+            &mut outcome,
+        );
         if pass.apply.is_none() {
             action_first_cursor = state.action_first_cursor.clone();
             action_first_positions = state.action_first_positions.clone();
         }
         waiting.extend(outcome.undecided.iter().cloned());
     }
-    for (repo, turn) in walk(&pr_follow, state.share_cursor.as_deref())
-        .into_iter()
-        .filter(|_| !config.policy.action_first)
+    for (repo, turn) in walk(
+        &pr_follow,
+        state.share_cursor.as_deref().or(clock_start.as_deref()),
+    )
+    .into_iter()
+    .filter(|_| !config.policy.action_first)
     {
         let excluded = pass.envelope.as_ref().is_some_and(|e| !e.admits(repo))
             || missing.contains(&repo.to_ascii_lowercase());
@@ -10743,6 +12738,28 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
     // Cosmetic cleanup comes last, after locking has spent its budget too.
     pass.fold(&mut outcome.lines);
     pass.maintainer_report(&follow, &mut outcome);
+    let overlap_recovery = if let Some(hours) = policy.overlap_recovery_hours {
+        if shared_budget {
+            outcome.overlap = Some(PendingOverlap {
+                pressure: std::mem::take(&mut pass.pressure),
+                history: overlap_history,
+                followed: std::mem::take(&mut pass.followed),
+            });
+            BTreeMap::new()
+        } else {
+            pass.check_overlap_scope(&outcome.undecided, &mut outcome.lines);
+            overlap_recovery::advance(
+                &pass.pressure,
+                &overlap_history,
+                (&outcome.undecided, &mut outcome.lines),
+                (&config.dispatch_repo, &config.operator, &config.bot),
+                hours,
+                now,
+            )
+        }
+    } else {
+        BTreeMap::new()
+    };
     // What could not be read counts as a change: an API error must not stretch
     // the gap while a pull request may be waiting on it.
     let active = outcome.activity > 0 || outcome.in_flight > 0 || outcome.errors > 0;
@@ -10773,6 +12790,7 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
     } = cursors;
     outcome.state = State {
         response_scope: state.response_scope,
+        hold_scope: None,
         interval_seconds: next_interval(previous, active),
         responses: pass.used,
         pass_responses: BTreeMap::new(),
@@ -10785,12 +12803,14 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
         operator_direction: pass.operator_direction,
         lock_refused,
         quiet_waits: pass.quiet,
+        overlap_recovery,
         follow_cursor,
         share_cursor,
         action_first_cursor,
         action_first_positions,
         // The pass's, kept by the pass ([`crate::pass::run`]).
         scan_cursor: None,
+        scan_seed: None,
         carried_holds: BTreeMap::new(),
         issue_intake: BTreeMap::new(),
         holds_pending: Vec::new(),
@@ -10802,6 +12822,7 @@ pub(crate) fn run_capped_after_direction<R: Rest, G: Transport>(
         changes_swept: None,
         changes_sweep: None,
         changes: None,
+        public: None,
     };
     Ok(outcome)
 }
@@ -10844,6 +12865,8 @@ pub(crate) fn run_direction_capped<R: Rest, G: Transport>(
         reviewing: outcome.reviewing,
         review_runs: std::mem::take(&mut outcome.review_runs),
         review_unread: outcome.review_unread.take(),
+        // The approved turn's census, which this turn's starts can outdate.
+        pressure: std::mem::take(&mut outcome.pressure),
         apply,
         followed: follow.iter().map(|r| r.to_ascii_lowercase()).collect(),
         caps: Some(caps),
@@ -10881,6 +12904,7 @@ pub(crate) fn run_direction_capped<R: Rest, G: Transport>(
     state.intake_refused = pass.intake_refused;
     state.operator_direction = pass.operator_direction;
     outcome.dispatched = pass.dispatched;
+    outcome.pressure = pass.pressure;
     outcome.reviewing = pass.reviewing;
     outcome.review_runs = pass.review_runs;
     outcome.review_unread = pass.review_unread;
@@ -11014,6 +13038,12 @@ pub(crate) fn planned_fix_control<R: Rest, G: Transport>(
     pass.followed = follow.iter().map(|r| r.to_ascii_lowercase()).collect();
     let (owner, name) = repo.split_once('/').ok_or("its repository has no owner")?;
     if let Some(why) = pass
+        .planned_target_hold(repo, number, text(pull, "/headRefOid"))
+        .map_err(|e| format!("stack admission could not be read: {e:#}"))?
+    {
+        return Err(why);
+    }
+    if let Some(why) = pass
         .dependency_work_hold(repo, pull)
         .map_err(|e| format!("dependency admission could not be read: {e:#}"))?
     {
@@ -11028,11 +13058,11 @@ pub(crate) fn planned_fix_control<R: Rest, G: Transport>(
         } else {
             repo
         };
-        if let Some(why) = pass.owner_branches(head, own) {
+        if let Some(why) = pass.owner_branches(head, own).refusal() {
             return Err(why);
         }
     }
-    if let Some(why) = pass.shared_head(owner, name, number) {
+    if let Some(why) = pass.shared_head(owner, name, number).refusal() {
         return Err(why);
     }
     if config.ours(repo) {
@@ -11139,12 +13169,8 @@ pub(crate) fn planned_fix_hold<R: Rest, G: Transport>(
     now: OffsetDateTime,
 ) -> Result<Option<String>> {
     let mut pass = Pass::new(rest, graphql, config, now);
-    if config.policy.hold_dependencies {
-        let (owner, name) = repo.split_once('/').context("repository")?;
-        let pull = pass.read_pull(owner, name, number)?;
-        if let Some(why) = pass.dependency_work_hold(repo, &pull)? {
-            return Ok(Some(why));
-        }
+    if let Some(why) = pass.planned_ledger_hold(repo, number, head)? {
+        return Ok(Some(why));
     }
     let read = pass.paged(
         &format!("repos/{repo}/issues/{number}/comments?per_page=100"),
@@ -11166,16 +13192,10 @@ pub(crate) fn charge_planned_fix<R: Rest, G: Transport>(
     graphql: &G,
     config: &Config,
     (repo, number, head, pool): (&str, u64, &str, &str),
+    target: (&str, u64),
     now: OffsetDateTime,
 ) -> Result<std::result::Result<PlannedCharge, String>> {
     let mut pass = Pass::new(rest, graphql, config, now);
-    if config.policy.hold_dependencies {
-        let (owner, name) = repo.split_once('/').context("repository")?;
-        let pull = pass.read_pull(owner, name, number)?;
-        if let Some(why) = pass.dependency_work_hold(repo, &pull)? {
-            return Ok(Err(why));
-        }
-    }
     let user = pass.get("user")?;
     if text(&user, "/login") != config.bot {
         return Ok(Err(format!(
@@ -11190,6 +13210,14 @@ pub(crate) fn charge_planned_fix<R: Rest, G: Transport>(
         Ok(carried) => carried,
         Err(why) => return Ok(Err(why)),
     };
+    if let Some(why) = pass.planned_ledger_hold(repo, number, head)? {
+        return Ok(Err(why));
+    }
+    // The round ledger can be a different PR. Reading it cannot prove
+    // that the actual dispatch target is still on its admitted base.
+    if let Some(why) = pass.planned_target_hold(target.0, target.1, head)? {
+        return Ok(Err(why));
+    }
     let round = carried.rounds + 1;
     let of = format!(
         "Planned fix round {round} of {} for `{}`",
@@ -11249,6 +13277,7 @@ mod tests {
     include!("poll/dependencies_tests.rs");
     include!("poll/report_tests.rs");
     include!("poll/recovery_tests.rs");
+    include!("poll/recurring_blockers_tests.rs");
     include!("poll/publication_tests.rs");
 
     /// A marker as a pass with the default attribution posts it.
@@ -11264,6 +13293,7 @@ mod tests {
             operator: "cgwalters".into(),
             bot: BOT.into(),
             dispatch_repo: "cgwalters-forge/tracker".into(),
+            tracking_repo: "cgwalters-forge/tracker".into(),
             review_workflow: Some("review.yml".into()),
             policy: PollPolicy::default(),
         }
@@ -14386,6 +16416,13 @@ mod tests {
         assert_eq!(state.authored_cursor.as_deref(), Some("u/r"));
         assert_eq!(state.scan_cursor.as_deref(), Some("o/r#12"));
         assert_eq!(state.to_json(), with_cursor);
+        let mut seeded = with_cursor.clone();
+        seeded["scan_seed"] = json!(0);
+        let state = State::from_json(&seeded).unwrap();
+        assert_eq!(state.scan_seed, Some(0));
+        assert_eq!(state.to_json(), seeded);
+        seeded["scan_seed"] = json!("0");
+        assert!(State::from_json(&seeded).is_err());
         // An older cache's `authored_priority` is accepted and dropped.
         let mut older = with_cursor.clone();
         older["authored_priority"] = json!(["u/p", "u/r"]);
@@ -14426,6 +16463,7 @@ mod tests {
             ("authored_cursor", json!("not a repository")),
             ("scan_cursor", json!("o/r")),
             ("scan_cursor", json!("o/r#0")),
+            ("scan_seed", json!(0)),
             ("carried_holds", json!([])),
             (
                 "carried_holds",
@@ -14583,6 +16621,7 @@ mod tests {
         check_pages_head: Option<String>,
         check_pages_total: Option<u64>,
         check_page_reads: RefCell<usize>,
+        run_path_reads: RefCell<Vec<bool>>,
         /// The pull requests from a stacked pull request's base branch, as
         /// `LOWER_QUERY` gives them, and the branches it was asked for.
         lower: Vec<Value>,
@@ -14595,11 +16634,16 @@ mod tests {
         /// on, if one does.
         hold_after: Option<usize>,
         late_review_requests: Option<Value>,
+        /// Fields that change on a second read of the fixture PR at #470.
         late_pull_fields: Option<Value>,
+        /// A pull request's number, how many times `PULL_QUERY` was read
+        /// before its fields change, and those fields.
+        changed_after: Option<(u64, usize, Value)>,
         pull_reads: RefCell<usize>,
         /// The `mergeQueue` the report's query gives, null for a read that
         /// fails; none gives a repository without a merge queue.
         report_queue: Option<Value>,
+        report_visibility: BTreeMap<String, Value>,
     }
 
     impl Fake {
@@ -14717,13 +16761,17 @@ mod tests {
 
     impl Transport for Fake {
         fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
-            if query == action_first::SCREEN {
+            if query == action_first::SCREEN || query == action_first::screen_query(true) {
                 let nodes: Vec<Value> = self
                     .pulls
                     .iter()
                     .map(|(number, pull)| {
                         let mut pull = pull.clone();
                         pull["number"] = json!(number);
+                        if query == action_first::SCREEN {
+                            // The ordinary GraphQL selection does not read this field.
+                            pull.as_object_mut().unwrap().remove("baseRefOid");
+                        }
                         pull
                     })
                     .collect();
@@ -14751,7 +16799,17 @@ mod tests {
                     "nodes": self.queue, "pageInfo": {"hasNextPage": !whole},
                 }}}}));
             }
-            if query == CHECKS_QUERY {
+            let run_path = query.contains("workflowRun { resourcePath event");
+            let normal_query;
+            let query = if run_path {
+                normal_query =
+                    query.replace("workflowRun { resourcePath event", "workflowRun { event");
+                normal_query.as_str()
+            } else {
+                query
+            };
+            if matches!(query, CHECKS_QUERY | TIMED_CHECKS_QUERY) {
+                self.run_path_reads.borrow_mut().push(run_path);
                 let after = variables["after"].as_str().unwrap();
                 let index: usize = after.strip_prefix('p').unwrap().parse().unwrap();
                 let number = variables["number"].as_u64().unwrap();
@@ -14798,9 +16856,34 @@ mod tests {
                     self.report_queue.is_none() || !queue.is_null(),
                     "GraphQL: unavailable"
                 );
-                return Ok(json!({"repository": {"mergeQueue": queue}}));
+                let repo = format!(
+                    "{}/{}",
+                    text(&variables, "/owner"),
+                    text(&variables, "/name")
+                );
+                return Ok(
+                    json!({"repository": {"visibility": self.report_visibility.get(&repo), "mergeQueue": queue}}),
+                );
             }
-            assert_eq!(query, PULL_QUERY);
+            let stack = matches!(
+                query,
+                STACK_PULL_QUERY
+                    | TIMED_STACK_PULL_QUERY
+                    | STACK_DRAFT_ORIGIN_QUERY
+                    | TIMED_STACK_DRAFT_ORIGIN_QUERY
+            );
+            let draft_origin = matches!(
+                query,
+                DRAFT_ORIGIN_QUERY
+                    | TIMED_DRAFT_ORIGIN_QUERY
+                    | STACK_DRAFT_ORIGIN_QUERY
+                    | TIMED_STACK_DRAFT_ORIGIN_QUERY
+            );
+            assert!(
+                stack || draft_origin || matches!(query, PULL_QUERY | TIMED_PULL_QUERY),
+                "{query}"
+            );
+            self.run_path_reads.borrow_mut().push(run_path);
             let number = variables["number"].as_u64().unwrap();
             let mut pull = self.pulls[&number].clone();
             if *self.labelled.borrow() {
@@ -14814,17 +16897,40 @@ mod tests {
             {
                 labels.push(json!({"name": "Hold"}));
             }
+            if let Some((n, after, fields)) = &self.changed_after
+                && *n == number
+                && *self.pull_reads.borrow() > *after
+                && let Some(fields) = fields.as_object()
+            {
+                for (key, value) in fields {
+                    pull[key] = value.clone();
+                }
+            }
             if *self.pull_reads.borrow() > 1
                 && let Some(requests) = &self.late_review_requests
             {
                 pull["reviewRequests"] = requests.clone();
             }
-            if *self.pull_reads.borrow() > 1
+            if number == 470
+                && *self.pull_reads.borrow() > 1
                 && let Some(fields) = self.late_pull_fields.as_ref().and_then(Value::as_object)
             {
                 for (key, value) in fields {
                     pull[key] = value.clone();
                 }
+            }
+            if !stack {
+                pull.as_object_mut().unwrap().remove("stackChange");
+                pull.as_object_mut().unwrap().remove("stackRewrite");
+            } else {
+                for window in ["stackChange", "stackRewrite"] {
+                    if pull.get(window).is_none() {
+                        pull[window] = json!({"nodes": [], "pageInfo": {"hasPreviousPage": false}});
+                    }
+                }
+            }
+            if !draft_origin {
+                pull.as_object_mut().unwrap().remove("redrafts");
             }
             Ok(json!({"repository": {"pullRequest": pull}}))
         }
@@ -14936,6 +17042,71 @@ mod tests {
         .unwrap();
         assert!(fake.writes.borrow().is_empty(), "a preview wrote");
         outcome
+    }
+
+    /// With `waitPriorFix`, a change request on a head that the previous
+    /// head's fix pushed starts no round while that fix may still run.
+    #[test]
+    fn wait_prior_fix_table() {
+        let fresh = "2026-10-12T01:00:00Z";
+        let old = "2026-10-11T00:00:00Z";
+        let running = " wait: a recorded fix run is still in flight";
+        for (case, wait, run, at, expected) in [
+            ("off", false, Some("in_progress"), fresh, " fix: "),
+            ("running", true, Some("in_progress"), fresh, running),
+            ("rebase", true, Some("in_progress"), fresh, running),
+            ("finished", true, Some("completed"), fresh, " fix: "),
+            ("timed out", true, Some("in_progress"), old, " fix: "),
+            ("stopped", true, Some("in_progress"), fresh, " fix: "),
+            (
+                "unnamed",
+                true,
+                None,
+                fresh,
+                " wait: an unnamed fix run may still be in flight",
+            ),
+            ("unnamed timed out", true, None, old, " fix: "),
+        ] {
+            let mut fake = github();
+            let change = if case == "rebase" {
+                json!({"mergeable": CONFLICTING})
+            } else {
+                json!({"reviews": {"nodes": [review("CHANGES_REQUESTED", job(), HEAD, "VERDICT: CHANGES")]}})
+            };
+            fake.pulls.insert(470, pull("pull-470", change));
+            let mut cfg = config();
+            cfg.policy =
+                PollPolicy::from_json(&json!({"waitPriorFix": wait, "rebaseRounds": 1})).unwrap();
+            let mut state = json!({"rounds": 1, "sha": "older", "at": at});
+            if case == "stopped" {
+                state["stopped"] = true.into();
+            }
+            if let Some(status) = run {
+                state["run"] = 7.into();
+                fake.page(
+                    &format!("repos/{}/actions/runs/7", cfg.dispatch_repo),
+                    None,
+                    None,
+                    json!({"status": status, "conclusion": "success"}),
+                );
+            }
+            fake.page(
+                &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                None,
+                None,
+                json!([{"id": 5, "user": {"login": BOT}, "body": marker_body(&state, "Fix round.")}]),
+            );
+            let outcome = configured_pass(&fake, &cfg, State::default(), &[], &[REPO]);
+            assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            assert!(
+                outcome
+                    .lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{REPO}#470 ")) && l.contains(expected)),
+                "{case}: {:?}",
+                outcome.lines
+            );
+        }
     }
 
     /// A pass says which followed pull requests wait on the operator, each
@@ -15795,6 +17966,7 @@ mod tests {
                 operator: operator.into(),
                 bot: BOT.into(),
                 dispatch_repo: dispatch.into(),
+                tracking_repo: dispatch.into(),
                 review_workflow: Some(review.into()),
                 policy: PollPolicy::default(),
             };
@@ -15940,6 +18112,13 @@ mod tests {
                 ("needs-human", None),
             ),
             (Some(5), json!({"rounds": 3}), "", ("needs-human", None)),
+            // The diagnostic round ends the rounds, short of the raised limit.
+            (
+                Some(3),
+                json!({"rounds": 3, "diagnosed": true}),
+                "large",
+                ("needs-human", None),
+            ),
             (
                 Some(3),
                 json!({"rounds": 3, "diagnosed": false}),
@@ -15979,6 +18158,57 @@ mod tests {
                 "{fix_rounds:?} {state}: {}",
                 decision.reason
             );
+            // Only ordinary rounds count, never the diagnostic one.
+            let read = marker(state.clone());
+            let ordinary = read.rounds - u64::from(read.diagnosed);
+            assert_eq!(
+                decision.fix_limit,
+                decision.action == "needs-human" && ordinary >= cfg.policy.fix_rounds(),
+                "{fix_rounds:?} {state}"
+            );
+        }
+        // A caller at the most rounds, five, gets each of them
+        // past the old two, and each round keeps the same checks: a labelled
+        // or queued pull request starts none.
+        let mut cfg = config();
+        cfg.policy.fix_rounds = Some(FIX_ROUNDS_LIMIT);
+        for rounds in 0..=FIX_ROUNDS_LIMIT {
+            for (change, expected) in [
+                (
+                    json!({}),
+                    if rounds < FIX_ROUNDS_LIMIT {
+                        ("fix", Some(rounds + 1))
+                    } else {
+                        ("needs-human", None)
+                    },
+                ),
+                (
+                    json!({"labels": {"nodes": [{"name": LABEL}]}}),
+                    ("skip", None),
+                ),
+                (json!({"mergeQueueEntry": {}}), ("skip", None)),
+            ] {
+                let mut pull = failing.clone();
+                for (key, value) in change.as_object().into_iter().flatten() {
+                    pull[key] = value.clone();
+                }
+                let decision = decide(
+                    &cfg,
+                    &pull,
+                    &classify_checks(&pull, &required()),
+                    // As written past the old budget (`Marker::diagnosed`).
+                    &marker(json!({"rounds": rounds, "diagnosed": false, "sha": "older"})),
+                    (None, None),
+                    &Outages::Off,
+                    now(),
+                );
+                assert_eq!(
+                    (decision.action, decision.round),
+                    expected,
+                    "{rounds} {change}: {}",
+                    decision.reason
+                );
+            }
         }
         // Past the old budget the marker says which its last round was.
         for diagnosed in [false, true] {
@@ -16646,6 +18876,325 @@ mod tests {
                 assert!(labels);
             }
             assert!(dispatcher.writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn first_party_draft_ownership() {
+        for (case, expected, ready, dispatched) in [
+            ("ready", "marked ready for review", true, false),
+            (
+                "preview",
+                "first-party bot draft has no checkpoint",
+                false,
+                false,
+            ),
+            ("checkpoint", "its checkpoint says budget", false, true),
+            ("midstream", PROMOTE_WAIT, false, false),
+            ("off", "a draft with no checkpoint", false, false),
+            (
+                "capped",
+                "first-party bot draft has no checkpoint",
+                false,
+                false,
+            ),
+            ("late checkpoint", "draft changed", false, false),
+            ("late hold", "draft changed", false, false),
+            ("redrafted", "was converted to draft", false, false),
+            ("late redraft", "draft changed", false, false),
+            (
+                "late stack change",
+                "base retarget history changed",
+                false,
+                false,
+            ),
+            ("unread origin", "draft origin is unreadable", false, false),
+            ("placeholder", "finish the work", false, true),
+            ("incomplete description", "work is unfinished", false, false),
+            ("incomplete commit", "work is unfinished", false, false),
+            ("partial commit", "work is unfinished", false, false),
+            (
+                "unread message",
+                "checkpoint evidence was not read whole",
+                false,
+                false,
+            ),
+            (
+                "malformed checkpoint",
+                "checkpoint is unreadable",
+                false,
+                false,
+            ),
+            ("held", "draft is held", false, false),
+            (
+                "dependency marker",
+                "unreleased or unreadable dependency hold",
+                false,
+                false,
+            ),
+            (
+                "running",
+                "draft round pending on the previous head",
+                false,
+                false,
+            ),
+            ("unnamed", "previous head has no readable run", false, false),
+            ("historical", "marked ready for review", true, false),
+            (
+                "failed previous round",
+                UNSUCCESSFUL_DRAFT_ROUND,
+                false,
+                false,
+            ),
+            (
+                "failed current round",
+                UNSUCCESSFUL_DRAFT_ROUND,
+                false,
+                false,
+            ),
+            (
+                "outside fix scope",
+                "not a pull request from the bot's fork",
+                false,
+                false,
+            ),
+            ("claimed", "unresolved round claim", false, false),
+            ("claimed preview", "unresolved round claim", false, false),
+            (
+                "orphaned claim",
+                "claimed in comment 5 and never recorded",
+                false,
+                false,
+            ),
+            // Failing checks keep their recovery path, as without the option.
+            ("conflicted round", "fix round 1 is blocked", false, false),
+            (
+                "deleted run",
+                "previous head has no readable run",
+                false,
+                false,
+            ),
+        ] {
+            let handoff = matches!(
+                case,
+                "redrafted"
+                    | "unread origin"
+                    | "incomplete description"
+                    | "incomplete commit"
+                    | "partial commit"
+                    | "unread message"
+                    | "held"
+                    | "dependency marker"
+                    | "unnamed"
+                    | "failed previous round"
+                    | "failed current round"
+                    | "deleted run"
+                    | "conflicted round"
+                    | "orphaned claim"
+            );
+            let mut fake = github();
+            let mut fields = json!({"isDraft": true, "body": "Explain the review requirement.",
+                "autoMergeRequest": null, "mergeQueueEntry": null, "updatedAt": "2026-10-12T01:00:00Z"});
+            if case == "ready" {
+                fields["contexts"] = json!({"review": null});
+            }
+            let mut draft = pull("pull-470", fields);
+            let redraft = json!({"nodes": [{"__typename": "ConvertToDraftEvent"}],
+                "pageInfo": {"hasPreviousPage": false}});
+            draft["redrafts"] = match case {
+                "redrafted" => redraft.clone(),
+                "unread origin" => Value::Null,
+                _ => json!({"nodes": [], "pageInfo": {"hasPreviousPage": false}}),
+            };
+            let head = draft["headRefOid"].clone();
+            let commit = &mut draft["commits"]["nodes"][0]["commit"];
+            commit["oid"] = head;
+            commit["message"] = match case {
+                "checkpoint" => checkpointed("budget").into(),
+                "unread message" => Value::Null,
+                "incomplete commit" => "This work is incomplete.".into(),
+                "partial commit" => "[partial: budget] Implement the first half".into(),
+                _ => "Finish the first batch".into(),
+            };
+            match case {
+                "late checkpoint" => {
+                    fake.late_pull_fields = Some(json!({"body": checkpointed("budget")}));
+                }
+                "late hold" => {
+                    fake.late_pull_fields = Some(json!({"labels": {
+                        "nodes": [{"name": "blocked"}], "pageInfo": {"hasNextPage": false}
+                    }}));
+                }
+                "late redraft" => fake.late_pull_fields = Some(json!({"redrafts": redraft})),
+                "late stack change" => {
+                    fake.late_pull_fields = Some(json!({"stackChange": {"nodes": [
+                        {"__typename": "BaseRefChangedEvent", "id": "e1",
+                            "createdAt": "2026-10-12T01:30:00Z", "previousRefName": "release"}
+                    ], "pageInfo": {"hasPreviousPage": false}}}));
+                }
+                "placeholder" => draft["title"] = "[partial: budget] draft".into(),
+                "incomplete description" => draft["body"] = "This work is incomplete.".into(),
+                "malformed checkpoint" => draft["body"] = CHECKPOINT_FENCE.into(),
+                "held" => draft["labels"]["nodes"] = json!([{"name": "blocked"}]),
+                "dependency marker" => dependency_record(
+                    &mut fake,
+                    json!({"update_head": "", "released": false, "reason": "blocked by other/repo#12"}),
+                ),
+                "outside fix scope" => draft["isCrossRepository"] = false.into(),
+                "conflicted round" => draft["mergeable"] = CONFLICTING.into(),
+                _ => {}
+            }
+            fake.pulls.insert(470, draft);
+            let mut cfg = config();
+            cfg.policy = PollPolicy::from_json(&if case == "off" {
+                json!({})
+            } else {
+                json!({"readyFirstPartyDrafts": true})
+            })
+            .unwrap();
+            if case == "late redraft" {
+                // Check that the fresh draft-origin read still runs when the
+                // poll also asks for check timestamps.
+                cfg.policy.red_checks = Some(RedChecks::default());
+                for qualifier in ["status:failure", "status:pending"] {
+                    fake.page(
+                        &priority_turn::search_path(&cfg, qualifier),
+                        None,
+                        None,
+                        json!({"items":[],"total_count":0,"incomplete_results":false}),
+                    );
+                }
+            }
+            if case == "midstream" {
+                cfg.policy.no_merge = vec![REPO.to_ascii_uppercase()];
+            }
+            cfg.policy.unstall = case == "placeholder";
+            // Readiness keeps the stack admission of every other write.
+            cfg.policy.stack_recovery = case == "late stack change";
+            if matches!(
+                case,
+                "running"
+                    | "historical"
+                    | "unnamed"
+                    | "failed previous round"
+                    | "failed current round"
+                    | "conflicted round"
+                    | "deleted run"
+            ) {
+                let sha = if matches!(case, "failed current round" | "conflicted round") {
+                    HEAD
+                } else {
+                    "older"
+                };
+                let mut state = json!({"rounds": 1, "sha": sha, "at": "2026-10-12T01:00:00Z"});
+                if case != "unnamed" {
+                    state["run"] = 7.into();
+                }
+                fake.page(
+                    &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                    None,
+                    None,
+                    json!([{"id": 5, "user": {"login": BOT}, "body": marker_body(&state, "Fix round.")}]),
+                );
+                let run = format!("repos/{}/actions/runs/7", cfg.dispatch_repo);
+                if case == "deleted run" {
+                    fake.missing.push(format!("{API_ROOT}{run}"));
+                }
+                fake.page(
+                    &run,
+                    None,
+                    None,
+                    match case {
+                        "running" => json!({"status": "in_progress"}),
+                        "failed previous round" | "conflicted round" => {
+                            json!({"status": "completed", "conclusion": "failure"})
+                        }
+                        "failed current round" => {
+                            json!({"status": "completed", "conclusion": "cancelled"})
+                        }
+                        _ => json!({"status": "completed", "conclusion": "success"}),
+                    },
+                );
+            }
+            if matches!(case, "claimed" | "claimed preview" | "orphaned claim") {
+                // A continuation's claim, posted before its marker; an
+                // orphaned one's pass died before it was recorded.
+                let claim = json!({"from": "none", "round": 1, "sha": HEAD});
+                let at = if case == "orphaned claim" {
+                    "2026-10-11T00:00:00Z"
+                } else {
+                    "2026-10-12T01:59:00Z"
+                };
+                fake.page(
+                    &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                    None,
+                    None,
+                    json!([{"id": 5, "user": {"login": BOT}, "created_at": at,
+                        "body": format!("<!-- {CLAIM}: {claim} -->\nContinuation round 1: claimed.")}]),
+                );
+            }
+            let dispatcher = Fake::default();
+            dispatcher.answers.borrow_mut().insert(
+                DISPATCHES.into(),
+                vec![(200, json!({"workflow_run_id": 1234}))],
+            );
+            let caps = caps::Caps::new(caps::Limits {
+                dispatch: Some(1),
+                writes: Some(if case == "capped" { 0 } else { 10 }),
+                status_changes: None,
+            });
+            let outcome = run_capped(
+                &fake,
+                &fake,
+                &cfg,
+                State::default(),
+                (&[], &[REPO.into()]),
+                if matches!(case, "preview" | "claimed preview") {
+                    None
+                } else {
+                    applying(&dispatcher)
+                },
+                Some(&caps),
+                now(),
+            )
+            .unwrap();
+            assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            assert!(
+                outcome.lines.iter().any(|l| l.contains(expected)),
+                "{case}: {:?}",
+                outcome.lines
+            );
+            assert_eq!(outcome.dispatched, usize::from(dispatched), "{case}");
+            let writes = fake.writes.borrow();
+            if ready {
+                assert_eq!(
+                    writes.as_slice(),
+                    [(
+                        dependencies::READY.into(),
+                        json!({"id": fake.pulls[&470]["id"]})
+                    )]
+                );
+            } else {
+                assert!(
+                    writes.iter().all(|(query, _)| query != dependencies::READY),
+                    "{case}: {writes:?}"
+                );
+                if !matches!(
+                    case,
+                    "checkpoint" | "placeholder" | "off" | "malformed checkpoint"
+                ) && !handoff
+                {
+                    assert!(writes.is_empty(), "{case}: {writes:?}");
+                }
+            }
+            // What readiness refuses, short of a live round, is published as
+            // the operator's, as without the option.
+            let waits: Vec<_> = outcome.waits.iter().map(|w| w.kind).collect();
+            if handoff {
+                assert_eq!(waits, ["needs-human"], "{case}: {:?}", outcome.lines);
+            } else if matches!(case, "running" | "claimed") {
+                assert!(waits.is_empty(), "{case}: {waits:?}");
+            }
         }
     }
 
@@ -18569,6 +21118,373 @@ mod tests {
     const DISPATCHES: &str = "https://api.github.com/repos/cgwalters-forge/tracker/actions/workflows/dispatch.yml/dispatches";
 
     #[test]
+    fn stacked_pull_request_recovery() {
+        const LOWER: &str = "dispatch/469";
+        const AT: &str = "2026-10-12T00:55:00Z";
+        let retarget = |from: &str| json!({"__typename": "BaseRefChangedEvent", "createdAt": AT, "previousRefName": from});
+        let force_push = |rewritten: Value| json!({"__typename": "BaseRefForcePushedEvent", "createdAt": AT, "ref": rewritten});
+        // A current stack is `stacked_pull_requests_are_retargeted_and_never_queued`'s.
+        // Only the operator's review after the move clears the hold; a push
+        // after it may come from a round started before it.
+        for (case, base, reason) in [
+            ("manual retarget", "main", "retargeted from stack branch"),
+            // Any `dispatch/` ref, not only one a workflow input may name.
+            (
+                "retarget from a wider ref",
+                "main",
+                "retargeted from stack branch dispatch/469+old",
+            ),
+            (
+                "pushed after retarget",
+                "main",
+                "retargeted from stack branch",
+            ),
+            ("reviewed after retarget", "main", " -> merged"),
+            ("automatic retarget", "main", "retargeted from stack branch"),
+            (
+                "pending auto-merge",
+                "main",
+                "cancel the pending merge on GitHub",
+            ),
+            (
+                "pending queue entry",
+                "main",
+                "cancel the pending merge on GitHub",
+            ),
+            (
+                "retarget after ordinary stop",
+                "main",
+                "retargeted from stack branch",
+            ),
+            ("ordinary retargets", "main", " -> merged"),
+            // A rewrite of the lower branch under the same name, as the
+            // lower PR's own rebase round does, holds a current stack.
+            (
+                "lower force-pushed",
+                LOWER,
+                "stack branch dispatch/469 was force-pushed",
+            ),
+            (
+                "operator reviewed before force-push",
+                LOWER,
+                "stack branch dispatch/469 was force-pushed",
+            ),
+            (
+                "operator reviewed at force-push",
+                LOWER,
+                "stack branch dispatch/469 was force-pushed",
+            ),
+            (
+                "operator reviewed after force-push",
+                LOWER,
+                "its base dispatch/469 is not the default branch main",
+            ),
+            (
+                "unnamed base force-pushed",
+                LOWER,
+                "an unnamed base branch was force-pushed",
+            ),
+            (
+                "force-pushed then retargeted",
+                "main",
+                "retargeted from stack branch dispatch/469",
+            ),
+            ("default branch force-pushed", "main", " -> merged"),
+            // Complete retarget history shows the unnamed branch was not a
+            // stack base when it was force-pushed.
+            (
+                "unnamed force-push before ordinary retarget",
+                "main",
+                " -> merged",
+            ),
+            // Default-branch force-pushes have their own window, so they
+            // cannot crowd a retarget out of the history read.
+            (
+                "unread force-push history",
+                "main",
+                "base force-push history is incomplete",
+            ),
+            ("reviewed after unread force-pushes", "main", " -> merged"),
+            ("unread force-pushes, never stacked", "main", " -> merged"),
+            (
+                "force-push during admission",
+                "main",
+                "not taken: stack branch dispatch/469 was force-pushed",
+            ),
+            (
+                "unread retarget history",
+                "main",
+                "base retarget history is incomplete",
+            ),
+            (
+                "retarget during admission",
+                "main",
+                "not taken: retargeted from stack branch",
+            ),
+        ] {
+            let mut fake = github();
+            let moved = matches!(
+                case,
+                "retarget during admission" | "force-push during admission"
+            );
+            if case == "retarget during admission" {
+                fake.late_pull_fields = Some(json!({"stackChange": {
+                    "nodes": [retarget("main"), retarget(LOWER)],
+                    "pageInfo": {"hasPreviousPage": false}
+                }}));
+            }
+            if case == "force-push during admission" {
+                fake.late_pull_fields = Some(json!({"stackRewrite": {
+                    "nodes": [force_push(json!({"name": LOWER}))],
+                    "pageInfo": {"hasPreviousPage": false}
+                }}));
+            }
+            let unread_rewrites = matches!(
+                case,
+                "unread force-push history"
+                    | "reviewed after unread force-pushes"
+                    | "unread force-pushes, never stacked"
+            );
+            let reviewed_stack = case == "operator reviewed after force-push";
+            if reviewed_stack {
+                fake.lower = vec![
+                    json!({"number": 469, "state": "OPEN", "baseRefName": "main",
+                    "author": {"login": BOT}, "isCrossRepository": false}),
+                ];
+                for path in ["rules/branches", "branches"] {
+                    let main = fake.rest[&format!("{API_ROOT}repos/{REPO}/{path}/main")].clone();
+                    fake.rest.insert(
+                        format!("{API_ROOT}repos/{REPO}/{path}/dispatch%2F469"),
+                        main,
+                    );
+                }
+            }
+            let rewrites = match case {
+                "lower force-pushed"
+                | "operator reviewed before force-push"
+                | "operator reviewed at force-push"
+                | "operator reviewed after force-push"
+                | "force-pushed then retargeted" => {
+                    vec![force_push(json!({"name": LOWER}))]
+                }
+                "unnamed base force-pushed" => vec![force_push(Value::Null)],
+                "unnamed force-push before ordinary retarget" => {
+                    let mut unnamed = force_push(Value::Null);
+                    unnamed["createdAt"] = "2026-10-12T00:40:00Z".into();
+                    vec![unnamed]
+                }
+                "default branch force-pushed" => vec![force_push(json!({"name": "main"}))],
+                // Unread force-pushes predate the oldest one read.
+                _ if unread_rewrites => {
+                    let mut oldest = force_push(json!({"name": "main"}));
+                    oldest["createdAt"] = "2026-10-12T00:40:00Z".into();
+                    vec![oldest, force_push(json!({"name": "main"}))]
+                }
+                _ => vec![],
+            };
+            let changes = match case {
+                "automatic retarget"
+                | "pending auto-merge"
+                | "pending queue entry"
+                | "retarget after ordinary stop" => vec![
+                    json!({"__typename": "AutomaticBaseChangeSucceededEvent", "createdAt": AT, "oldBase": LOWER}),
+                ],
+                "ordinary retargets" | "unread retarget history" => {
+                    ["topic", "release", "other", "stable"]
+                        .map(retarget)
+                        .to_vec()
+                }
+                "manual retarget" | "pushed after retarget" | "reviewed after retarget" => {
+                    vec![retarget(LOWER)]
+                }
+                "retarget from a wider ref" => vec![retarget("dispatch/469+old")],
+                "force-pushed then retargeted" => vec![retarget(LOWER)],
+                "unnamed force-push before ordinary retarget" => vec![retarget("release")],
+                // Off the stack before the oldest force-push read.
+                "unread force-push history" | "reviewed after unread force-pushes" => {
+                    let mut early = retarget(LOWER);
+                    early["createdAt"] = "2026-10-12T00:20:00Z".into();
+                    vec![early]
+                }
+                _ => vec![],
+            };
+            let mut change = json!({"baseRefName": base,
+                "stackChange": {"nodes": changes, "pageInfo": {"hasPreviousPage": case == "unread retarget history"}},
+                "stackRewrite": {"nodes": rewrites, "pageInfo": {"hasPreviousPage": unread_rewrites}}});
+            let action_first = case == "pending auto-merge";
+            if action_first {
+                change["autoMergeRequest"] = json!({"enabledAt": AT});
+                change["mergeStateStatus"] = BEHIND.into();
+                fake.page(
+                    &action_first::approved_path(&config()),
+                    None,
+                    None,
+                    json!({"incomplete_results": false, "total_count": 1, "items": [
+                        {"repository_url": format!("{API_ROOT}repos/{REPO}"), "number": 470,
+                            "user": {"login": BOT}, "pull_request": {}}
+                    ]}),
+                );
+            }
+            if case == "pending queue entry" {
+                change["mergeQueueEntry"] = json!({"id": "entry"});
+            }
+            let mut marker = json!({});
+            if case == "retarget after ordinary stop" {
+                change["labels"] =
+                    json!({"nodes": [{"name": LABEL}], "pageInfo": {"hasNextPage": false}});
+                change["mergeable"] = CONFLICTING.into();
+                marker = json!({"rounds": 1, "stopped": true, "sha": HEAD, "at": "2026-10-11T00:00:00Z"});
+            }
+            if case == "pushed after retarget" {
+                let mut commits = fixture("pull-470")["commits"].clone();
+                commits["nodes"][0]["commit"]["committedDate"] = "2026-10-12T01:00:00Z".into();
+                change["commits"] = commits;
+            }
+            if matches!(
+                case,
+                "ordinary retargets"
+                    | "reviewed after retarget"
+                    | "operator reviewed before force-push"
+                    | "operator reviewed at force-push"
+                    | "operator reviewed after force-push"
+                    | "default branch force-pushed"
+                    | "unnamed force-push before ordinary retarget"
+                    | "unread force-push history"
+                    | "reviewed after unread force-pushes"
+                    | "unread force-pushes, never stacked"
+            ) || action_first
+            {
+                let mut approval = review("APPROVED", user("cgwalters"), HEAD, "");
+                // A review at or before a rewrite cannot clear the hold.
+                // A default branch's force-push does not make it stale, but
+                // one GitHub left unread may postdate a review before the
+                // oldest read.
+                approval["submittedAt"] = match case {
+                    "operator reviewed before force-push" => "2026-10-12T00:50:00Z",
+                    "operator reviewed at force-push" => AT,
+                    "unread force-push history" | "unread force-pushes, never stacked" => {
+                        "2026-10-12T00:30:00Z"
+                    }
+                    "default branch force-pushed" | "reviewed after unread force-pushes" => {
+                        "2026-10-12T00:50:00Z"
+                    }
+                    _ if action_first => "2026-10-12T00:50:00Z",
+                    _ => "2026-10-12T01:30:00Z",
+                }
+                .into();
+                change["reviews"] =
+                    json!({"nodes": [approval], "pageInfo": {"hasPreviousPage": false}});
+            }
+            let (outcome, fake, dispatcher) = applied_policy(
+                fake,
+                PollPolicy::from_json(&json!({"stackRecovery": true, "rebaseRounds": 2,
+                    "actionFirst": action_first,
+                    "staleDays": 1,
+                    "operatorAnswers": case == "retarget after ordinary stop"}))
+                .unwrap(),
+                change,
+                marker,
+            );
+            assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            let line = outcome
+                .lines
+                .iter()
+                .find(|line| line.contains("#470"))
+                .unwrap();
+            assert!(line.contains(reason), "{case}: {line}");
+            let lower_reads = if reviewed_stack {
+                &[json!(LOWER)][..]
+            } else {
+                &[]
+            };
+            assert_eq!(&*fake.lower_reads.borrow(), lower_reads, "{case}");
+            if reason == " -> merged" {
+                assert!(!line.contains("stack"), "{case}: {line}");
+            } else {
+                assert!(dispatcher.writes.borrow().is_empty(), "{case}: {line}");
+                assert!(fake.writes.borrow().is_empty(), "{case}");
+                if !moved && !reviewed_stack {
+                    assert!(
+                        outcome.waits.iter().any(|wait| wait.number == 470
+                            && wait.kind == "needs-human"
+                            && wait.reason.contains(reason)),
+                        "{case}: {:?}",
+                        outcome.lines
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stacked_pull_request_deferred_review_rechecks_base_history() {
+        const LOWER: &str = "dispatch/469";
+        const AT: &str = "2026-10-12T00:55:00Z";
+        let rewrite = json!({"nodes": [{"__typename": "BaseRefForcePushedEvent",
+            "id": "f1", "createdAt": AT, "ref": {"name": LOWER}}],
+            "pageInfo": {"hasPreviousPage": false}});
+        let mut approval = review("APPROVED", user("cgwalters"), HEAD, "");
+        approval["submittedAt"] = "2026-10-12T01:30:00Z".into();
+        let retarget = json!({"stackChange": {"nodes": [
+            {"__typename": "BaseRefChangedEvent", "previousRefName": "main", "createdAt": AT},
+            {"__typename": "BaseRefChangedEvent", "previousRefName": LOWER, "createdAt": "2026-10-12T00:56:00Z"}
+        ], "pageInfo": {"hasPreviousPage": false}}});
+        for (base, fields, reason) in [
+            ("main", retarget, "retargeted from stack branch"),
+            (
+                LOWER,
+                json!({"stackRewrite": rewrite}),
+                "stack branch dispatch/469 was force-pushed",
+            ),
+            // The review clears the hold, but must not take a decision made
+            // before the rewrite was visible.
+            (
+                LOWER,
+                json!({"stackRewrite": rewrite, "reviews": {"nodes": [approval],
+                "pageInfo": {"hasPreviousPage": false}}}),
+                "base force-push history changed after the decision",
+            ),
+        ] {
+            for (action, apply) in [REVIEW, REVIEW_RERUN]
+                .into_iter()
+                .flat_map(|action| [(action, false), (action, true)])
+            {
+                let mut fake = github();
+                fake.pulls
+                    .insert(470, pull("pull-470", json!({"baseRefName": base})));
+                fake.late_pull_fields = Some(fields.clone());
+                let mut cfg = config();
+                cfg.policy.stack_recovery = true;
+                let dispatcher = Fake::default();
+                let mut pass = Pass::new(&fake, &fake, &cfg, now());
+                pass.apply = if apply { applying(&dispatcher) } else { None };
+                let (owner, name) = REPO.split_once('/').unwrap();
+                let pull = pass.read_pull(owner, name, 470).unwrap();
+                let review = Deferred {
+                    rank: 0,
+                    repo: REPO.into(),
+                    number: 470,
+                    pull,
+                    marker: Marker::default(),
+                    comments: vec![],
+                    action,
+                    run: Some((7, None)),
+                    line: String::new(),
+                    at: (0, None),
+                };
+                let (done, ran) = pass.take_review(&review).unwrap();
+                assert!(!ran, "{reason}, {action}, apply={apply}: {done:?}");
+                assert!(
+                    done.as_deref().is_some_and(|line| line.contains(reason)),
+                    "{action}, apply={apply}: {done:?}"
+                );
+                assert!(fake.writes.borrow().is_empty());
+                assert!(dispatcher.writes.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn stacked_pull_requests_are_retargeted_and_never_queued() {
         let comment = format!("POST repos/{REPO}/issues/470/comments");
         let labelled = vec![
@@ -18613,7 +21529,11 @@ mod tests {
             ("someone else's merged", vec![lower("someone", "MERGED", "main")], broken.clone(), labelled.clone(), None),
             ("the fork's branch of that name merged", vec![forked], broken, labelled, None),
         ];
-        for (name, pulls, line, writes, onto) in cases {
+        // Stack recovery leaves a current stack to this path unchanged.
+        for ((name, pulls, line, writes, onto), recovery) in cases
+            .into_iter()
+            .flat_map(|case| [(case.clone(), false), (case, true)])
+        {
             let mut fake = github();
             fake.pulls.insert(
                 470,
@@ -18631,14 +21551,26 @@ mod tests {
                 format!("{API_ROOT}repos/{REPO}/labels"),
                 vec![(422, json!({}))],
             );
-            let outcome = applied(&fake, &Fake::default());
+            let mut cfg = config();
+            cfg.policy.stack_recovery = recovery;
+            let outcome = run(
+                &fake,
+                &fake,
+                &cfg,
+                State::default(),
+                &[],
+                &[REPO.to_owned()],
+                applying(&Fake::default()),
+                now(),
+            )
+            .unwrap();
             let got = outcome.lines.last().unwrap();
-            assert!(got.ends_with(&line), "{name}: {got}");
-            assert_eq!(written(&fake.writes), writes, "{name}");
+            assert!(got.ends_with(&line), "{name} {recovery}: {got}");
+            assert_eq!(written(&fake.writes), writes, "{name} {recovery}");
             assert_eq!(
                 *fake.lower_reads.borrow(),
                 [json!("dispatch/469")],
-                "{name}"
+                "{name} {recovery}"
             );
             let bases: Vec<Value> = (fake.writes.borrow().iter())
                 .filter(|(w, _)| w.contains("/pulls/470"))
@@ -18699,34 +21631,48 @@ mod tests {
                 stale,
             ),
         ] {
-            let mut fake = github();
-            let change = match reviews {
-                Some(mut reviews) => {
-                    reviews["nodes"][0]["submittedAt"] = "2026-10-12T01:30:00Z".into();
-                    json!({"reviews": reviews})
+            // GitHub may record a retarget only as an automatic base change,
+            // which stack recovery reads; it counts as any other change.
+            for automatic in [false, true] {
+                if automatic && changed.is_none() {
+                    continue;
                 }
-                None => json!({}),
-            };
-            let mut p = pull("pull-470", change);
-            p["baseRepository"]["defaultBranchRef"] = default;
-            if let Some(at) = changed {
-                p["baseChange"] = json!({"nodes": [{"createdAt": at}]});
+                let mut fake = github();
+                let change = match reviews.clone() {
+                    Some(mut reviews) => {
+                        reviews["nodes"][0]["submittedAt"] = "2026-10-12T01:30:00Z".into();
+                        json!({"reviews": reviews})
+                    }
+                    None => json!({}),
+                };
+                let mut p = pull("pull-470", change);
+                p["baseRepository"]["defaultBranchRef"] = default.clone();
+                if let Some(at) = changed {
+                    if automatic {
+                        p["stackChange"] = json!({"nodes": [{"__typename": "AutomaticBaseChangeSucceededEvent",
+                            "createdAt": at, "oldBase": "topic"}], "pageInfo": {"hasPreviousPage": false}});
+                    } else {
+                        p["baseChange"] = json!({"nodes": [{"createdAt": at}]});
+                    }
+                }
+                fake.pulls.insert(470, p);
+                let mut cfg = config();
+                cfg.policy.stack_recovery = automatic;
+                let outcome = run(
+                    &fake,
+                    &fake,
+                    &cfg,
+                    State::default(),
+                    &[],
+                    &[REPO.into()],
+                    None,
+                    now(),
+                )
+                .unwrap();
+                let got = outcome.lines.last().unwrap();
+                assert!(got.ends_with(line), "{automatic}: {got}");
+                assert!(fake.lower_reads.borrow().is_empty());
             }
-            fake.pulls.insert(470, p);
-            let outcome = run(
-                &fake,
-                &fake,
-                &config(),
-                State::default(),
-                &[],
-                &[REPO.into()],
-                None,
-                now(),
-            )
-            .unwrap();
-            let got = outcome.lines.last().unwrap();
-            assert!(got.ends_with(line), "{got}");
-            assert!(fake.lower_reads.borrow().is_empty());
         }
         // Retargeted onto main, which moved on with the merge below it: with
         // `reruns`, the head is rebased onto main, and its push asks the
@@ -19757,6 +22703,241 @@ mod tests {
         );
     }
 
+    /// `reviewFailureReruns` (agent-board#1119), after tracker's review run
+    /// 44524923928, whose `policy / policy` job failed before it posted a
+    /// verdict: a head whose only failed checks are the review job's own run
+    /// re-runs that run once instead of taking a fix round. Branch CI that
+    /// failed too, and evidence that does not bind the check to the review
+    /// workflow's run of this head, keep the fix round.
+    #[test]
+    fn a_failed_review_run_alone_is_re_run_not_fixed() {
+        const WORKFLOW: u64 = 383_169_988;
+        const RUN: u64 = 46_688_030_191;
+        let head = text(&fixture("pull-470"), "/headRefOid").to_owned();
+        let runs = format!(
+            "repos/{REPO}/actions/workflows/review.yml/runs?head_sha={head}&event=pull_request_target&per_page={REVIEW_RUN_READS}"
+        );
+        let rerun = format!("POST repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs");
+        let labelled = vec![
+            format!("POST repos/{REPO}/labels"),
+            format!("POST repos/{REPO}/issues/470/labels"),
+            format!("POST repos/{REPO}/issues/470/comments"),
+        ];
+        let review_suite = |workflow: u64, event: &str, path: Option<String>| {
+            json!({"app": {"databaseId": 15368},
+                "workflowRun": {"event": event, "resourcePath": path, "workflow": {"databaseId": workflow}}})
+        };
+        let review_path = || Some(format!("/{REPO}/actions/runs/{RUN}"));
+        let failed = |suite: Value| json!({"conclusion": "FAILURE", "checkSuite": suite});
+        let review_failed =
+            json!({"policy / policy": failed(review_suite(WORKFLOW, REVIEW_EVENT, review_path()))});
+        let fix = "fix";
+        let rerun_step = "review rerun";
+        let short_head = short(&head);
+        let again = format!(
+            "{REPO}#470 {short_head} needs-human: the review job's run https://github.com/{REPO}/actions/runs/{RUN} ended (failure) again after a rerun"
+        );
+        let running = format!(
+            "{REPO}#470 {short_head} wait: the review job's run https://github.com/{REPO}/actions/runs/{RUN}{REVIEWS_THE_HEAD}"
+        );
+        // Name, whether enabled, the rollup's changed checks, the listed
+        // run's changed fields (null: none listed), the pull request's other
+        // changes, then the step (`fix`, `review rerun` or the start of its
+        // line) and the writes of an apply that takes no fix round.
+        type Case<'a> = (&'a str, bool, Value, Value, Value, String, Vec<String>);
+        #[rustfmt::skip]
+        let cases: Vec<Case> = vec![
+            ("a review-only failure is re-run", true, review_failed.clone(), json!({}), json!({}), rerun_step.into(), vec![rerun.clone()]),
+            ("a review-only failure on the next page is re-run", true, review_failed.clone(), json!({}), json!({"paged": true}), rerun_step.into(), vec![rerun.clone()]),
+            ("off by default it takes a fix round", false, review_failed.clone(), json!({}), json!({}), fix.into(), vec![]),
+            ("branch CI that failed too takes a fix round", true,
+                json!({"policy / policy": failed(review_suite(WORKFLOW, REVIEW_EVENT, review_path())), "rust": failed(review_suite(7, "pull_request", None))}),
+                json!({}), json!({}), fix.into(), vec![]),
+            ("ordinary CI alone takes a fix round", true, json!({"rust": failed(review_suite(7, "pull_request", None))}), json!({}), json!({}), fix.into(), vec![]),
+            ("another workflow's check of the same name is not the review's", true,
+                json!({"policy / policy": failed(review_suite(7, REVIEW_EVENT, review_path()))}), json!({}), json!({}), fix.into(), vec![]),
+            ("nor is the workflow's run on another event", true,
+                json!({"policy / policy": failed(review_suite(WORKFLOW, "pull_request", review_path()))}), json!({}), json!({}), fix.into(), vec![]),
+            ("nor a check with no workflow run", true,
+                json!({"policy / policy": failed(json!({"app": {"databaseId": 15368}}))}), json!({}), json!({}), fix.into(), vec![]),
+            ("a check with no run ID cannot bind by workflow alone", true,
+                json!({"policy / policy": failed(review_suite(WORKFLOW, REVIEW_EVENT, None))}), json!({}), json!({}), fix.into(), vec![]),
+            ("an older listed review run does not bind the newest", true, review_failed.clone(),
+                json!({"newer": {"status": "completed"}}), json!({}), fix.into(), vec![]),
+            ("an older review failure does not wait on a different run", true, review_failed.clone(),
+                json!({"newer": {"status": "in_progress", "conclusion": null}}), json!({}), fix.into(), vec![]),
+            ("a superseded failure does not block rerunning the newest run", true,
+                json!({"policy / policy": {"databaseId": 2, "conclusion": "FAILURE",
+                    "checkSuite": review_suite(WORKFLOW, REVIEW_EVENT, Some(format!("/{REPO}/actions/runs/{}", RUN + 1)))}}),
+                json!({"newer": {}}), json!({"older_check": true}), rerun_step.into(),
+                vec![format!("POST repos/{REPO}/actions/runs/{}/rerun-failed-jobs", RUN + 1)]),
+            ("failures split between runs do not bind the newest", true,
+                json!({"policy / policy": failed(review_suite(WORKFLOW, REVIEW_EVENT, review_path())),
+                    "policy / activate": failed(review_suite(WORKFLOW, REVIEW_EVENT, Some(format!("/{REPO}/actions/runs/{}", RUN + 1))))}),
+                json!({"newer": {}}), json!({}), fix.into(), vec![]),
+            ("a listed run of another head binds nothing", true, review_failed.clone(),
+                json!({"head_sha": "f".repeat(40)}), json!({}), fix.into(), vec![]),
+            ("a listed run without its workflow binds nothing", true, review_failed.clone(),
+                json!({"workflow_id": null}), json!({}), fix.into(), vec![]),
+            ("no listed run binds nothing", true, review_failed.clone(), Value::Null, json!({}), fix.into(), vec![]),
+            ("a green newest run keeps the fix round", true, review_failed.clone(), json!({"conclusion": "success"}), json!({}), fix.into(), vec![]),
+            ("a newest run still going is waited on", true, review_failed.clone(),
+                json!({"status": "in_progress", "conclusion": null}), json!({}), running, vec![]),
+            ("a second failure goes to a person, not a fix round", true, review_failed.clone(),
+                json!({"run_attempt": 2}), json!({}), again, labelled.clone()),
+            ("a refused rerun is said, not a fix round", true, review_failed.clone(), json!({"refused": true}), json!({}),
+                rerun_step.into(), vec![rerun.clone()]),
+            ("an operator-approved head keeps its fix round", true, review_failed.clone(), json!({}),
+                json!({"reviews": {"nodes": [review("APPROVED", user("cgwalters"), &head, "")]}}), fix.into(), vec![]),
+            ("branch CI still pending keeps the fix round", true,
+                json!({"policy / policy": failed(review_suite(WORKFLOW, REVIEW_EVENT, review_path())), "rust": {"status": "IN_PROGRESS", "conclusion": null}}),
+                json!({}), json!({}), fix.into(), vec![]),
+            // Its rounds used on an earlier head, it would stop: a rerun
+            // spends none, and the stop comes after it fails again.
+            ("a head out of fix rounds is re-run rather than stopped", true, review_failed.clone(), json!({}),
+                json!({"rounds": FIX_ROUNDS}), rerun_step.into(), vec![rerun.clone()]),
+            ("a head out of fix rounds is stopped off by default", false, review_failed.clone(), json!({}),
+                json!({"rounds": FIX_ROUNDS}), format!("{REPO}#470 {short_head} needs-human: {FIX_ROUNDS} fix rounds used and {short_head} still fails"), labelled.clone()),
+        ];
+        for (name, enabled, contexts, run, change, line, writes) in cases {
+            for apply in [false, true] {
+                let mut fake = github();
+                let mut change = change.clone();
+                if let Some(rounds) = change.as_object_mut().unwrap().remove("rounds") {
+                    let marker = json!({"rounds": rounds, "sha": "e".repeat(40)});
+                    fake.page(
+                        &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                        None,
+                        None,
+                        json!([{"id": 1, "user": {"login": BOT}, "body": marker_body(&marker, "Fix round.")}]),
+                    );
+                }
+                change["contexts"] = contexts.clone();
+                if change.get("reviews").is_none() {
+                    change["reviews"] = json!({"nodes": []});
+                }
+                let paged = change.as_object_mut().unwrap().remove("paged").is_some();
+                let older_check = change
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("older_check")
+                    .is_some();
+                let mut pull = pull("pull-470", change);
+                if older_check {
+                    let checks = pull
+                        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
+                        .and_then(Value::as_array_mut)
+                        .unwrap();
+                    let mut older = checks
+                        .iter()
+                        .find(|c| c["name"] == "policy / policy")
+                        .unwrap()
+                        .clone();
+                    older["databaseId"] = 1.into();
+                    older["checkSuite"] = review_suite(WORKFLOW, REVIEW_EVENT, review_path());
+                    checks.push(older);
+                }
+                if paged {
+                    let contexts = pull
+                        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup/contexts")
+                        .unwrap();
+                    let nodes = contexts["nodes"].as_array_mut().unwrap();
+                    for (id, check) in nodes.iter_mut().enumerate() {
+                        check["id"] = format!("check-{id}").into();
+                    }
+                    let failure = nodes
+                        .iter()
+                        .position(|check| check["name"] == "policy / policy")
+                        .unwrap();
+                    let total = nodes.len();
+                    fake.check_pages = vec![json!([nodes.remove(failure)])];
+                    contexts["totalCount"] = total.into();
+                    contexts["pageInfo"] = json!({"hasNextPage": true, "endCursor": "p1"});
+                }
+                fake.pulls.insert(470, pull);
+                let mut listed = Vec::new();
+                if let Value::Object(fields) = &run {
+                    let mut fields = fields.clone();
+                    let newer = fields.remove("newer");
+                    if fields.remove("refused").is_some() {
+                        fake.answers.borrow_mut().insert(
+                            format!("{API_ROOT}repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs"),
+                            vec![(403, json!({"message": "Unable to retry this workflow run"}))],
+                        );
+                    }
+                    let mut listed_run = json!({"id": RUN, "path": ".github/workflows/review.yml",
+                        "event": REVIEW_EVENT, "head_sha": head, "status": "completed",
+                        "conclusion": "failure", "run_attempt": 1, "workflow_id": WORKFLOW,
+                        "created_at": "2026-10-12T01:00:00Z", "updated_at": "2026-10-12T01:30:00Z",
+                        "repository": {"full_name": REPO}});
+                    for (key, value) in fields {
+                        listed_run[key] = value;
+                    }
+                    if let Some(Value::Object(fields)) = newer {
+                        let mut newest = listed_run.clone();
+                        newest["id"] = (RUN + 1).into();
+                        newest["created_at"] = "2026-10-12T01:40:00Z".into();
+                        newest["updated_at"] = "2026-10-12T01:50:00Z".into();
+                        for (key, value) in fields {
+                            newest[key] = value;
+                        }
+                        listed.push(newest);
+                    }
+                    listed.push(listed_run);
+                }
+                fake.page(&runs, None, None, json!({"workflow_runs": listed}));
+                fake.answers.borrow_mut().insert(
+                    format!("{API_ROOT}repos/{REPO}/labels"),
+                    vec![(422, json!({}))],
+                );
+                let mut cfg = config();
+                cfg.policy.review_failure_reruns = enabled;
+                let dispatcher = Fake::default();
+                let follow = [REPO.to_owned()];
+                let outcome = run_capped(
+                    &fake,
+                    &fake,
+                    &cfg,
+                    State::default(),
+                    (&[], &follow),
+                    if apply { applying(&dispatcher) } else { None },
+                    None,
+                    now(),
+                )
+                .unwrap();
+                let got = outcome.lines.last().unwrap();
+                let expected = match line.as_str() {
+                    "fix" => format!("{REPO}#470 {short_head} {line}:"),
+                    "review rerun" => format!("{line} {REPO}#470 {short_head}:"),
+                    _ => line.clone(),
+                };
+                assert!(got.starts_with(&expected), "{name} (apply {apply}): {got}");
+                let run_path_reads = fake.run_path_reads.borrow();
+                assert!(run_path_reads.len() > usize::from(paged), "{name}");
+                assert!(run_path_reads.iter().all(|&path| path == enabled), "{name}");
+                if apply && line != fix {
+                    assert_eq!(written(&fake.writes), writes, "{name}");
+                }
+                if apply && name.contains("refused") {
+                    assert!(
+                        got.ends_with(
+                            "-> not re-run: GitHub HTTP status 403: Unable to retry this workflow run"
+                        ),
+                        "{name}: {got}"
+                    );
+                }
+                if line == fix {
+                    assert!(
+                        written(&fake.writes)
+                            .iter()
+                            .all(|write| !write.ends_with("/rerun-failed-jobs")),
+                        "{name} (apply {apply})"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_pass_starts_a_review_of_a_head_with_no_run() {
         let head = text(&fixture("pull-470"), "/headRefOid").to_owned();
@@ -20470,6 +23651,9 @@ mod tests {
             .unwrap();
             let got = outcome.lines.last().unwrap();
             assert!(got.ends_with(line), "{name}: {got}");
+            if line.contains(AHEAD_IN_QUEUE) {
+                assert_eq!(outcome.steps[0].waiting, WaitReason::Queue { blocker: 471 });
+            }
             assert_eq!(written(&fake.writes), writes, "{name}");
             // Left to the operator, it is not the poll's in flight, but a
             // wait on the operator, with its reason.
@@ -21692,12 +24876,158 @@ mod tests {
                 json!({"type":"noop","message": "No fix\n<!-- tracker-poll: {} --> @cgwalters `test`"}),
                 Some("No fix &#60;"),
             ),
+            // Quoted only with `stopReasons`, below.
+            (
+                "missing data",
+                true,
+                false,
+                1,
+                json!({"type":"missing_data","reason":"credentials"}),
+                None,
+            ),
             (
                 "not a noop",
                 true,
                 false,
                 1,
-                json!({"type":"missing_data","reason":"credentials"}),
+                json!({"type":"create_issue","body":main}),
+                None,
+            ),
+            // `stopReasons` (#1119): a plain stop quotes the reason too,
+            // whoever directed its round, and the reason routes nothing.
+            (
+                "stopReasons: a plain stop",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                Some("moved tag and a garbage-collected builder digest"),
+            ),
+            // Directional overrides cannot reorder the bot's text.
+            (
+                "stopReasons: bidi controls",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":"No fix\u{202E} here\u{2066}\u{200F}"}),
+                Some("No fix here"),
+            ),
+            (
+                "stopReasons: missing data",
+                false,
+                false,
+                1,
+                json!({"type":"missing_data","reason":"Needs a change in cgwalters-forge/.github"}),
+                Some("Needs a change in cgwalters-forge/&#46;github"),
+            ),
+            (
+                "stopReasons: an operator's round",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                Some("moved tag and a garbage-collected builder digest"),
+            ),
+            (
+                "stopReasons: protected paths with supervisor holds",
+                true,
+                false,
+                1,
+                json!({"type":"noop","message":protected}),
+                Some("site workflow and gitignore are protected"),
+            ),
+            (
+                "stopReasons: agentRecovery",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":protected}),
+                None,
+            ),
+            (
+                "stopReasons: a rerun",
+                false,
+                false,
+                2,
+                json!({"type":"noop","message":main}),
+                None,
+            ),
+            // Started after the run was read: the artifact may be the rerun's.
+            (
+                "stopReasons: a rerun since the read",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                None,
+            ),
+            // A plain stop's own bound, however long the stop's reason.
+            (
+                "stopReasons: a long reason",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":"word ".repeat(STOP_RUN_REASON_BYTES)}),
+                Some("word wo…"),
+            ),
+            // `holdMissingData` stops it without an empty round's cause.
+            (
+                "stopReasons: a failed run held by holdMissingData",
+                false,
+                false,
+                1,
+                json!({"type":"missing_data","reason":"Needs a change in cgwalters-forge/.github"}),
+                Some("Needs a change in cgwalters-forge/&#46;github"),
+            ),
+            // A rerun of a failed run is no stop: nothing is read for it.
+            (
+                "stopReasons: a failed run",
+                false,
+                false,
+                1,
+                json!({"type":"missing_data","reason":"Needs a change in cgwalters-forge/.github"}),
+                None,
+            ),
+            (
+                "stopReasons: a plain stop, unread labels",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                None,
+            ),
+            (
+                "stopReasons: a plain stop, head moved",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                None,
+            ),
+            // A stop for another cause on that head is not the run's.
+            (
+                "stopReasons: a broken stack",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
+                None,
+            ),
+            // A reason that could not be read leaves the stop just as guarded.
+            (
+                "stopReasons: no artifact, head moved",
+                false,
+                false,
+                1,
+                Value::Null,
+                None,
+            ),
+            (
+                "stopReasons: unreadable archive, head moved",
+                false,
+                false,
+                1,
+                json!({"type":"noop","message":main}),
                 None,
             ),
             ("no artifact", true, false, 1, Value::Null, None),
@@ -21783,11 +25113,13 @@ mod tests {
             ),
         ] {
             let mut fake = github();
-            if case == "head moved" {
+            let head_moved = case.ends_with("head moved");
+            let unread_labels = case.ends_with("unread labels");
+            if head_moved {
                 fake.late_pull_fields = Some(json!({"headRefOid":"newer"}));
             }
             // An operator's hold may be past the first page of the final read.
-            if case == "unread labels" {
+            if unread_labels {
                 fake.late_pull_fields =
                     Some(json!({"labels":{"nodes":[],"pageInfo":{"hasNextPage":true}}}));
             }
@@ -21798,12 +25130,62 @@ mod tests {
             } else {
                 DISPATCH_REF
             };
-            fake.page(&format!("repos/{caller}/actions/runs/{run}"), None, None, json!({
+            let failed = case.starts_with("stopReasons: a failed run");
+            // Stacked on dispatch/469, whose pull request was closed unmerged.
+            let stack = case.ends_with("a broken stack");
+            if stack {
+                fake.lower = vec![
+                    json!({"number": 469, "state": "CLOSED", "baseRefName": "main",
+                    "author": {"login": BOT}, "isCrossRepository": false}),
+                ];
+                for path in ["rules/branches", "branches"] {
+                    let main = fake.rest[&format!("{API_ROOT}repos/{REPO}/{path}/main")].clone();
+                    fake.rest.insert(
+                        format!("{API_ROOT}repos/{REPO}/{path}/dispatch%2F469"),
+                        main,
+                    );
+                }
+            }
+            if case.contains("holdMissingData") {
+                let check = 81;
+                fake.page(
+                    &format!("repos/{caller}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={MISSING_DATA_PAGE_LIMIT}"),
+                    None,
+                    None,
+                    json!({"total_count": 1, "jobs": [{"name": "run / apply / apply", "run_id": run, "run_attempt": attempt, "conclusion": "failure",
+                        "check_run_url": format!("{API_ROOT}repos/{caller}/check-runs/{check}")}]}),
+                );
+                fake.page(
+                    &format!("repos/{caller}/check-runs/{check}/annotations?per_page={MISSING_DATA_PAGE_LIMIT}"),
+                    None,
+                    None,
+                    json!([{"annotation_level": "failure", "message": MISSING_DATA_ANNOTATION}]),
+                );
+            }
+            let run_data = json!({
                 "id":run,"repository":{"full_name":caller,"private":case == "private caller"},
                 "event":DISPATCH_EVENT,"head_branch":branch,
-                "path":".github/workflows/dispatch.yml","status":"completed","conclusion":"success",
+                "path":".github/workflows/dispatch.yml","status":"completed",
+                "conclusion":if failed {"failure"} else {"success"},
+                "created_at":"2026-10-12T01:00:00Z",
                 "updated_at":"2026-10-01T01:00:00Z","run_attempt":attempt,
-            }));
+            });
+            if case.ends_with("a rerun since the read") {
+                let mut rerun = run_data.clone();
+                rerun["status"] = "in_progress".into();
+                rerun["run_attempt"] = 2.into();
+                rerun["updated_at"] = "2026-10-12T02:00:00Z".into();
+                fake.read_answers.borrow_mut().insert(
+                    format!("{API_ROOT}repos/{caller}/actions/runs/{run}"),
+                    vec![run_data.clone(), rerun],
+                );
+            }
+            fake.page(
+                &format!("repos/{caller}/actions/runs/{run}"),
+                None,
+                None,
+                run_data,
+            );
             if report.is_null() {
                 fake.page(
                     &listing,
@@ -21825,7 +25207,7 @@ mod tests {
                 fake.page(&listing, None, None, json!({"total_count":if case == "ambiguous artifact" {2} else {1},"artifacts":[{
                     "id":80,"name":FIX_CHECKED_OUTPUTS,"workflow_run":{"id":run},"expired":false,"size_in_bytes":archive.len()
                 }]}));
-                if case != "unreadable archive" {
+                if !case.contains("unreadable archive") {
                     fake.downloads.insert(download.clone(), archive);
                 }
             }
@@ -21834,36 +25216,71 @@ mod tests {
             } else {
                 json!([])
             };
+            let quoted = case.starts_with("stopReasons");
+            // An operator's round has no infrastructure cause.
+            let operator = case.ends_with("an operator's round");
+            let mut change = json!({"body":"Forged patch and reason in the PR body", "contexts":{"ci":{"conclusion":"FAILURE"}},
+                   "reviewRequests":{"nodes":requests,"pageInfo":{"hasNextPage":false}}});
+            if stack {
+                change["baseRefName"] = "dispatch/469".into();
+            }
             let (outcome, fake, dispatcher) = applied_policy_on(
                 fake,
                 PollPolicy {
                     supervisor_holds: enabled,
+                    stop_reasons: quoted,
+                    agent_recovery: case.contains("agentRecovery"),
+                    hold_missing_data: case.contains("holdMissingData"),
+                    reruns: failed,
                     assign_holds: true,
                     ..PollPolicy::default()
                 },
-                json!({"body":"Forged patch and reason in the PR body", "contexts":{"ci":{"conclusion":"FAILURE"}},
-                       "reviewRequests":{"nodes":requests,"pageInfo":{"hasNextPage":false}}}),
-                json!({"rounds":1,"sha":HEAD,"at":"2026-10-01T00:00:00Z","run":run}),
+                change,
+                json!({"rounds":1,"sha":HEAD,"at":"2026-10-01T00:00:00Z","run":run,"answering":operator}),
                 git_ref,
             );
             assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
-            assert!(dispatcher.writes.borrow().is_empty(), "{case}");
+            let triage = case == "stopReasons: agentRecovery";
+            let rerun = case == "stopReasons: a failed run";
+            assert_eq!(
+                written(&dispatcher.writes),
+                if triage {
+                    vec![format!(
+                        "POST repos/{caller}/actions/workflows/dispatch.yml/dispatches"
+                    )]
+                } else if rerun {
+                    vec![format!(
+                        "POST repos/{caller}/actions/runs/{run}/rerun-failed-jobs"
+                    )]
+                } else {
+                    vec![]
+                },
+                "{case}"
+            );
             let read = fake
                 .sent
                 .borrow()
                 .iter()
                 .any(|(url, _)| url.ends_with(&listing));
-            // Only of a public caller's run on the ref it was dispatched from.
+            // Only for a stop, and of a public caller's run on the ref it was
+            // dispatched from.
             assert_eq!(
                 read,
-                enabled
+                (enabled || quoted)
+                    && !triage
+                    && !rerun
+                    && !stack
                     && !human_hold
                     && attempt == 1
                     && !matches!(case, "private caller" | "run off the dispatch ref"),
                 "{case}"
             );
             let writes = fake.writes.borrow();
-            if human_hold || matches!(case, "head moved" | "unread labels") {
+            if triage {
+                assert!(outcome.lines.iter().any(|line| line.contains("triage:")));
+                continue;
+            }
+            if human_hold || rerun || head_moved || unread_labels {
                 assert!(writes.is_empty(), "{case}: {writes:?}");
                 continue;
             }
@@ -21919,6 +25336,15 @@ mod tests {
             if let Some(expected) = expected {
                 assert!(body.contains(expected), "{case}: {body}");
             }
+            assert!(!body.chars().any(is_bidi_control), "{case}: {body}");
+            // A plain stop keeps the run's text below its release instructions.
+            if let (Some(release), Some(run)) = (
+                body.find("start again on it"),
+                body.find("run reported (unverified)"),
+            ) {
+                assert!(release < run, "{case}: {body}");
+            }
+            assert_eq!(body.contains("stacked on"), stack, "{case}: {body}");
             assert!(
                 !body.contains("Forged patch") && !body.contains("@cgwalters"),
                 "{case}: {body}"
@@ -22020,10 +25446,19 @@ mod tests {
 
     #[test]
     fn assign_holds_requests_review_and_waits_until_it_is_released() {
-        let policy = PollPolicy {
-            assign_holds: true,
-            ..PollPolicy::default()
-        };
+        // The pass's policy and a standalone poll's `assignHolds` hold alike.
+        for policy in [
+            PollPolicy {
+                assign_holds: true,
+                ..PollPolicy::default()
+            },
+            PollPolicy::from_json(&json!({"assignHolds": true})).unwrap(),
+        ] {
+            assign_holds_request_and_release(policy);
+        }
+    }
+
+    fn assign_holds_request_and_release(policy: PollPolicy) {
         let state = json!({"rounds": FIX_ROUNDS, "sha": "older"});
         let failed = json!({"contexts": {"ci": {"conclusion": "FAILURE"}}});
         let (outcome, fake, dispatcher) =
@@ -24201,6 +27636,413 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stalled_head_report_cap_validation() {
+        for (value, valid) in [
+            (json!(0), true),
+            (json!(1), true),
+            (json!(3), true),
+            (json!(4), false),
+            (json!(true), false),
+            (json!(-1), false),
+        ] {
+            let options = PollPolicy::from_json(&json!({"stalledHeadReports": value}));
+            assert_eq!(options.is_ok(), valid, "{value}");
+            if let Ok(options) = options {
+                assert_eq!(options.stalled_head_reports as u64, value.as_u64().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_head_receipt_links_one_issue_in_its_repository() {
+        let issue =
+            |repo: &str, number| json!({"number": number, "repository": {"nameWithOwner": repo}});
+        let upper = REPO.to_ascii_uppercase();
+        for (case, nodes, more, expected) in [
+            ("one", vec![issue(REPO, 12)], json!(false), Some(12)),
+            (
+                "case-insensitive",
+                vec![issue(&upper, 12)],
+                json!(false),
+                Some(12),
+            ),
+            ("none", vec![], json!(false), None),
+            (
+                "two",
+                vec![issue(REPO, 12), issue(REPO, 13)],
+                json!(false),
+                None,
+            ),
+            (
+                "elsewhere",
+                vec![issue("cgwalters-forge/other", 12)],
+                json!(false),
+                None,
+            ),
+            ("truncated", vec![issue(REPO, 12)], json!(true), None),
+            (
+                "completeness unknown",
+                vec![issue(REPO, 12)],
+                Value::Null,
+                None,
+            ),
+            ("zero", vec![issue(REPO, 0)], json!(false), None),
+        ] {
+            let pull = json!({"closingIssuesReferences": {"nodes": nodes,
+                "pageInfo": {"hasNextPage": more}}});
+            assert_eq!(linked_issue(&pull, REPO), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn stalled_head_report_requires_a_stable_public_head() {
+        let exhausted = json!({"rounds": FIX_ROUNDS, "sha": "1".repeat(40)});
+        // The last round's run, which left the head as it was.
+        let unmoved = |rounds| json!({"rounds": rounds, "sha": HEAD, "run": 7});
+        let labels = |names: &[&str], more| {
+            json!({"labels": {"nodes": names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "pageInfo": {"hasNextPage": more}}})
+        };
+        // `rounds_used` of the receipt expected, if any.
+        for (case, visibility, late, state, expected) in [
+            (
+                "labels truncated meanwhile",
+                json!(false),
+                Some(labels(&[], true)),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "public",
+                json!(false),
+                None,
+                exhausted.clone(),
+                Some(FIX_ROUNDS),
+            ),
+            ("private", json!(true), None, exhausted.clone(), None),
+            ("unknown", Value::Null, None, exhausted.clone(), None),
+            (
+                "moved",
+                json!(false),
+                Some(json!({"headRefOid": "2".repeat(40)})),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "closed",
+                json!(false),
+                Some(json!({"state": "CLOSED"})),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "made private",
+                json!(false),
+                Some(json!({"baseRepository": {"isPrivate": true}})),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "stopped meanwhile",
+                json!(false),
+                Some(labels(&[LABEL], false)),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "stopped meanwhile with mixed-case label",
+                json!(false),
+                Some(labels(&["Needs-Human"], false)),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "label completeness unknown",
+                json!(false),
+                Some(json!({"labels": {"nodes": []}})),
+                exhausted.clone(),
+                None,
+            ),
+            // `redChecks`' fresh read holds the stop, and so its receipt.
+            (
+                "checks recovered meanwhile",
+                json!(false),
+                Some(json!({"commits": pull("pull-470", json!({}))["commits"]})),
+                exhausted.clone(),
+                None,
+            ),
+            (
+                "delimiter",
+                json!(false),
+                None,
+                exhausted.clone(),
+                Some(FIX_ROUNDS),
+            ),
+            (
+                "after the diagnostic round",
+                json!(false),
+                None,
+                json!({"rounds": FIX_ROUNDS + 1, "diagnosed": true, "sha": "1".repeat(40)}),
+                Some(FIX_ROUNDS),
+            ),
+            (
+                "last round pushed nothing",
+                json!(false),
+                None,
+                unmoved(FIX_ROUNDS),
+                Some(FIX_ROUNDS),
+            ),
+            (
+                "earlier round pushed nothing",
+                json!(false),
+                None,
+                unmoved(FIX_ROUNDS - 1),
+                None,
+            ),
+            (
+                "last round pushed nothing on partial work",
+                json!(false),
+                None,
+                unmoved(FIX_ROUNDS),
+                Some(FIX_ROUNDS),
+            ),
+        ] {
+            let mut fake = github();
+            fake.late_pull_fields = late;
+            fake.page(
+                "repos/cgwalters-forge/tracker/actions/runs/7",
+                None,
+                None,
+                json!({"status": "completed", "conclusion": "failure", "run_attempt": 1,
+                    "created_at": "2026-10-12T01:00:00Z", "updated_at": "2026-10-12T01:30:00Z"}),
+            );
+            let check = if case == "delimiter" {
+                "ci; stalled-head: not a receipt"
+            } else {
+                "ci"
+            };
+            let partial = case == "last round pushed nothing on partial work";
+            let recovered = case == "checks recovered meanwhile";
+            let mut policy =
+                PollPolicy::from_json(&json!({"stalledHeadReports": 1, "unstall": partial}))
+                    .unwrap();
+            if recovered {
+                policy.red_checks = Some(RedChecks::default());
+                for status in ["failure", "pending"] {
+                    fake.page(
+                        &format!("search/issues?q=author%3A{BOT}+user%3Acgwalters-forge+user%3A{BOT}+is%3Apr+is%3Aopen+status%3A{status}+archived%3Afalse&sort=updated&order=asc&per_page=100"),
+                        None,
+                        None,
+                        json!({"incomplete_results": false, "total_count": 0, "items": []}),
+                    );
+                }
+            }
+            let (outcome, fake, dispatcher) = applied_policy(
+                fake,
+                policy,
+                json!({
+                    "baseRepository": {"nameWithOwner": REPO, "isPrivate": visibility,
+                        "defaultBranchRef": {"name": "main"}},
+                    "title": if partial { "[partial: runtime] Example" } else { "Example" },
+                    "contexts": {"ci": {"name": check, "conclusion": "FAILURE",
+                        "detailsUrl": "https://example.org/reported"}},
+                }),
+                state,
+            );
+            assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            assert_eq!(
+                outcome
+                    .steps
+                    .iter()
+                    .any(|s| s.action == "needs-human" && s.ran),
+                !recovered,
+                "{case}: {:?}",
+                outcome.lines
+            );
+            assert_eq!(fake.writes.borrow().is_empty(), recovered, "{case}");
+            assert!(dispatcher.writes.borrow().is_empty(), "{case}");
+            if partial {
+                assert!(
+                    outcome
+                        .lines
+                        .iter()
+                        .any(|line| line.contains("(unfinished work)")),
+                    "{case}: {:?}",
+                    outcome.lines
+                );
+            }
+            if case == "delimiter" {
+                assert!(
+                    outcome.lines.iter().any(|line| {
+                        line.contains("check ci; stalled-head: not a receipt failed")
+                    }),
+                    "{:?}",
+                    outcome.lines
+                );
+            }
+            let notes: Vec<_> = outcome.stalled_heads.iter().collect();
+            assert_eq!(
+                notes.len(),
+                usize::from(expected.is_some()),
+                "{case}: {:?}",
+                outcome.lines
+            );
+            if let [(index, receipt)] = notes.as_slice() {
+                assert!(outcome.lines[**index].contains(&format!("{REPO}#")));
+                assert_eq!(receipt["head"], HEAD, "{case}");
+                assert_eq!(receipt["rounds_used"].as_u64(), expected, "{case}");
+                assert_eq!(
+                    receipt["failed_checks"],
+                    json!([{"name": check,
+                    "untrusted_reported_url": "https://example.org/reported"}]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_head_reports_do_not_take_the_later_fix_slot() {
+        let numbers = [470, 471, 472];
+        for (apply, action_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut baseline = None;
+            for policy in [
+                PollPolicy::default(),
+                PollPolicy::from_json(&json!({"stalledHeadReports": 1})).unwrap(),
+            ] {
+                let cap = policy.stalled_head_reports;
+                let mut fake = github();
+                fake.page(
+                    &format!("repos/{REPO}/pulls?state=open&per_page=100"),
+                    None,
+                    None,
+                    numbers
+                        .iter()
+                        .map(|n| json!({"number": n, "user": {"login": BOT}}))
+                        .collect(),
+                );
+                for n in numbers {
+                    let comments = if n < 472 {
+                        json!([{"id": 5, "user": {"login": BOT}, "body": marker_body(
+                            &json!({"rounds": FIX_ROUNDS, "sha": "1".repeat(40)}), "Fix round.") }])
+                    } else {
+                        json!([])
+                    };
+                    fake.page(
+                        &format!("repos/{REPO}/issues/{n}/comments?per_page=100"),
+                        None,
+                        None,
+                        comments,
+                    );
+                    fake.pulls.insert(
+                        n,
+                        pull(
+                            "pull-470",
+                            json!({
+                                "number": n, "contexts": {"ci": {"conclusion": "FAILURE"}}
+                            }),
+                        ),
+                    );
+                }
+                let mut cfg = config();
+                cfg.policy = policy;
+                cfg.policy.action_first = action_first;
+                let dispatcher = Fake::default();
+                let caps = caps::Caps::new(caps::Limits {
+                    dispatch: Some(1),
+                    ..Default::default()
+                });
+                let applying_now = || applying(&dispatcher).filter(|_| apply);
+                let follow = [REPO.into()];
+                let approved = action_first.then(|| {
+                    fake.page(
+                        &action_first::approved_path(&cfg),
+                        None,
+                        None,
+                        json!({
+                            "incomplete_results": false, "total_count": 1,
+                            "items": [{"repository_url": format!("{API_ROOT}repos/{REPO}"),
+                                "number": 470, "user": {"login": BOT}, "pull_request": {}}],
+                        }),
+                    );
+                    let prior = action_first::run_approved_capped(
+                        &fake,
+                        &fake,
+                        &cfg,
+                        &follow,
+                        applying_now(),
+                        &caps,
+                        now(),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(prior.0.errors, 0, "{:?}", prior.0.lines);
+                    assert!(prior.0.steps.iter().any(|s| s.number == 470 && s.ran));
+                    prior
+                });
+                let outcome = run_capped_after_direction(
+                    &fake,
+                    &fake,
+                    &cfg,
+                    State::default(),
+                    (&[], &follow),
+                    applying_now(),
+                    Some(&caps),
+                    now(),
+                    approved,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
+                let taken: Vec<_> = outcome
+                    .steps
+                    .iter()
+                    .filter(|s| s.ran)
+                    .map(|s| (s.number, s.action))
+                    .collect();
+                assert_eq!(
+                    taken,
+                    [(470, "needs-human"), (471, "needs-human"), (472, "fix")]
+                );
+                let notes: Vec<_> = outcome.stalled_heads.iter().collect();
+                assert_eq!(notes.len(), cap);
+                if let [(index, report)] = notes.as_slice() {
+                    assert!(outcome.lines[**index].starts_with(&format!("{REPO}#470 ")));
+                    assert_eq!(
+                        **report,
+                        json!({
+                            "kind": "fix-round-limit", "repository": REPO, "pull": 470,
+                            "mode": if apply { "apply" } else { "preview" },
+                            "head": HEAD, "rounds_used": FIX_ROUNDS, "round_limit": FIX_ROUNDS,
+                            "diagnosed": false, "recorded_run": null, "linked_issue": null,
+                            "failed_checks": [{"name": "ci", "untrusted_reported_url": format!(
+                                "https://github.com/{REPO}/actions/runs/38189583254/job/114620746365"
+                            )}],
+                        })
+                    );
+                }
+                let starts = dispatcher.writes.into_inner();
+                assert_eq!(starts.len(), usize::from(apply));
+                if let [(_, start)] = starts.as_slice() {
+                    assert_eq!(start["inputs"]["kind"], "fix");
+                    assert_eq!(start["inputs"]["item"], "472");
+                }
+                let effects = (
+                    caps.summary(),
+                    fake.sent.into_inner(),
+                    fake.writes.into_inner(),
+                    starts,
+                );
+                if cap == 0 {
+                    baseline = Some(effects);
+                } else {
+                    assert_eq!(baseline.as_ref(), Some(&effects));
+                }
+            }
+        }
+    }
+
     /// A capped pass takes steps up to its caps and holds the rest whole,
     /// writing nothing of them; a preview plans as many as an apply takes.
     /// A fix round is a dispatch, a merge a write, each one step however
@@ -25228,6 +29070,537 @@ mod tests {
     }
 
     #[test]
+    fn the_walk_rotates_only_without_a_carried_cursor() {
+        use crate::pass::authored::SLOT_MINUTES;
+        let names = ["O/C", "o/a", "o/b", "o/d"].map(str::to_owned);
+        let follow = names.iter().collect();
+        let state = State::default();
+        for cadence in [1, 2, 4] {
+            let mut starts = BTreeSet::new();
+            for turn in 0..32 {
+                let now = now() + time::Duration::minutes(SLOT_MINUTES * cadence * turn);
+                let start = clock_walk_start(&follow, &state, now).unwrap();
+                let turns = walk(&follow, Some(&start));
+                assert_eq!(turns[0].0.to_ascii_lowercase(), start);
+                assert_eq!(turns.len(), names.len());
+                starts.insert(start);
+            }
+            assert_eq!(starts.len(), names.len(), "cadence: {cadence}");
+        }
+        for state in [
+            State {
+                share_cursor: Some("o/b#12".into()),
+                ..State::default()
+            },
+            State {
+                action_first_cursor: Some("o/b".into()),
+                ..State::default()
+            },
+        ] {
+            assert_eq!(clock_walk_start(&follow, &state, now()), None);
+        }
+    }
+
+    #[test]
+    fn red_checks_revalidate_before_writing() {
+        let overdue = json!({"status":"IN_PROGRESS", "conclusion":null,
+            "startedAt":"2026-10-11T19:59:59Z"});
+        let initial = pull("pull-470", json!({"contexts":{"ci":overdue}}));
+        let green = pull("pull-470", json!({}));
+        for (action, priority) in [
+            ("fix", Some(PriorityTurn::RedCheck)),
+            ("fix", None),
+            ("needs-human", None),
+        ] {
+            for (case, late) in [
+                ("unchanged", json!({})),
+                ("green", json!({"commits":green["commits"]})),
+                ("closed", json!({"state":"CLOSED"})),
+                ("new head", json!({"headRefOid":"newer"})),
+                (
+                    "retargeted",
+                    json!({"stackChange": {
+                        "nodes": [{"__typename":"BaseRefChangedEvent",
+                            "previousRefName":"dispatch/lower", "createdAt":"2026-10-12T00:55:00Z"}],
+                        "pageInfo": {"hasPreviousPage":false}
+                    }}),
+                ),
+                (
+                    "unread checks",
+                    json!({"commits":pull("pull-470", json!({
+                    "contexts":{"ci":overdue},"truncated":{"checks":true}
+                }))["commits"]}),
+                ),
+            ] {
+                let mut fake = github();
+                let dispatcher = Fake::default();
+                let mut cfg = config();
+                cfg.policy.red_checks = Some(RedChecks::default());
+                cfg.policy.stack_recovery = true;
+                fake.pulls.insert(470, initial.clone());
+                fake.late_pull_fields = Some(late);
+                let comments = if action == "fix" {
+                    json!([])
+                } else {
+                    let marker = json!({"sha":"older", "rounds":cfg.policy.fix_rounds()});
+                    json!([{"id":10,"user":{"login":BOT},"body":marker_body(&marker, "a round")}])
+                };
+                fake.page(
+                    &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                    None,
+                    None,
+                    comments,
+                );
+                let mut pass = Pass {
+                    apply: applying(&dispatcher),
+                    followed: [REPO.to_ascii_lowercase()].into_iter().collect(),
+                    ..Pass::new(&fake, &fake, &cfg, now())
+                };
+                let (line, _, _, step) = pass
+                    .pull(
+                        REPO,
+                        470,
+                        (false, priority),
+                        &mut BTreeMap::new(),
+                        &mut PullObservations::default(),
+                    )
+                    .unwrap();
+                let step = step.unwrap();
+                assert_eq!(step.action, action, "{case}: {line}");
+                if case == "retargeted" {
+                    assert!(
+                        line.contains("not taken: retargeted from stack branch"),
+                        "{line}"
+                    );
+                }
+                assert_eq!(step.ran, case == "unchanged", "{action} {case}: {line}");
+                assert_eq!(
+                    fake.writes.borrow().is_empty(),
+                    case != "unchanged",
+                    "{line}"
+                );
+                assert_eq!(
+                    pass.dispatched,
+                    usize::from(action == "fix" && case == "unchanged")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prior_fix_running_table() {
+        // `now()` is 02:00; the fix run timeout is longer than one hour.
+        const RECENT: &str = "2026-10-12T01:00:00Z";
+        const OLD: &str = "2026-10-01T00:00:00Z";
+        // How the dispatch repository's run list answers after a 404.
+        const LISTED: Option<bool> = Some(true);
+        const HIDDEN: Option<bool> = Some(false);
+        const UNREADABLE: Option<bool> = None;
+        let cfg = config();
+        let run_url = |run| format!("repos/{}/actions/runs/{run}", cfg.dispatch_repo);
+        let list_url = format!("repos/{}/actions/runs?per_page=1", cfg.dispatch_repo);
+        let marker = |run, at: Option<&str>| Marker {
+            sha: Some("other-head".into()),
+            run,
+            at: at.map(Into::into),
+            ..Marker::default()
+        };
+        for (case, marker, listed, expected) in [
+            (
+                "same head",
+                Marker {
+                    sha: Some(HEAD.into()),
+                    run: Some(1),
+                    ..Marker::default()
+                },
+                LISTED,
+                Ok(None),
+            ),
+            (
+                "live run",
+                marker(Some(1), Some(OLD)),
+                LISTED,
+                Ok(Some("still in flight")),
+            ),
+            (
+                "finished run",
+                marker(Some(2), Some(RECENT)),
+                LISTED,
+                Ok(None),
+            ),
+            (
+                "deleted run",
+                marker(Some(3), Some(RECENT)),
+                LISTED,
+                Ok(None),
+            ),
+            (
+                "hidden run past the window",
+                marker(Some(3), Some(OLD)),
+                HIDDEN,
+                Ok(Some("hidden")),
+            ),
+            (
+                "hidden run of a legacy marker",
+                marker(Some(3), None),
+                HIDDEN,
+                Ok(Some("hidden")),
+            ),
+            (
+                "missing run with an unreadable list",
+                marker(Some(3), Some(RECENT)),
+                UNREADABLE,
+                Err("500"),
+            ),
+            (
+                "unnamed run within the window",
+                marker(None, Some(RECENT)),
+                LISTED,
+                Ok(Some("unnamed")),
+            ),
+            (
+                "unnamed run past the window",
+                marker(None, Some(OLD)),
+                LISTED,
+                Ok(None),
+            ),
+            (
+                "unreadable run",
+                marker(Some(4), Some(OLD)),
+                LISTED,
+                Err("500"),
+            ),
+        ] {
+            let mut fake = github();
+            fake.page(&run_url(1), None, None, json!({"status": "in_progress"}));
+            fake.page(&run_url(2), None, None, json!({"status": "completed"}));
+            fake.missing.push(format!("{API_ROOT}{}", run_url(3)));
+            fake.failing.push(format!("{API_ROOT}{}", run_url(4)));
+            match listed {
+                Some(true) => fake.page(&list_url, None, None, json!({"workflow_runs": []})),
+                Some(false) => fake.missing.push(format!("{API_ROOT}{list_url}")),
+                None => fake.failing.push(format!("{API_ROOT}{list_url}")),
+            }
+            let mut pass = Pass::new(&fake, &fake, &cfg, now());
+            match (pass.prior_fix_running(&marker, HEAD), expected) {
+                (Ok(None), Ok(None)) => {}
+                (Ok(Some(why)), Ok(Some(want))) => assert!(why.contains(want), "{case}: {why}"),
+                (Err(error), Err(want)) => {
+                    assert!(format!("{error:#}").contains(want), "{case}: {error:#}")
+                }
+                (got, _) => panic!("{case}: {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn red_checks_decide_unlisted_prs_before_the_walk() {
+        // Hits the search returns from repositories the pass does not follow,
+        // in our own space or not, which it must not name.
+        const UNFOLLOWED: [&str; 2] = ["elsewhere/not-followed", "cgwalters-forge/private"];
+        let mut fake = github();
+        fake.page(
+            &format!("repos/{REPO}/pulls?state=open&per_page=100"),
+            None,
+            None,
+            json!([
+                {"number": 473, "user": {"login": BOT}},
+                {"number": 477, "user": {"login": BOT}},
+            ]),
+        );
+        let mut cfg = config();
+        let pending =
+            |started| json!({"status":"IN_PROGRESS", "conclusion":null, "startedAt":started});
+        let failed = json!({"status":"COMPLETED", "conclusion":"FAILURE"});
+        let item = |repo, number| json!({"repository_url":format!("{API_ROOT}repos/{repo}"), "pull_request":{}, "number":number});
+        for (status, items) in [
+            (
+                "failure",
+                vec![
+                    item(REPO, 471),
+                    item(REPO, 472),
+                    item(REPO, 473),
+                    item(REPO, 478),
+                    item(REPO, 479),
+                    item(UNFOLLOWED[0], 1),
+                    item(UNFOLLOWED[1], 2),
+                ],
+            ),
+            (
+                "pending",
+                vec![
+                    item(REPO, 471),
+                    item(REPO, 474),
+                    item(REPO, 475),
+                    item(REPO, 476),
+                    item(REPO, 477),
+                ],
+            ),
+        ] {
+            fake.page(
+                &priority_turn::search_path(&cfg, &format!("status:{status}")),
+                None,
+                None,
+                json!({"items":items,"total_count":items.len(),"incomplete_results":false}),
+            );
+        }
+        for (number, check, marker, author) in [
+            (471, failed.clone(), Value::Null, BOT),
+            (472, failed.clone(), json!({"sha":HEAD,"rounds":1}), BOT),
+            (
+                473,
+                pending("2026-10-11T19:59:59Z"),
+                json!({"sha":"other-head","rounds":1,"run":8}),
+                BOT,
+            ),
+            (474, pending("2026-10-11T19:59:59Z"), Value::Null, BOT),
+            (475, pending("2026-10-11T20:00:00Z"), Value::Null, BOT),
+            (476, failed.clone(), Value::Null, "other-author"),
+            // A dispatch without a run id, whose fix pushed this head.
+            (
+                477,
+                pending("2026-10-11T19:59:59Z"),
+                json!({"sha":"other-head","rounds":1,"at":"2026-10-12T01:00:00Z"}),
+                BOT,
+            ),
+            (
+                478,
+                failed.clone(),
+                json!({"sha":HEAD,"rounds":1,"stopped":true}),
+                BOT,
+            ),
+            (
+                479,
+                failed,
+                json!({"sha":HEAD,"rounds":1,"stopped":true}),
+                BOT,
+            ),
+        ] {
+            let mut comments = if marker.is_null() {
+                vec![]
+            } else {
+                vec![json!({"id":10,"user":{"login":BOT},"body":marker_body(&marker, "a round")})]
+            };
+            if number == 479 {
+                let claim = json!({"from":"10"});
+                comments.push(json!({"id":11,"user":{"login":BOT},
+                    "body":format!("<!-- {CLAIM}: {claim} -->")}));
+            }
+            fake.page(
+                &format!("repos/{REPO}/issues/{number}/comments?per_page=100"),
+                None,
+                None,
+                json!(comments),
+            );
+            fake.pulls.insert(
+                number,
+                pull(
+                    "pull-470",
+                    json!({"number":number, "author":user(author), "contexts":{"ci":check}}),
+                ),
+            );
+        }
+        fake.page(
+            &format!("repos/{}/actions/runs/8", cfg.dispatch_repo),
+            None,
+            None,
+            json!({"status":"in_progress"}),
+        );
+
+        let list = [REPO];
+        let off = configured_pass(&fake, &cfg, State::default(), &[], &list);
+        assert!(!off.steps.iter().any(|s| s.action == "fix"));
+        assert!(
+            !fake
+                .sent
+                .borrow()
+                .iter()
+                .any(|(url, _)| url.contains("/search/issues"))
+        );
+
+        cfg.policy.red_checks = Some(RedChecks::default());
+        let outcome = configured_pass(&fake, &cfg, State::default(), &[], &list);
+        assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
+        for (number, action) in [
+            (471, "fix:"),
+            (474, "pending for over 6h"),
+            (478, "rounds start again"),
+        ] {
+            assert!(
+                outcome
+                    .lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{REPO}#{number} ")) && l.contains(action)),
+                "{:?}",
+                outcome.lines
+            );
+        }
+        for (pr, reason) in [
+            (format!("{REPO}#472"), "round marker"),
+            (format!("{REPO}#473"), "still in flight"),
+            (format!("{REPO}#475"), "no current failed or overdue"),
+            (format!("{REPO}#476"), "fresh PR author"),
+            (format!("{REPO}#479"), "existing round claim"),
+            (
+                format!("{REPO}#477"),
+                "unnamed fix run may still be in flight",
+            ),
+        ] {
+            assert!(
+                outcome
+                    .lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{pr} red-check skip:")) && l.contains(reason)),
+                "{:?}",
+                outcome.lines
+            );
+        }
+        // So is a followed repository outside our own space.
+        let wide = [REPO.to_owned(), UNFOLLOWED[0].to_owned()];
+        let mut pass = Pass::new(&fake, &fake, &cfg, now());
+        let mut other = Outcome::default();
+        pass.priority_turn(
+            PriorityTurn::RedCheck,
+            &wide.iter().collect(),
+            &BTreeSet::new(),
+            &mut other,
+        );
+        assert_eq!(other.errors, 0, "{:?}", other.lines);
+        for repo in UNFOLLOWED {
+            for lines in [&outcome.lines, &other.lines] {
+                assert!(!lines.iter().any(|l| l.contains(repo)), "{lines:?}");
+            }
+            assert!(
+                !fake
+                    .sent
+                    .borrow()
+                    .iter()
+                    .any(|(url, _)| url.contains(&format!("repos/{repo}/")))
+            );
+        }
+        for (number, why) in [
+            (473, "a recorded fix run is still in flight"),
+            (477, "an unnamed fix run may still be in flight"),
+        ] {
+            assert!(
+                outcome
+                    .lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{REPO}#{number} "))
+                        && l.contains(&format!("wait: {why}"))),
+                "{:?}",
+                outcome.lines
+            );
+        }
+        assert_eq!(outcome.decided.len(), 5);
+        for number in [473, 477] {
+            assert!(
+                outcome
+                    .steps
+                    .iter()
+                    .any(|s| s.number == number && s.action == "wait" && !s.ran)
+            );
+        }
+
+        // Tight shares let the red turn visit only a prefix, but the prefix
+        // changes with the clock and the ordinary walk keeps its own share.
+        let repo = REPO.to_owned();
+        let follow = [&repo].into_iter().collect();
+        let mut starts = BTreeSet::new();
+        for slot in (0..32).map(|turn| turn * 9) {
+            let mut pass = Pass {
+                remaining: 68,
+                ..Pass::new(
+                    &fake,
+                    &fake,
+                    &cfg,
+                    OffsetDateTime::UNIX_EPOCH
+                        + time::Duration::minutes(slot * crate::pass::authored::SLOT_MINUTES),
+                )
+            };
+            let mut outcome = Outcome::default();
+            pass.priority_turn(
+                PriorityTurn::RedCheck,
+                &follow,
+                &BTreeSet::new(),
+                &mut outcome,
+            );
+            let first_line = outcome.lines.iter().find(|l| l.starts_with(REPO)).unwrap();
+            starts.insert(first_line.split_whitespace().next().unwrap().to_owned());
+            assert!(
+                outcome
+                    .lines
+                    .iter()
+                    .any(|l| l.ends_with("request share spent"))
+            );
+            assert!(pass.cut.is_none());
+            assert!(pass.remaining >= PULL_SHARE_MARGIN);
+        }
+        assert_eq!(starts.len(), 9, "{starts:?}");
+
+        // A long history that crosses the local floor during the initial
+        // read posts nothing and leaves the walk its share. One that fits the
+        // initial read but crosses the floor during claim read-back finishes
+        // the round, having posted a claim.
+        fake.page(
+            &priority_turn::search_path(&cfg, "status:failure"),
+            None,
+            None,
+            json!({"items":[item(REPO, 471)],"total_count":1,"incomplete_results":false}),
+        );
+        fake.page(
+            &priority_turn::search_path(&cfg, "status:pending"),
+            None,
+            None,
+            json!({"items":[],"total_count":0,"incomplete_results":false}),
+        );
+        let path = format!("{API_ROOT}repos/{REPO}/issues/471/comments?per_page=100");
+        let share = 2 * (PULL_SHARE_MARGIN + 2);
+        for (pages, dispatched) in [(share / 2, 0), (PULL_SHARE_MARGIN / 2 + 1, 1)] {
+            for page in 1..=pages {
+                let url = if page == 1 {
+                    path.clone()
+                } else {
+                    format!("{path}&page={page}")
+                };
+                let next = (page < pages).then(|| format!("{path}&page={}", page + 1));
+                fake.rest.insert(url, (None, None, next, json!([])));
+            }
+            let dispatcher = Fake::default();
+            let mut pass = Pass {
+                remaining: share,
+                apply: applying(&dispatcher),
+                followed: [REPO.to_ascii_lowercase()].into_iter().collect(),
+                ..Pass::new(&fake, &fake, &cfg, now())
+            };
+            let mut outcome = Outcome::default();
+            pass.priority_turn(
+                PriorityTurn::RedCheck,
+                &follow,
+                &BTreeSet::new(),
+                &mut outcome,
+            );
+            assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
+            assert_eq!(pass.dispatched, dispatched, "{:?}", outcome.lines);
+            assert!(pass.cut.is_none());
+            if dispatched == 0 {
+                assert_eq!(pass.remaining, share / 2);
+                assert!(
+                    outcome
+                        .lines
+                        .iter()
+                        .any(|l| l.starts_with(&format!("{REPO}#471 red-check skip:"))
+                            && l.contains("request floor")),
+                    "{:?}",
+                    outcome.lines
+                );
+            } else {
+                assert!(pass.remaining < share / 2);
+            }
+        }
+    }
+
+    #[test]
     fn action_first_approved_handoff_preserves_review_slots() {
         for receipt in [CLAIM, MARKER, "listed"] {
             for apply in [false, true] {
@@ -25672,7 +30045,13 @@ mod tests {
         let repo = REPO.to_owned();
         let follow = [&repo].into_iter().collect();
         let mut outcome = Outcome::default();
-        pass.action_first(&follow, &State::default(), &BTreeSet::new(), &mut outcome);
+        pass.action_first(
+            &follow,
+            &State::default(),
+            None,
+            &BTreeSet::new(),
+            &mut outcome,
+        );
         assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
         assert!(outcome.steps.iter().any(|s| s.number == 470));
         assert!(!outcome.steps.iter().any(|s| s.number == 471));
@@ -25757,6 +30136,256 @@ mod tests {
     }
 
     #[test]
+    fn review_turn_prioritizes_only_actionable_change_requests() {
+        let early = ["cgwalters-forge/a0", "cgwalters-forge/a1"];
+        let followed = [early[0].into(), early[1].into(), REPO.into()];
+        let change = |head| review("CHANGES_REQUESTED", user("cgwalters"), head, "fix this");
+        let approval = later(review("APPROVED", user("cgwalters"), HEAD, "fixed"));
+        let changed = |reviews| json!({"reviews": {"nodes": reviews, "pageInfo": {"hasPreviousPage": false}}});
+        let item = |repo, number| json!({"repository_url":format!("{API_ROOT}repos/{repo}"), "pull_request":{}, "number":number, "user":{"login":BOT}});
+        for (case, skip) in [
+            ("off", ""),
+            ("fresh", ""),
+            ("combined", ""),
+            ("operator before job", ""),
+            ("unproven job approval", ""),
+            ("job fresh", ""),
+            ("job unproven", "not an eligible verdict"),
+            ("stale", "no fresh formal"),
+            ("superseded", "no fresh formal"),
+            ("held", "PR is held"),
+            ("in flight", "still in flight"),
+            ("exhausted", "fix rounds exhausted"),
+            ("head changed", "head or base changed"),
+            ("verdict changed", "no fresh formal"),
+            ("dispatch capped", "dispatch capped"),
+            ("false positives", "request share spent"),
+        ] {
+            let mut fake = github();
+            let mut cfg = config();
+            if case != "off" {
+                let pr: PrOptions = serde_json::from_value(json!({"reviewTurn": {}})).unwrap();
+                pr.apply(&mut cfg.policy);
+            }
+            let combined = case == "combined";
+            cfg.policy.action_first = combined;
+            let mut items = vec![item(REPO, 470), item("elsewhere/unfollowed", 470)];
+            for (index, repo) in early.into_iter().enumerate() {
+                let mut open = Vec::new();
+                for n in 1..=if combined { 1 } else { 49 } {
+                    let number = 100 + index as u64 * 100 + n;
+                    let mut idle = pull("pull-470", json!({"number": number}));
+                    idle["baseRepository"]["nameWithOwner"] = json!(repo);
+                    idle["reviews"]["nodes"] = json!([]);
+                    idle["comments"]["nodes"] = json!([]);
+                    idle["comments"]["pageInfo"]["hasPreviousPage"] = json!(false);
+                    fake.pulls.insert(number, idle);
+                    open.push(json!({"number": number, "user": {"login": BOT}}));
+                    if case == "false positives" {
+                        items.push(item(repo, number));
+                    }
+                }
+                for (path, body) in [
+                    ("pulls?state=open&per_page=100", json!(open)),
+                    ("events?per_page=100", json!([])),
+                    ("rules/branches/main", fixture("rules")),
+                    ("branches/main", json!({"name":"main","protected":false})),
+                ] {
+                    fake.page(&format!("repos/{repo}/{path}"), None, None, body);
+                }
+            }
+            let fields = match case {
+                "stale" => changed(vec![change("older")]),
+                "superseded" => changed(vec![change(HEAD), later(change("older"))]),
+                "job fresh" | "job unproven" => {
+                    changed(vec![review("CHANGES_REQUESTED", job(), HEAD, "fix this")])
+                }
+                "operator before job" => changed(vec![
+                    change(HEAD),
+                    later(review("CHANGES_REQUESTED", job(), HEAD, "fix this too")),
+                ]),
+                "unproven job approval" => changed(vec![
+                    change(HEAD),
+                    later(review("APPROVED", job(), HEAD, "no provenance")),
+                ]),
+                "false positives" => changed(vec![]),
+                _ => changed(vec![change(HEAD)]),
+            };
+            if case == "job unproven" {
+                fake.page(
+                    &format!("repos/{REPO}/actions/runs/{REVIEW_RUN}"),
+                    None,
+                    None,
+                    job_run(&json!("older")),
+                );
+            }
+            let mut candidate = pull("pull-470", fields);
+            if case == "held" {
+                candidate["labels"]["nodes"] = json!([{"name": HOLD_LABEL}]);
+            }
+            fake.late_pull_fields = match case {
+                "head changed" => {
+                    let mut fields = changed(vec![change("newer")]);
+                    fields["headRefOid"] = json!("newer");
+                    Some(fields)
+                }
+                "verdict changed" => Some(changed(vec![change(HEAD), approval.clone()])),
+                _ => None,
+            };
+            fake.pulls.insert(470, candidate);
+            if combined {
+                let mut approved = pull("pull-470", changed(vec![approval.clone()]));
+                approved["number"] = json!(471);
+                approved["id"] = json!("pull-471");
+                let mut stale = pull("pull-470", changed(vec![change("older")]));
+                stale["number"] = json!(472);
+                stale["id"] = json!("pull-472");
+                fake.pulls.insert(471, approved);
+                fake.pulls.insert(472, stale);
+                items.push(item(REPO, 472));
+                fake.page(
+                    &action_first::approved_path(&cfg), None, None,
+                    json!({"items": [item(REPO, 471)], "total_count": 1, "incomplete_results": false}),
+                );
+                fake.page(
+                    &format!("repos/{REPO}/pulls?state=open&per_page=100"),
+                    None,
+                    None,
+                    json!([470, 471, 472].map(|n| json!({"number":n,"user":{"login":BOT}}))),
+                );
+                for n in [471, 472] {
+                    fake.page(
+                        &format!("repos/{REPO}/issues/{n}/comments?per_page=100"),
+                        None,
+                        None,
+                        json!([]),
+                    );
+                }
+            }
+            let marker = match case {
+                "in flight" => Some(json!({"sha":"older","rounds":1,"run":8})),
+                "exhausted" => Some(json!({"sha":"older","rounds":cfg.policy.fix_rounds()})),
+                _ => None,
+            };
+            fake.page(
+                &format!("repos/{REPO}/issues/470/comments?per_page=100"),
+                None,
+                None,
+                json!(marker.into_iter().map(|marker| json!({"id":10,"user":{"login":BOT},"body":marker_body(&marker, "a round")})).collect::<Vec<_>>()),
+            );
+            fake.page(
+                &format!("repos/{}/actions/runs/8", cfg.dispatch_repo),
+                None,
+                None,
+                json!({"status":"in_progress"}),
+            );
+            let search = priority_turn::search_path(&cfg, "review:changes_requested");
+            fake.page(
+                &search,
+                None,
+                None,
+                json!({"items":items,"total_count":items.len(),"incomplete_results":false}),
+            );
+
+            let dispatcher = Fake::default();
+            let dispatching = ActionShare::new(&dispatcher, usize::MAX);
+            let shared = ActionShare::new(&fake, if combined { 160 } else { 82 });
+            let caps = caps::Caps::new(caps::Limits {
+                dispatch: (case == "dispatch capped").then_some(0),
+                ..caps::Limits::default()
+            });
+            let outcome = run_capped_after_direction(
+                &shared,
+                &shared,
+                &cfg,
+                State {
+                    share_cursor: Some(early[0].into()),
+                    ..State::default()
+                },
+                (&[], &followed),
+                applying(&dispatching),
+                Some(&caps),
+                now(),
+                None,
+                true,
+            )
+            .unwrap();
+            assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            let first = &outcome.steps[0];
+            if combined {
+                assert_eq!(
+                    (first.number, first.action, first.ran),
+                    (471, "merge", true),
+                    "{:?}",
+                    outcome.lines
+                );
+                let fix = &outcome.steps[1];
+                assert_eq!(
+                    (fix.number, fix.action, fix.ran),
+                    (470, "fix", true),
+                    "{:?}",
+                    outcome.lines
+                );
+                assert_eq!(outcome.dispatched, 1, "{:?}", outcome.lines);
+                assert!(
+                    outcome
+                        .lines
+                        .iter()
+                        .any(|l| l.contains("#472 review-turn skip:")),
+                    "{:?}",
+                    outcome.lines
+                );
+                assert!(
+                    outcome
+                        .steps
+                        .iter()
+                        .any(|step| step.number == 472 && step.action != "fix"),
+                    "{:?}",
+                    outcome.lines
+                );
+            } else if matches!(
+                case,
+                "fresh" | "job fresh" | "operator before job" | "unproven job approval"
+            ) {
+                assert_eq!(
+                    (first.repository.as_str(), first.number, first.action),
+                    (REPO, 470, "fix")
+                );
+                assert!(first.ran, "{:?}", outcome.lines);
+                assert_eq!(outcome.dispatched, 1);
+                assert_eq!(outcome.steps.iter().filter(|s| s.number == 470).count(), 1);
+            } else {
+                assert_eq!(first.repository, early[0], "{case}: {:?}", outcome.lines);
+                assert_eq!(outcome.dispatched, 0, "{case}: {:?}", outcome.lines);
+                assert!(
+                    fake.writes.borrow().is_empty(),
+                    "{case}: {:?}",
+                    fake.writes.borrow()
+                );
+                assert!(!outcome.decided.contains(&(REPO.into(), 470)));
+                if !skip.is_empty() {
+                    assert!(
+                        outcome
+                            .lines
+                            .iter()
+                            .any(|l| l.contains("review-turn skip:") && l.contains(skip)),
+                        "{case}: {:?}",
+                        outcome.lines
+                    );
+                }
+            }
+            assert_eq!(
+                fake.sent
+                    .borrow()
+                    .iter()
+                    .filter(|(url, _)| url.ends_with(&search))
+                    .count(),
+                usize::from(case != "off")
+            );
+        }
+    }
+
+    #[test]
     fn action_first_discovery_keeps_a_decision_margin_and_resumes() {
         let fake = github();
         let cfg = config();
@@ -25782,6 +30411,7 @@ mod tests {
                     action_first_cursor: cursor.clone(),
                     ..State::default()
                 },
+                None,
                 &BTreeSet::new(),
                 &mut outcome,
             );
@@ -25845,7 +30475,7 @@ mod tests {
             });
             let mut outcome = Outcome::default();
             let (next, _, positions) =
-                pass.action_first(&follow, &state, &BTreeSet::new(), &mut outcome);
+                pass.action_first(&follow, &state, None, &BTreeSet::new(), &mut outcome);
             assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
             let screens = shared.screens.borrow();
             assert_eq!(*screens, repos[(round % 2) * 8..(round % 2 + 1) * 8]);
@@ -25926,7 +30556,7 @@ mod tests {
             });
             let mut outcome = Outcome::default();
             let (next, _, positions) =
-                pass.action_first(&follow, &state, &BTreeSet::new(), &mut outcome);
+                pass.action_first(&follow, &state, None, &BTreeSet::new(), &mut outcome);
             assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
             assert_eq!(shared.screens.borrow().len(), 2);
             if pass.merged > 0 {
@@ -25964,8 +30594,13 @@ mod tests {
             git_ref: None,
         });
         let mut outcome = Outcome::default();
-        let (next, _, _) =
-            pass.action_first(&follow, &State::default(), &BTreeSet::new(), &mut outcome);
+        let (next, _, _) = pass.action_first(
+            &follow,
+            &State::default(),
+            None,
+            &BTreeSet::new(),
+            &mut outcome,
+        );
         assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
         assert_eq!(pass.merged, 1, "{:?}", outcome.lines);
         assert_eq!(shared.screens.borrow().len(), 4);
@@ -26015,7 +30650,7 @@ mod tests {
             });
             let mut outcome = Outcome::default();
             let (next, _, positions) =
-                pass.action_first(&follow, &state, &BTreeSet::new(), &mut outcome);
+                pass.action_first(&follow, &state, None, &BTreeSet::new(), &mut outcome);
             assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
             screened.extend(shared.screens.borrow().iter().cloned());
             if pass.merged > 0 {
@@ -26128,6 +30763,54 @@ mod tests {
         assert!(read(REPO) && read(OTHER) && walked(&whole));
         assert!(!whole.lines.iter().any(|l| l.starts_with("pull requests: ")));
         assert_eq!(whole.state.share_cursor, None);
+    }
+
+    /// `publicState` keeps no cursor naming a pull request, so the walk's
+    /// start repository rotates its open pull requests each time it starts
+    /// again: a share that has room for one pull request a pass still
+    /// reaches each in turn, where a fixed order would decide only the first.
+    #[test]
+    fn public_state_rotates_the_start_repository_past_a_repeated_cut() {
+        let mut fake = github();
+        fake.page(
+            &format!("repos/{REPO}/pulls?state=open&per_page=100"),
+            Some("\"p1\""),
+            None,
+            json!([{"number": 470, "user": {"login": BOT}}, {"number": 469, "user": {"login": BOT}}]),
+        );
+        fake.page(
+            &format!("repos/{REPO}/issues/469/comments?per_page=100"),
+            None,
+            None,
+            json!([]),
+        );
+        fake.pulls.insert(
+            469,
+            pull("pull-470", json!({"id": "pull-469", "number": 469})),
+        );
+        let follow = [REPO.to_owned()];
+        let decided = |turn: u64| {
+            let shared = Shared::new(&fake, 2);
+            let position = crate::pass::public_state::Position { turn };
+            let state = crate::pass::public_state::state(position, &follow);
+            let outcome = run(&shared, &fake, &config(), state, &[], &follow, None, now()).unwrap();
+            assert_eq!(outcome.errors, 0, "{:?}", outcome.lines);
+            let rotated = format!(
+                "pull requests: publicState starts at {REPO}, its open pull requests rotated by {turn}"
+            );
+            assert!(outcome.lines.contains(&rotated), "{:?}", outcome.lines);
+            [469, 470]
+                .into_iter()
+                .filter(|n| {
+                    let prefix = format!("{REPO}#{n} ");
+                    outcome.lines.iter().any(|l| l.starts_with(&prefix))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (0..4).map(decided).collect::<Vec<_>>(),
+            [[469], [470], [469], [470]]
+        );
     }
 
     /// A repository the share leaves unwalked still has its review runs
@@ -26249,8 +30932,10 @@ mod tests {
             evicted: 0,
             remaining: POLL_REQUEST_LIMIT,
             cut: None,
+            rotation: None,
             apply: None,
             dispatched: 0,
+            stalled_heads_reported: 0,
             merged: 0,
             preview_merges: 0,
             queues: BTreeMap::new(),
@@ -26272,6 +30957,7 @@ mod tests {
             review_unread: None,
             deferred: Vec::new(),
             deferring: None,
+            turn_floor: None,
             planned: 0,
             folds: Vec::new(),
             report_pulls: BTreeMap::new(),

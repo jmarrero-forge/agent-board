@@ -13,24 +13,36 @@
 //! it only reads and prints each write as `would: ...`, line for line as
 //! train.cjs printed it but for the release and wrappers steps it checks
 //! more, so the two can be diffed on the same state.
-use crate::github::{API_ROOT, Client, is_github_login};
+use crate::github::{API_ROOT, Client, Transport, is_github_login};
 use crate::poll::{Rest, check_keys, validate_repository, validate_workflow};
 use crate::supervise::encode;
 use crate::supervise::health::base64_decode;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// Requests a pass may make, however the API answers.
+mod followed_pins;
+
+/// Requests a pass may make, however the API answers, unless `requestLimit`
+/// says otherwise.
 pub const REQUEST_LIMIT: u32 = 200;
+/// The largest `requestLimit`: discovery grows with the owner's
+/// repositories, but a misconfigured limit must not spend the rate limit.
+pub const MAX_REQUEST_LIMIT: u32 = 2000;
 /// Maximum page size; inventory listings continue to an empty/short page.
 pub const PAGE_SIZE: u64 = 100;
+/// Bound the number of repositories in a single head query.
+const HEAD_BATCH_SIZE: usize = 25;
 pub const CACHE_SCHEMA: &str = "agent-board.release-train-cache.v1";
 /// Release notes carried into a pin bump's description, in characters.
 const NOTES_LIMIT: usize = 30_000;
+/// Holds quoted in a stall comment, in bytes, below GitHub's 65,536-character
+/// comment limit; the pass output lists them all.
+const HOLDS_LIMIT: usize = 60_000;
 const SECURE_HOST_PIN: &str = "secure-host/Containerfile.pin";
 const SECURE_HOST_IMAGE: &str = "ghcr.io/cgwalters-forge/secure-host";
 // Repeated reference strings could otherwise multiply full YAML parses during
@@ -39,6 +51,12 @@ const MAX_WORKFLOW_REFERENCES: usize = 128;
 /// A caller reference at this branch of the wrappers follows them on purpose:
 /// it is never edited, and discovery checks once what the branch serves.
 const FOLLOWED_BRANCH: &str = "main";
+/// How many of the newest commits changing Cargo.toml to search for the one
+/// that raised the workspace to the train's version, when another PR
+/// superseded the train's bump.
+const SUPERSEDING_COMMITS: u64 = 10;
+/// The most `unreachedWorkflows` entries: a short list a person can review.
+const MAX_UNREACHED_WORKFLOWS: usize = 32;
 
 fn image_pin(version: &str, digest: &str) -> Result<String> {
     if !digest.strip_prefix("sha256:").is_some_and(|s| {
@@ -262,7 +280,12 @@ fn caller_workflow(text: &str) -> Result<serde_yaml_ng::Value> {
     Ok(value)
 }
 
-fn set_caller_pins(value: &mut serde_yaml_ng::Value, wrappers: &Target, to: &str) {
+fn set_caller_pins(
+    value: &mut serde_yaml_ng::Value,
+    wrappers: &Target,
+    from: &BTreeSet<&str>,
+    to: &str,
+) {
     if let Some(jobs) = value
         .get_mut("jobs")
         .and_then(serde_yaml_ng::Value::as_mapping_mut)
@@ -271,7 +294,7 @@ fn set_caller_pins(value: &mut serde_yaml_ng::Value, wrappers: &Target, to: &str
             if let Some(uses) = job.get_mut("uses")
                 && let Some(reference) = uses.as_str()
                 && let Some((target, pin)) = reference.split_once('@')
-                && pin != FOLLOWED_BRANCH
+                && from.contains(pin)
                 && wrappers
                     .files
                     .iter()
@@ -288,6 +311,7 @@ fn repin_caller(
     wrappers: &Target,
     project: &str,
     to: &Pin,
+    mut moves_forward: impl FnMut(&str, &str) -> Result<bool>,
 ) -> Result<Vec<(String, String)>> {
     ensure!(full_sha(&to.pin), "wrappers merge is not a full commit SHA");
     let mut out = vec![];
@@ -297,27 +321,37 @@ fn repin_caller(
             !pins.is_empty(),
             "{path} no longer pins a configured wrapper"
         );
+        let mut from = BTreeSet::new();
+        for &(start, len, _) in &pins {
+            let pin = &text[start..start + len];
+            if moves_forward(path, pin)? {
+                from.insert(pin);
+            }
+        }
+        if from.is_empty() {
+            continue;
+        }
         let expected = if workflow_file(path) {
             ensure!(
                 pins.len() <= MAX_WORKFLOW_REFERENCES,
                 "{path}: workflow reference edit budget exhausted"
             );
             let mut value = caller_workflow(text)?;
-            set_caller_pins(&mut value, wrappers, &to.pin);
+            set_caller_pins(&mut value, wrappers, &from, &to.pin);
             Some(value)
         } else {
             None
         };
         let mut moved = text.clone();
         for (start, len, _) in pins.into_iter().rev() {
-            if moved[start..start + len] == *FOLLOWED_BRANCH {
+            if !from.contains(&text[start..start + len]) {
                 continue;
             }
             let mut candidate = moved.clone();
             candidate.replace_range(start..start + len, &to.pin);
             if let Some(expected) = &expected {
                 let mut value = caller_workflow(&candidate)?;
-                set_caller_pins(&mut value, wrappers, &to.pin);
+                set_caller_pins(&mut value, wrappers, &from, &to.pin);
                 if value != *expected {
                     continue;
                 }
@@ -368,6 +402,9 @@ const KEYS: &[&str] = &[
     "wrappers",
     "callers",
     "secureHost",
+    "requestLimit",
+    "unreachedWorkflows",
+    "followReleasePins",
 ];
 
 /// A problem with what is to be edited rather than with the API: retrying
@@ -407,11 +444,13 @@ fn status(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<Http>().map(|e| e.status)
 }
 
-/// The REST API, by path such as `/repos/O/R/issues`. A status outside 2xx
-/// is an [`Http`] error; anything else that fails (the network, the token)
-/// is another error.
+/// GitHub API reads and writes. REST paths such as `/repos/O/R/issues` return
+/// [`Http`] for unsuccessful HTTP statuses.
 pub trait Api {
     fn request(&self, method: &str, path: &str, body: &Value) -> Result<Value>;
+
+    /// Read GraphQL data, rejecting any partial response.
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value>;
 
     fn cache_context(&self) -> Option<String> {
         None
@@ -432,6 +471,10 @@ pub trait Api {
 }
 
 impl Api for Client {
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        Transport::graphql(self, query, variables)
+    }
+
     fn cache_context(&self) -> Option<String> {
         Rest::cache_context(self)
     }
@@ -510,6 +553,14 @@ pub struct Config {
     pub callers: Vec<Target>,
     /// Off unless configured: publish the image pin before its consumers.
     pub secure_host: Option<Target>,
+    /// Requests a pass may make, [`REQUEST_LIMIT`] unless configured.
+    pub request_limit: u32,
+    /// Off unless configured: files in the wrappers' `.github/workflows`
+    /// that no caller runs, directly or nested, left out when comparing
+    /// those workflows at two commits, so CI edits do not hold the train.
+    pub unreached_workflows: BTreeSet<String>,
+    /// Compare reached release pins instead of workflow trees for `@main` only.
+    pub follow_release_pins: bool,
 }
 
 fn text(value: &Value, key: &str, what: &str) -> Result<String> {
@@ -530,6 +581,40 @@ fn validate_path(path: &str) -> Result<()> {
         "invalid file {path:?}: expected a path such as .github/workflows/review.yml"
     );
     Ok(())
+}
+
+/// `unreachedWorkflows`: plain file names, none a configured wrapper, which
+/// callers do run.
+fn unreached_workflows(value: &Value, wrappers: &Target) -> Result<BTreeSet<String>> {
+    let Some(names) = value.get("unreachedWorkflows") else {
+        return Ok(BTreeSet::new());
+    };
+    let names = names
+        .as_array()
+        .filter(|n| n.len() <= MAX_UNREACHED_WORKFLOWS)
+        .with_context(|| {
+            format!(
+                "unreachedWorkflows must be a list of at most {MAX_UNREACHED_WORKFLOWS} file names"
+            )
+        })?;
+    let mut out = BTreeSet::new();
+    for name in names {
+        let name = name
+            .as_str()
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('/'))
+            .with_context(|| {
+                format!(
+                    "invalid unreachedWorkflows entry {name}: expected a file name such as ci.yml"
+                )
+            })?;
+        let path = format!(".github/workflows/{name}");
+        ensure!(
+            !wrappers.files.contains(&path),
+            "unreachedWorkflows lists {name}, but callers run {path}"
+        );
+        out.insert(name.to_owned());
+    }
+    Ok(out)
 }
 
 fn target(value: &Value, what: &str, keys: &[&str]) -> Result<Target> {
@@ -619,6 +704,24 @@ impl Config {
             .flatten()
             .map(|c| target(c, "caller", files))
             .collect::<Result<_>>()?;
+        let request_limit = value
+            .get("requestLimit")
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (1..=MAX_REQUEST_LIMIT).contains(n))
+                    .with_context(|| {
+                        format!("requestLimit must be a count from 1 to {MAX_REQUEST_LIMIT}")
+                    })
+            })
+            .transpose()?
+            .unwrap_or(REQUEST_LIMIT);
+        let unreached_workflows = unreached_workflows(value, &wrappers)?;
+        let follow_release_pins = value
+            .get("followReleasePins")
+            .map(|v| v.as_bool().context("followReleasePins must be a boolean"))
+            .transpose()?
+            .unwrap_or(false);
         Ok(Self {
             bot,
             release,
@@ -630,6 +733,9 @@ impl Config {
             wrappers,
             callers,
             secure_host,
+            request_limit,
+            unreached_workflows,
+            follow_release_pins,
         })
     }
 
@@ -748,9 +854,20 @@ pub struct Facts {
     pub secure_host: Option<Pull>,
     /// Each caller's repository and PR.
     pub callers: Vec<(String, Option<Pull>)>,
-    /// Why callers following the wrappers' `FOLLOWED_BRANCH` may not run
-    /// the merged wrappers bump, if they may not.
-    pub followers: Option<String>,
+    /// Why callers following the wrappers' `FOLLOWED_BRANCH`, or pinned to
+    /// a commit the train cannot move, may not run the merged wrappers bump.
+    pub holds: Vec<String>,
+}
+
+/// What a caller's commit pin of the wrappers is to the wrappers merge.
+#[derive(Clone, Debug)]
+enum CallerPin {
+    /// An ancestor, which the train moves to the merge.
+    Behind,
+    /// A descendant whose workflows match the merge's.
+    Current,
+    /// Neither, which the train leaves alone and which holds done, and why.
+    Held(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -868,13 +985,43 @@ pub fn next(f: &Facts) -> Step {
         .iter()
         .all(|(_, pr)| pr.as_ref().is_some_and(Pull::merged))
     {
-        // Pinned callers never wait on followers, but done claims them too.
-        if let Some(why) = &f.followers {
-            return Step::Stall(why.clone());
+        // Pinned callers never wait on holds, but done claims them too.
+        if !f.holds.is_empty() {
+            return Step::Stall(joined_holds(&f.holds));
         }
         return Step::Done;
     }
     Step::Wait("the review.yml pin bumps".into())
+}
+
+/// The holds the public tracking issue may show: `held` pins in public
+/// callers are named, the others only counted, which the pass output lists.
+/// The count comes first, so `joined_holds` cannot cut it.
+fn issue_holds(followed: Option<String>, held: &BTreeMap<String, bool>) -> Vec<String> {
+    let private = held.values().filter(|public| !**public).count();
+    let count = (private > 0).then(|| {
+        format!("held pins in callers that are not public: {private}, listed in the pass output")
+    });
+    let public = held
+        .iter()
+        .filter(|(_, public)| **public)
+        .map(|(hold, _)| hold.clone());
+    count.into_iter().chain(followed).chain(public).collect()
+}
+
+/// `holds` joined within `HOLDS_LIMIT`, counting those left out.
+fn joined_holds(holds: &[String]) -> String {
+    let mut text = String::new();
+    for (i, hold) in holds.iter().enumerate() {
+        let separator = if i == 0 { "" } else { "; " };
+        if text.len() + separator.len() + hold.len() > HOLDS_LIMIT {
+            let left = holds.len() - i;
+            return format!("{text}{separator}{left} more holds, listed in the pass output");
+        }
+        text.push_str(separator);
+        text.push_str(hold);
+    }
+    text
 }
 
 /// The start of each line in `toml`'s `[workspace.package]` table, the
@@ -946,6 +1093,23 @@ pub fn bump_cargo(toml: &str, lock: &str, from: &str, to: &str) -> Result<(Strin
         Some(raised) if lock_raised != lock => Ok((raised, lock_raised)),
         _ => stall(format!("no workspace version {from} to raise")),
     }
+}
+
+/// The names of the path packages (no `source`) in Cargo.lock at `version`.
+fn path_packages<'l>(lock: &'l str, version: &str) -> BTreeSet<&'l str> {
+    let field = |block: &'l str, key: &str| {
+        block.lines().find_map(|l| {
+            l.strip_prefix(key)?
+                .strip_prefix(" = \"")?
+                .strip_suffix('"')
+        })
+    };
+    lock.split("\n\n")
+        .filter(|block| block.starts_with("[[package]]"))
+        .filter(|block| field(block, "source").is_none())
+        .filter(|block| field(block, "version") == Some(version))
+        .filter_map(|block| field(block, "name"))
+        .collect()
 }
 
 /// After `s`, which starts with `TARGET/.github/workflows/` of length
@@ -1308,9 +1472,28 @@ struct Pass<'a> {
     used_reads: BTreeSet<String>,
     read_bytes: usize,
     callers: Vec<Target>,
+    /// The default-branch commit at which discovery listed each caller's files.
+    listed: BTreeMap<String, String>,
+    /// Ancestry results for the caller pins against this pass's wrappers merge.
+    pin_states: BTreeMap<String, CallerPin>,
+    /// Why caller pins the train leaves alone may not run the bump, each
+    /// with whether its caller is public and so may be named on the issue.
+    held: BTreeMap<String, bool>,
+    /// The inventory's repositories that say they are public.
+    public: BTreeSet<String>,
+    /// The commit at which discovery judged each repository the train does
+    /// not track with a fork: callers without one found current, callers
+    /// that only follow the wrappers and repositories with no caller, including
+    /// those found empty (no head).
+    forkless: BTreeMap<String, Option<String>>,
     /// Once checked, why callers at `FOLLOWED_BRANCH` may not run the merged
     /// wrappers bump, if they may not.
     followed: Option<Option<String>>,
+    /// The immutable snapshot and entry points for the opt-in comparison.
+    followed_head: Option<String>,
+    followed_roots: BTreeSet<String>,
+    /// While discovering callers, the step it is at, for a budget error.
+    discovering: Option<String>,
 }
 
 /// One pass: prints its decisions to `out`, a line each, and with `apply`
@@ -1342,7 +1525,7 @@ pub fn pass_with_cache(
     out: &mut dyn Write,
     cache: &mut crate::prune::Cache,
 ) -> Result<()> {
-    crate::pass::cache::bound(&mut cache.0).warn();
+    crate::pass::cache::bound(&mut cache.0, crate::pass::cache::LEGACY_MAX_BYTES).warn();
     let result = Pass {
         api,
         config,
@@ -1354,10 +1537,18 @@ pub fn pass_with_cache(
         used_reads: BTreeSet::new(),
         read_bytes: 0,
         callers: vec![],
+        listed: BTreeMap::new(),
+        pin_states: BTreeMap::new(),
+        held: BTreeMap::new(),
+        public: BTreeSet::new(),
+        forkless: BTreeMap::new(),
         followed: None,
+        followed_head: None,
+        followed_roots: BTreeSet::new(),
+        discovering: None,
     }
     .run();
-    crate::pass::cache::bound(&mut cache.0).warn();
+    crate::pass::cache::bound(&mut cache.0, crate::pass::cache::LEGACY_MAX_BYTES).warn();
     result
 }
 
@@ -1377,19 +1568,15 @@ impl Pass<'_> {
                 .map(|e| e["body"].clone())
                 .context("missing memoized discovery read");
         }
+        self.spend()?;
         let previous = context
             .and_then(|_| self.reads.0.get(&key))
             .filter(|e| crate::pass::cache::intact(e));
-        ensure!(
-            self.requests < REQUEST_LIMIT,
-            "request budget exhausted during discovery"
-        );
-        self.requests += 1;
         let entry = self.api.discovery_get(path, previous)?;
         let body = entry["body"].clone();
         self.read_bytes += entry.to_string().len();
         ensure!(
-            self.read_bytes <= crate::pass::cache::MAX_BYTES,
+            self.read_bytes <= crate::pass::cache::LEGACY_MAX_BYTES,
             "discovery response byte budget exhausted"
         );
         self.reads
@@ -1436,23 +1623,22 @@ impl Pass<'_> {
             "release train requires the configured bot identity"
         );
         let owner = owner(&c.wrappers.repository);
-        let owner_info = self.get(&format!("/users/{owner}"))?;
-        let inventory = match owner_info["type"].as_str() {
-            Some("Organization") => {
-                format!("/orgs/{owner}/repos?type=all&sort=full_name&direction=asc")
-            }
-            Some("User") if owner.eq_ignore_ascii_case(&c.bot) => {
-                "/user/repos?affiliation=owner&visibility=all&sort=full_name&direction=asc".into()
-            }
-            _ => anyhow::bail!(
-                "cannot read a complete repository inventory for {owner} with this identity"
-            ),
-        };
-        let repos = self.inventory(&inventory)?;
-        let owner_metadata = if owner_info["type"] == "Organization" {
-            self.get(&format!("/orgs/{owner}"))?
+        // Only the authenticated user and organizations have a supported
+        // private-inclusive inventory. The organization endpoint proves the
+        // owner type itself, without a separate /users/{owner} lookup.
+        let bot_owned = owner.eq_ignore_ascii_case(&c.bot);
+        let inventory = if bot_owned {
+            "/user/repos?affiliation=owner&visibility=all&sort=full_name&direction=asc".into()
         } else {
+            format!("/orgs/{owner}/repos?type=all&sort=full_name&direction=asc")
+        };
+        let repos = self.inventory(&inventory).with_context(|| {
+            format!("cannot read a complete repository inventory for {owner} with this identity")
+        })?;
+        let owner_metadata = if bot_owned {
             self.get("/user")?
+        } else {
+            self.get(&format!("/orgs/{owner}"))?
         };
         complete_inventory(&owner_metadata, &repos, owner)?;
         let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1471,7 +1657,7 @@ impl Pass<'_> {
                 .or_default()
                 .extend(caller.files.iter().cloned());
         }
-        let mut heads = BTreeMap::new();
+        let mut active = Vec::new();
         for repo in repos {
             let name = string(&repo, "/full_name")?;
             ensure!(
@@ -1484,55 +1670,52 @@ impl Pass<'_> {
             let fork = repo["fork"]
                 .as_bool()
                 .context("inventory missing fork flag")?;
+            // Only an explicit `false` makes it public: anything else stays unnamed.
+            if repo["private"].as_bool() == Some(false) {
+                self.public.insert(name.clone());
+            }
             if archived || fork {
                 continue;
             }
-            let base = string(&repo, "/default_branch")?;
-            let head = match self.get(&format!("/repos/{name}/commits/{}", encode(&base))) {
-                Err(e) if status(&e) == Some(409) && repo["size"] == 0 => continue,
-                head => head?,
+            active.push(name);
+        }
+        self.discovering = Some("default-branch heads".into());
+        let mut heads = BTreeMap::new();
+        let snapshot = self.heads(&active)?;
+        for (name, sha) in active.into_iter().zip(snapshot) {
+            let Some(sha) = sha else {
+                self.forkless.insert(name, None);
+                continue;
             };
-            let sha = string(&head, "/sha")?;
-            ensure!(full_sha(&sha), "invalid default-branch head for {name}");
-            heads.insert(name.clone(), sha.clone());
-            let tree = self.cached(&format!("/repos/{name}/git/trees/{sha}?recursive=1"))?;
-            ensure!(
-                tree["truncated"] == false,
-                "incomplete discovery: truncated tree for {name}"
-            );
-            for entry in list(&tree["tree"])? {
-                let path = string(entry, "/path")?;
-                if !workflow_file(&path) {
-                    continue;
-                }
-                ensure!(
-                    entry["type"] == "blob" && entry["mode"] == "100644",
-                    "unsupported workflow file {name}:{path}"
-                );
-                let content = self.discovery_contents(&name, &sha, &path)?;
-                if !caller_pins(&content, &c.wrappers, false)?.is_empty() {
-                    files.entry(name.clone()).or_default().insert(path);
-                }
+            self.discovering = Some(name.clone());
+            let found = self.wrapper_workflows(&name, &sha)?;
+            if !found.is_empty() {
+                files.entry(name.clone()).or_default().extend(found);
             }
+            heads.insert(name, sha);
         }
         // A repository whose references all follow the wrappers needs no
-        // edit, and so no fork.
+        // edit or PR lookup. For pinned callers, keep tracking existing PRs
+        // where there is a fork, but only require a fork to move stale pins.
         let mut pinned = BTreeMap::new();
         for (repo, paths) in files {
             if paths.is_empty() {
                 continue;
             }
+            self.discovering = Some(repo.clone());
             let sha = match heads.get(&repo) {
                 Some(sha) => sha.clone(),
                 None => {
-                    let base = self.default_branch(&repo)?;
-                    string(
-                        &self.get(&format!("/repos/{repo}/commits/{}", encode(&base)))?,
-                        "/sha",
-                    )?
+                    // Do not adopt a first push from a configured-file read:
+                    // discovery skipped the tree and would miss other callers.
+                    ensure!(
+                        self.forkless.get(&repo) != Some(&None),
+                        "{repo} was empty at discovery and has configured caller files; the next pass retries"
+                    );
+                    self.head(&repo)?
                 }
             };
-            let mut edits = false;
+            let mut has_pin = false;
             for path in &paths {
                 let content = self.discovery_contents(&repo, &sha, path)?;
                 let pins = caller_pins(&content, &c.wrappers, !workflow_file(path))?;
@@ -1546,19 +1729,29 @@ impl Pass<'_> {
                     .collect();
                 for (wrapper, pin) in records {
                     if pin == FOLLOWED_BRANCH {
-                        self.follow(merge)?;
+                        self.follow(merge, &wrapper)?;
                     } else {
-                        edits = true;
+                        has_pin = true;
                     }
                     self.log(&format!("caller {repo} {path} {wrapper} {pin}"))?;
                 }
             }
-            if edits {
-                pinned.insert(repo, paths);
+            if has_pin {
+                pinned.insert(repo, (sha, paths));
+            } else {
+                self.forkless.insert(repo, Some(sha));
+            }
+        }
+        // A repository with no caller at discovery may add a stale pin
+        // before done, so done checks its head too (`revalidate_forkless`).
+        for (repo, sha) in heads {
+            if !pinned.contains_key(&repo) {
+                self.forkless.entry(repo).or_insert(Some(sha));
             }
         }
         // Include private and renamed bot forks; the short name conveys no
         // parent identity. Never create a missing fork on the operator's behalf.
+        self.discovering = Some("the bot's forks".into());
         let forks = if pinned.is_empty() {
             vec![]
         } else {
@@ -1586,7 +1779,9 @@ impl Pass<'_> {
             }
         }
         let mut callers = vec![];
-        for (repo, paths) in pinned {
+        for (repo, (sha, paths)) in pinned {
+            self.discovering = Some(repo.clone());
+            let files: Vec<_> = paths.into_iter().collect();
             let fork = if let Some(fork) = overrides.get(&repo) {
                 ensure!(
                     self::owner(fork).eq_ignore_ascii_case(&c.bot),
@@ -1601,6 +1796,13 @@ impl Pass<'_> {
                 fork.clone()
             } else {
                 let candidates = by_parent.get(&repo).cloned().unwrap_or_default();
+                // Without a fork the repository is dropped, so judge the
+                // commit whose files discovery listed; the pass checks its
+                // head once more before it writes (`revalidate_forkless`).
+                if candidates.is_empty() && self.caller_is_current(&repo, &sha, &files, merge)? {
+                    self.forkless.insert(repo, Some(sha));
+                    continue;
+                }
                 ensure!(
                     candidates.len() == 1,
                     "{repo}: missing or ambiguous bot fork ({} candidates); configure a verified callers fork override",
@@ -1608,13 +1810,40 @@ impl Pass<'_> {
                 );
                 candidates.into_iter().next().context("missing bot fork")?
             };
+            self.listed.insert(repo.clone(), sha);
             callers.push(Target {
                 repository: repo,
                 fork,
-                files: paths.into_iter().collect(),
+                files,
             });
         }
         Ok(callers)
+    }
+
+    /// The workflow files in `repo`'s tree at commit `sha` that reference a
+    /// configured wrapper.
+    fn wrapper_workflows(&mut self, repo: &str, sha: &str) -> Result<BTreeSet<String>> {
+        let tree = self.cached(&format!("/repos/{repo}/git/trees/{sha}?recursive=1"))?;
+        ensure!(
+            tree["truncated"] == false,
+            "incomplete discovery: truncated tree for {repo}"
+        );
+        let mut files = BTreeSet::new();
+        for entry in list(&tree["tree"])? {
+            let path = string(entry, "/path")?;
+            if !workflow_file(&path) {
+                continue;
+            }
+            ensure!(
+                entry["type"] == "blob" && entry["mode"] == "100644",
+                "unsupported workflow file {repo}:{path}"
+            );
+            let content = self.discovery_contents(repo, sha, &path)?;
+            if !caller_pins(&content, &self.config.wrappers, false)?.is_empty() {
+                files.insert(path);
+            }
+        }
+        Ok(files)
     }
 
     /// Checks, once a pass, what callers at the wrappers' `FOLLOWED_BRANCH`
@@ -1623,8 +1852,12 @@ impl Pass<'_> {
     /// in its place; otherwise the train stalls, as no caller edit can fix
     /// it. Ancestry would not show a later revert, so the branch head's
     /// workflows, all a caller or nested reusable workflow can run from
-    /// it, must be the bump's; otherwise the train cannot close.
-    fn follow(&mut self, merge: &str) -> Result<()> {
+    /// it, must be the bump's by default. With `followReleasePins`, collect
+    /// entry points for a separate comparison after reading all the callers.
+    fn follow(&mut self, merge: &str, wrapper: &str) -> Result<()> {
+        if self.config.follow_release_pins {
+            self.followed_roots.insert(wrapper.to_owned());
+        }
         if self.followed.is_some() {
             return Ok(());
         }
@@ -1644,28 +1877,81 @@ impl Pass<'_> {
                 "callers follow {repo}@{FOLLOWED_BRANCH}, but GitHub runs its tag {FOLLOWED_BRANCH} in place of the branch; delete the tag"
             ));
         }
+        let head = self.followed_branch_head(&repo)?;
+        self.log(&format!("wrappers {repo}@{FOLLOWED_BRANCH} {head}"))?;
+        if self.config.follow_release_pins {
+            self.followed_head = Some(head);
+            self.followed = Some(None);
+        } else {
+            let changed = head != merge && !self.same_workflows(&repo, &head, merge)?;
+            self.followed = Some(changed.then(|| format!(
+                "callers follow {repo}@{FOLLOWED_BRANCH}, whose workflows at {head} differ from the wrappers' pin bump {merge}; if they still run this release, close this issue instead"
+            )));
+        }
+        Ok(())
+    }
+
+    fn followed_branch_head(&mut self, repo: &str) -> Result<String> {
         let head = string(
             &self.get(&format!("/repos/{repo}/git/ref/heads/{FOLLOWED_BRANCH}"))?,
             "/object/sha",
         )?;
         ensure!(full_sha(&head), "invalid {FOLLOWED_BRANCH} head for {repo}");
-        self.log(&format!("wrappers {repo}@{FOLLOWED_BRANCH} {head}"))?;
-        let changed =
-            head != merge && self.workflows(&repo, &head)? != self.workflows(&repo, merge)?;
-        self.followed = Some(changed.then(|| format!(
-            "callers follow {repo}@{FOLLOWED_BRANCH}, whose workflows at {head} differ from the wrappers' pin bump {merge}; if they still run this release, close this issue instead"
-        )));
-        Ok(())
+        Ok(head)
     }
 
-    /// The tree of `repo`'s `.github/workflows` at commit `at`.
-    fn workflows(&mut self, repo: &str, at: &str) -> Result<String> {
-        let listing = self.get(&format!("/repos/{repo}/contents/.github?ref={at}"))?;
-        let dir = list(&listing)?
+    /// The tree of `repo`'s `.github/workflows` at commit `at`, or `None` if
+    /// GitHub confirms there is none, which differs from any tree.
+    fn workflows(&mut self, repo: &str, at: &str) -> Result<Option<String>> {
+        let listing = match self.get(&format!("/repos/{repo}/contents/.github?ref={at}")) {
+            Err(e) if status(&e) == Some(404) => return Ok(None),
+            listing => listing?,
+        };
+        list(&listing)?
             .iter()
             .find(|e| e["name"] == "workflows" && e["type"] == "dir")
-            .with_context(|| format!("{repo} has no .github/workflows at {at}"))?;
-        string(dir, "/sha")
+            .map(|dir| string(dir, "/sha"))
+            .transpose()
+    }
+
+    /// Whether `repo` has the same `.github/workflows` tree at `a` and `b`,
+    /// or, with `unreachedWorkflows`, the same entries outside them.
+    fn same_workflows(&mut self, repo: &str, a: &str, b: &str) -> Result<bool> {
+        let Some(a) = self.workflows(repo, a)? else {
+            return Ok(false);
+        };
+        let Some(b) = self.workflows(repo, b)? else {
+            return Ok(false);
+        };
+        if a == b {
+            return Ok(true);
+        }
+        if self.config.unreached_workflows.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.reached_entries(repo, &a)? == self.reached_entries(repo, &b)?)
+    }
+
+    /// The entries of `repo`'s workflows tree `tree` (name, mode, type and
+    /// object, so a mode change or a subdirectory's edit counts), but for
+    /// files in `unreachedWorkflows`.
+    fn reached_entries(&mut self, repo: &str, tree: &str) -> Result<BTreeSet<[String; 4]>> {
+        ensure!(full_sha(tree), "invalid workflows tree {tree:?} for {repo}");
+        let listing = self.cached(&format!("/repos/{repo}/git/trees/{tree}"))?;
+        ensure!(
+            listing["truncated"] == false,
+            "truncated workflows tree {tree} for {repo}"
+        );
+        let mut entries = BTreeSet::new();
+        for entry in list(&listing["tree"])? {
+            let path = string(entry, "/path")?;
+            let kind = string(entry, "/type")?;
+            if kind == "blob" && self.config.unreached_workflows.contains(&path) {
+                continue;
+            }
+            entries.insert([path, string(entry, "/mode")?, kind, string(entry, "/sha")?]);
+        }
+        Ok(entries)
     }
 
     fn discovery_contents(&mut self, repo: &str, sha: &str, path: &str) -> Result<String> {
@@ -1680,10 +1966,25 @@ impl Pass<'_> {
         decode(&file["content"])
     }
 
-    fn request(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
-        // Bounds a pass however the API answers.
-        ensure!(self.requests < REQUEST_LIMIT, "request budget exhausted");
+    /// Counts a request against the pass's limit, which bounds it however the
+    /// API answers. Running out during discovery names the repository it
+    /// reached, so an operator can tell how far a larger limit must go.
+    fn spend(&mut self) -> Result<()> {
+        let limit = self.config.request_limit;
+        if self.requests >= limit {
+            let at = self
+                .discovering
+                .as_ref()
+                .map(|at| format!(" during discovery at {at}; raise requestLimit"))
+                .unwrap_or_default();
+            anyhow::bail!("request budget of {limit} exhausted{at}");
+        }
         self.requests += 1;
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        self.spend()?;
         self.api.request(method, path, body)
     }
 
@@ -1887,6 +2188,179 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// Whether to move a pin, which `file` has, to the wrappers merge: only
+    /// if the merge is a strict descendant of it. A pin that is not, and is
+    /// not the merge, is never moved, and holds done (as callers that follow
+    /// `FOLLOWED_BRANCH` do) unless it descends from the merge with the same
+    /// workflows: a later commit may have reverted the bump. Holding only
+    /// done keeps one such pin from blocking the other callers' bumps.
+    fn caller_pin_moves_forward(
+        &mut self,
+        merge: &str,
+        caller: &str,
+        path: &str,
+        pin: &str,
+    ) -> Result<bool> {
+        if pin == FOLLOWED_BRANCH || pin == merge {
+            return Ok(false);
+        }
+        let state = match self.pin_states.get(pin) {
+            Some(state) => state.clone(),
+            None => {
+                let state = self.compare_caller_pin(merge, pin)?;
+                self.pin_states.insert(pin.to_owned(), state.clone());
+                state
+            }
+        };
+        Ok(match state {
+            CallerPin::Behind => true,
+            CallerPin::Current => false,
+            CallerPin::Held(why) => {
+                let repo = &self.config.wrappers.repository;
+                let public = self.public.contains(caller);
+                self.held.insert(format!(
+                    "{caller}:{path} pins {repo}@{pin}, which {why}; the train left it alone, so if it still runs this release, close this issue instead"
+                ), public);
+                false
+            }
+        })
+    }
+
+    fn compare_caller_pin(&mut self, merge: &str, pin: &str) -> Result<CallerPin> {
+        let repo = self.config.wrappers.repository.clone();
+        let comparison =
+            match self.get(&format!("/repos/{repo}/compare/{merge}...{pin}?per_page=1")) {
+                // GitHub answered that it cannot compare them: retrying will not help.
+                Err(e) if matches!(status(&e), Some(404 | 422)) => {
+                    return Ok(CallerPin::Held(format!(
+                        "GitHub cannot compare with wrappers merge {merge}"
+                    )));
+                }
+                comparison => comparison.with_context(|| {
+                    format!("compare {repo} caller pin {pin} with wrappers merge {merge}")
+                })?,
+            };
+        Ok(match comparison["status"].as_str() {
+            Some("behind") => CallerPin::Behind,
+            Some("ahead") => {
+                if self.same_workflows(&repo, pin, merge)? {
+                    CallerPin::Current
+                } else {
+                    CallerPin::Held(format!(
+                        "descends from wrappers merge {merge} but whose workflows differ from it"
+                    ))
+                }
+            }
+            Some("diverged") => CallerPin::Held(format!("diverges from wrappers merge {merge}")),
+            _ => anyhow::bail!(
+                "unexpected comparison of {repo} caller pin {pin} with wrappers merge {merge}"
+            ),
+        })
+    }
+
+    /// A single caller's head, read immediately before inspecting its files.
+    fn head(&mut self, repo: &str) -> Result<String> {
+        self.heads(&[repo.to_owned()])?
+            .pop()
+            .flatten()
+            .with_context(|| format!("missing default-branch head for {repo}"))
+    }
+
+    /// Each of `repos`' current default-branch heads, read in bounded
+    /// GraphQL batches of one request each. Only a confirmed empty repository
+    /// may have no head, and only inventory discovery may skip it.
+    fn heads(&mut self, repos: &[String]) -> Result<Vec<Option<String>>> {
+        let mut heads = Vec::with_capacity(repos.len());
+        for batch in repos.chunks(HEAD_BATCH_SIZE) {
+            let mut query = String::from("query ReleaseTrainHeads(");
+            let mut fields = String::new();
+            let mut variables = serde_json::Map::new();
+            for (i, repo) in batch.iter().enumerate() {
+                let (owner, name) = repo.split_once('/').context("expected owner/repository")?;
+                write!(query, "$owner{i}:String!,$name{i}:String!,")?;
+                write!(
+                    fields,
+                    "repo{i}:repository(owner:$owner{i},name:$name{i}){{nameWithOwner isEmpty defaultBranchRef{{target{{oid}}}}}} "
+                )?;
+                variables.insert(format!("owner{i}"), json!(owner));
+                variables.insert(format!("name{i}"), json!(name));
+            }
+            write!(query, "){{{fields}}}")?;
+            self.spend()?;
+            let data = self
+                .api
+                .graphql(&query, Value::Object(variables))
+                .context("read default-branch heads")?;
+            for (i, repo) in batch.iter().enumerate() {
+                let current = &data[format!("repo{i}")];
+                ensure!(
+                    current["nameWithOwner"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(repo)),
+                    "missing or mismatched repository when reading {repo}'s head"
+                );
+                if current["isEmpty"] == true
+                    && current.get("defaultBranchRef") == Some(&Value::Null)
+                {
+                    heads.push(None);
+                    continue;
+                }
+                ensure!(
+                    current["isEmpty"] == false,
+                    "invalid empty state for {repo}"
+                );
+                let oid = string(current, "/defaultBranchRef/target/oid")
+                    .with_context(|| format!("read current default-branch head for {repo}"))?;
+                ensure!(full_sha(&oid), "invalid default-branch head for {repo}");
+                heads.push(Some(oid));
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Fails if a repository the train does not track with a fork, judged
+    /// at the commit discovery read or found empty, has a new default-branch
+    /// head: it may pin an older release or add a caller, and the next pass
+    /// judges it again. Read after the other reads and before closing or
+    /// stalling on held pins; a move after its batch is not seen.
+    fn revalidate_forkless(&mut self) -> Result<()> {
+        let (repos, discovered): (Vec<_>, Vec<_>) = self.forkless.clone().into_iter().unzip();
+        for ((repo, sha), current) in repos.iter().zip(discovered).zip(self.heads(&repos)?) {
+            ensure!(
+                current == sha,
+                "{repo}'s default branch moved since discovery; the next pass retries"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `files` at `repo`'s commit `sha` have no pin to move; pins
+    /// that hold done count as current here.
+    fn caller_is_current(
+        &mut self,
+        repo: &str,
+        sha: &str,
+        files: &[String],
+        merge: &str,
+    ) -> Result<bool> {
+        let mut current = true;
+        for path in files {
+            let content = self.discovery_contents(repo, sha, path)?;
+            let pins = caller_pins(&content, &self.config.wrappers, !workflow_file(path))?;
+            ensure!(
+                !pins.is_empty(),
+                "{repo}:{path} no longer pins a configured wrapper"
+            );
+            for (at, len, wrapper) in pins {
+                match &content[at..at + len] {
+                    FOLLOWED_BRANCH => self.follow(merge, &wrapper)?,
+                    pin => current &= !self.caller_pin_moves_forward(merge, repo, path, pin)?,
+                }
+            }
+        }
+        Ok(current)
+    }
+
     /// The workspace version in `repo`'s Cargo.toml at `at`.
     fn workspace(&mut self, repo: &str, at: &str) -> Result<Option<String>> {
         let toml = self.get(&format!(
@@ -1894,6 +2368,87 @@ impl Pass<'_> {
             encode(at)
         ))?;
         Ok(workspace_version(&decode(&toml["content"])?).map(str::to_owned))
+    }
+
+    /// The PR that merged the version bump to `version` into the release
+    /// repository's default branch, if its head carries `version` in
+    /// Cargo.toml and Cargo.lock: another PR may carry the bump, closing the
+    /// train's own (tracker#1726). Stalls unless the commit that raised it
+    /// is the merge of exactly one PR into that branch, as nothing else
+    /// went through its review.
+    fn superseding(&mut self, version: &str) -> Result<Option<Pull>> {
+        let repo = &self.config.release.repository;
+        let base = self.default_branch(repo)?;
+        let head = string(
+            &self.get(&format!("/repos/{repo}/commits/{}", encode(&base)))?,
+            "/sha",
+        )?;
+        let paths = ["Cargo.toml".to_owned(), "Cargo.lock".to_owned()];
+        let files = self.contents(repo, &head, &paths)?;
+        if workspace_version(&files[0].1) != Some(version) {
+            return Ok(None);
+        }
+        let path = format!(
+            "/repos/{repo}/commits?sha={head}&path=Cargo.toml&per_page={SUPERSEDING_COMMITS}"
+        );
+        let commits = self.get(&path)?;
+        // Each commit's version, read as the previous one's parent.
+        let mut known: Option<(String, Option<String>)> = None;
+        for commit in list(&commits)? {
+            let sha = string(commit, "/sha")?;
+            let at = match known.take() {
+                Some((parent, at)) if parent == sha => at,
+                _ => self.workspace(repo, &sha)?,
+            };
+            if at.as_deref() != Some(version) {
+                return stall(format!(
+                    "{repo}'s {base} is at {version}, but not since {sha} changed Cargo.toml"
+                ));
+            }
+            let parent = string(commit, "/parents/0/sha")?;
+            let before = self.workspace(repo, &parent)?;
+            known = Some((parent.clone(), before.clone()));
+            let Some(before) = before else {
+                return stall(format!("{repo} has no workspace version at {parent}"));
+            };
+            if before == version {
+                continue;
+            }
+            // A path package may keep its own version, as agentic-job's
+            // safe-outputs does, so only one raised with the workspace is sure.
+            let parent_lock = self.contents(repo, &parent, &paths[1..])?;
+            let before_lock = path_packages(&parent_lock[0].1, &before);
+            if before_lock.is_disjoint(&path_packages(&files[1].1, version)) {
+                return stall(format!(
+                    "{repo}'s {base} raised Cargo.toml to {version} in {sha}, but not its path packages in Cargo.lock from {before}"
+                ));
+            }
+            let pulls = self.get(&format!("/repos/{repo}/commits/{sha}/pulls"))?;
+            let merged: Vec<&Value> = list(&pulls)?
+                .iter()
+                .filter(|pr| {
+                    pr["merged_at"].as_str().is_some_and(|m| !m.is_empty())
+                        && pr["merge_commit_sha"].as_str() == Some(sha.as_str())
+                        && pr["base"]["repo"]["full_name"].as_str() == Some(repo.as_str())
+                        && pr["base"]["ref"].as_str() == Some(base.as_str())
+                })
+                .collect();
+            let [pr] = merged[..] else {
+                return stall(format!(
+                    "{sha} raised {repo}'s {base} to {version}, but is not the merge of one PR into it"
+                ));
+            };
+            return Ok(Some(Pull {
+                state: string(pr, "/state")?,
+                merged_at: pr["merged_at"].as_str().map(str::to_owned),
+                html_url: string(pr, "/html_url")?,
+                merge_commit_sha: Some(sha),
+                stray: None,
+            }));
+        }
+        stall(format!(
+            "none of the last {SUPERSEDING_COMMITS} commits changing {repo}'s Cargo.toml raised it to {version}"
+        ))
     }
 
     /// The bot's records on `issue` of dispatching the release workflow for
@@ -1948,7 +2503,7 @@ impl Pass<'_> {
         let q = format!("repo:{repo} is:pr is:merged base:{base} merged:>{published}");
         let path = format!("/search/issues?q={}&per_page={PAGE_SIZE}", encode(&q));
         // Labels decide the bump and the urgency: all of them or none. Every
-        // page counts against REQUEST_LIMIT, which bounds the loop.
+        // page counts against the request limit, which bounds the loop.
         let mut items = vec![];
         for page in 1.. {
             let found = self.get(&if page == 1 {
@@ -2000,7 +2555,7 @@ impl Pass<'_> {
         branch: &str,
         text: &Text,
         paths: &[String],
-        edit: impl FnOnce(&[(String, String)]) -> Result<Vec<(String, String)>>,
+        edit: impl FnOnce(&mut Self, &[(String, String)]) -> Result<Vec<(String, String)>>,
     ) -> Result<Option<String>> {
         let (repo, fork) = (&target.repository, &target.fork);
         let parent = self.get(&format!("/repos/{fork}"))?;
@@ -2010,7 +2565,8 @@ impl Pass<'_> {
         let base = self.default_branch(repo)?;
         let head = self.get(&format!("/repos/{repo}/commits/{}", encode(&base)))?;
         let sha = string(&head, "/sha")?;
-        let changed = edit(&self.contents(repo, &sha, paths)?)?;
+        let files = self.contents(repo, &sha, paths)?;
+        let changed = edit(self, &files)?;
         if changed.is_empty() {
             self.log(&format!("{repo} is already current"))?;
             return Ok(None);
@@ -2233,6 +2789,23 @@ impl Pass<'_> {
             Err(e) if status(&e) == Some(404) => None,
             release => Some(release?),
         };
+        let superseded = facts.release.is_none()
+            && (facts.bump.as_ref()).is_some_and(|b| b.stray.is_none() && b.closed_unmerged());
+        if superseded {
+            match self.superseding(&version) {
+                Ok(Some(pr)) => {
+                    let ours = facts.bump.as_ref().map_or("", |b| b.html_url.as_str());
+                    self.log(&format!(
+                        "the version bump {ours} was closed unmerged, but {} merged v{version}: following it",
+                        pr.html_url
+                    ))?;
+                    facts.bump = Some(pr);
+                }
+                Ok(None) => {}
+                Err(e) if e.is::<Stall>() => return self.halt(&issue, &e),
+                Err(e) => return Err(e),
+            }
+        }
         // Only the train's own dispatch, as recorded on the tracking issue,
         // is this release's run: anyone else's run of the workflow is not.
         let dispatched =
@@ -2275,35 +2848,39 @@ impl Pass<'_> {
                     .context("the wrappers' pin bump has no merge commit")?;
                 ensure!(full_sha(merge), "wrappers merge is not a full commit SHA");
                 self.on_default(&c.wrappers.repository, merge, "the wrappers' pin bump")?;
-                self.callers = self.discover_callers(merge)?;
-                for caller in self.callers.clone() {
+                let start = self.requests;
+                self.discovering = Some("the repository inventory".into());
+                let callers = self.discover_callers(merge);
+                self.discovering = None;
+                self.callers = callers?;
+                self.log(&format!(
+                    "discovery used {} of {} requests",
+                    self.requests - start,
+                    c.request_limit
+                ))?;
+                for i in 0..self.callers.len() {
+                    let mut caller = self.callers[i].clone();
+                    // Read this caller's head after its PR and just before
+                    // its files, not before inspecting other callers.
                     let mut pr = self.pull(&caller, &branch, since)?;
-                    let base = self.default_branch(&caller.repository)?;
-                    let sha = string(
-                        &self.get(&format!(
-                            "/repos/{}/commits/{}",
-                            caller.repository,
-                            encode(&base)
-                        ))?,
-                        "/sha",
-                    )?;
-                    let mut current = true;
-                    for path in &caller.files {
-                        let content = self.discovery_contents(&caller.repository, &sha, path)?;
-                        let pins = caller_pins(&content, &c.wrappers, !workflow_file(path))?;
-                        ensure!(
-                            !pins.is_empty(),
-                            "{}:{path} no longer pins a configured wrapper",
-                            caller.repository
-                        );
-                        for (at, len, _) in pins {
-                            match &content[at..at + len] {
-                                FOLLOWED_BRANCH => self.follow(merge)?,
-                                pin => current &= pin == merge,
-                            }
-                        }
+                    let sha = self.head(&caller.repository)?;
+                    // A newer commit than discovery listed may add a caller
+                    // workflow: list them again, so the bump also moves it.
+                    if self.listed.get(&caller.repository) != Some(&sha) {
+                        let found = self.wrapper_workflows(&caller.repository, &sha)?;
+                        let files: BTreeSet<_> = caller.files.into_iter().chain(found).collect();
+                        caller.files = files.into_iter().collect();
+                        self.callers[i].files = caller.files.clone();
                     }
-                    if current && pr.is_none() {
+                    let current =
+                        self.caller_is_current(&caller.repository, &sha, &caller.files, merge)?;
+                    // A bump closed unmerged halts only a caller that still
+                    // needs it: one already current or held needs no PR of
+                    // its own, and a held one stalls on its hold instead.
+                    let unneeded = pr
+                        .as_ref()
+                        .is_none_or(|pr| pr.stray.is_none() && pr.closed_unmerged());
+                    if current && unneeded {
                         pr = Some(Pull {
                             state: "closed".into(),
                             merged_at: Some("already current".into()),
@@ -2317,7 +2894,17 @@ impl Pass<'_> {
                     }
                     facts.callers.push((caller.repository, pr));
                 }
-                facts.followers = self.followed.clone().flatten();
+                if next(&facts) == Step::Done
+                    && let Some(head) = self.followed_head.clone()
+                {
+                    self.compare_followed_pins(merge, &head)?;
+                }
+                let followed = self.followed.clone().flatten();
+                let all: Vec<_> = followed.iter().chain(self.held.keys()).cloned().collect();
+                for hold in all {
+                    self.log(&format!("hold: {hold}"))?;
+                }
+                facts.holds = issue_holds(followed, &self.held);
             }
             Ok(())
         })();
@@ -2330,6 +2917,18 @@ impl Pass<'_> {
         }
 
         let step = next(&facts);
+        // Only done and the stall on held pins claim the callers without a
+        // fork; the other steps, such as the other callers' bumps, go ahead.
+        let holds = !facts.holds.is_empty() && step == Step::Stall(joined_holds(&facts.holds));
+        if step == Step::Done || holds {
+            self.revalidate_forkless()?;
+            if let Some(head) = self.followed_head.clone() {
+                ensure!(
+                    self.followed_branch_head(&c.wrappers.repository)? == head,
+                    "wrappers' {FOLLOWED_BRANCH} moved since pin comparison; the next pass retries"
+                );
+            }
+        }
         self.log(&format!("{} v{version}: {step}", issue.html_url))?;
         match self.take(&step, &issue, &version, &branch, &facts) {
             Err(e) if e.is::<Stall>() => self.halt(&issue, &e),
@@ -2390,7 +2989,7 @@ impl Pass<'_> {
                     body,
                 };
                 let paths = ["Cargo.toml".to_owned(), "Cargo.lock".to_owned()];
-                let url = self.open(&c.release, branch, &text, &paths, |files| {
+                let url = self.open(&c.release, branch, &text, &paths, |_, files| {
                     let (toml, lock) = bump_cargo(&files[0].1, &files[1].1, &p.current, version)?;
                     Ok(vec![(paths[0].clone(), toml), (paths[1].clone(), lock)])
                 })?;
@@ -2490,7 +3089,7 @@ impl Pass<'_> {
                     &format!("{branch}-secure-host"),
                     &text,
                     &target.files,
-                    |files| repin_image(files, &pin),
+                    |_, files| repin_image(files, &pin),
                 )?;
                 self.comment(
                     issue,
@@ -2545,28 +3144,27 @@ impl Pass<'_> {
                     version: version.into(),
                 };
                 let target = &c.release.repository;
-                let url =
-                    self.open(
-                        &c.wrappers,
-                        branch,
-                        &text,
-                        &c.wrappers.files,
-                        |files| match &host {
-                            Some(merge) => {
-                                let moved = repin_release(files, target, project, &to, false)?;
-                                let moved = repin_host(&moved, merge, version)?;
-                                for ((path, before), (_, after)) in files.iter().zip(&moved) {
-                                    if before == after {
-                                        return stall(format!(
-                                            "{path} has no release or secure-host pin to move"
-                                        ));
-                                    }
+                let url = self.open(
+                    &c.wrappers,
+                    branch,
+                    &text,
+                    &c.wrappers.files,
+                    |_, files| match &host {
+                        Some(merge) => {
+                            let moved = repin_release(files, target, project, &to, false)?;
+                            let moved = repin_host(&moved, merge, version)?;
+                            for ((path, before), (_, after)) in files.iter().zip(&moved) {
+                                if before == after {
+                                    return stall(format!(
+                                        "{path} has no release or secure-host pin to move"
+                                    ));
                                 }
-                                Ok(moved)
                             }
-                            None => repin(files, target, project, &to),
-                        },
-                    )?;
+                            Ok(moved)
+                        }
+                        None => repin(files, target, project, &to),
+                    },
+                )?;
                 let url = url.as_deref().unwrap_or("(dry run)");
                 self.comment(issue, &format!("Opened the wrappers' pin bump: {url}"))
             }
@@ -2599,10 +3197,20 @@ impl Pass<'_> {
                         body: format!("{why}\n\n{}", notes(version, &release, &issue.html_url)),
                         why,
                     };
-                    let url = self.open(&caller, branch, &text, &caller.files, |files| {
-                        repin_caller(files, &c.wrappers, project, &to)
+                    let mut changed = false;
+                    let url = self.open(&caller, branch, &text, &caller.files, |pass, files| {
+                        let edits = repin_caller(files, &c.wrappers, project, &to, |path, pin| {
+                            pass.caller_pin_moves_forward(&to.pin, repo, path, pin)
+                        })?;
+                        changed = !edits.is_empty();
+                        Ok(edits)
                     })?;
-                    urls.push(url.unwrap_or_else(|| format!("(dry run on {repo})")));
+                    if changed {
+                        urls.push(url.unwrap_or_else(|| format!("(dry run on {repo})")));
+                    }
+                }
+                if urls.is_empty() {
+                    return Ok(());
                 }
                 self.comment(
                     issue,
@@ -2613,7 +3221,13 @@ impl Pass<'_> {
             Step::Done => {
                 // The close first: a pass that failed between the two would
                 // otherwise say "Done" again every hour; a closed train is
-                // not followed again, so a failed comment is only lost.
+                // not followed again, so a failed comment is only lost. The
+                // budget for both is reserved, so it cannot fail the comment.
+                ensure!(
+                    self.requests + 2 <= c.request_limit,
+                    "request budget of {} exhausted before closing; raise requestLimit",
+                    c.request_limit
+                );
                 if self.announce(&format!("close {}", issue.html_url))? {
                     let path = format!("/repos/{}/issues/{}", c.tracking, issue.number);
                     let closed = json!({"state": "closed", "state_reason": "completed"});

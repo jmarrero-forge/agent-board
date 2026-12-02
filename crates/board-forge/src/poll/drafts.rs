@@ -14,6 +14,15 @@ pub const RESULT_JOB: &str = "agent-board-review-result-v1";
 pub const MAX_REVIEW_JOBS: usize = 100;
 pub(super) const REVIEW_TASK: &str = "Review the pinned draft head using the base-owned review task and bounds. Never mark ready, promote, merge, enqueue or fix it. Include exactly one agent-board-draft-review JSON fence in the submitted review using agent-board/draft-review/v1 (docs/poll.md): repository, pr, reviewed_head, title, description, semantic_diff, description_assessment, change_category, risk, evidence, reason, and architecture_findings (a list of strings) when the architecture pass ran. Assess semantics and description, not just paths/size; missing or uncertain evidence is deep.";
 
+fn is_result_job(name: &str) -> bool {
+    // GitHub prefixes called jobs with the caller's display name. Match one
+    // level exactly so a similarly named or nested job doesn't count as a writer.
+    name == RESULT_JOB
+        || name
+            .split_once(" / ")
+            .is_some_and(|(caller, job)| !caller.trim().is_empty() && job == RESULT_JOB)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bucket {
@@ -335,9 +344,9 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             cited_run(text(review, "/body")).context("unverified review provenance")?;
         ensure!(base == repo, "foreign review provenance");
         let run = self.get(&format!("repos/{repo}/actions/runs/{id}"))?;
-        if let Some(change) = nodes(pull, "/baseChange/nodes").last() {
+        if let Some(changed) = base_changed(pull) {
             ensure!(
-                timestamp(change["createdAt"].as_str())
+                changed
                     .zip(timestamp(run["run_started_at"].as_str()))
                     .is_some_and(|(changed, started)| started > changed),
                 "base changed since review"
@@ -366,7 +375,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
         );
         let writers: Vec<_> = jobs_read
             .iter()
-            .filter(|j| j["name"] == RESULT_JOB)
+            .filter(|j| j["name"].as_str().is_some_and(is_result_job))
             .collect();
         ensure!(
             writers.len() == 1
@@ -547,6 +556,13 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                 "description or base changed; pending fresh review",
             );
         }
+        if self.config.policy.stack_recovery {
+            let (owner, name) = repo.split_once('/').context("draft repository")?;
+            let current = self.read_pull(owner, name, number)?;
+            if let Some(why) = self.stack_admission(pull, &current) {
+                return Ok(self.person_skip(repo, number, false, &current, &why));
+            }
+        }
         if !is_held(pull) {
             self.reconcile_bucket(repo, number, &raw, &assessment)?;
         }
@@ -574,7 +590,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             approval: None,
         };
         let intake = if intake && text(&published, "/head/sha") == head {
-            self.ordinary_review(repo, pull, comments, marker)?
+            self.ordinary_review(repo, pull, comments, marker, false)?
         } else {
             None
         };

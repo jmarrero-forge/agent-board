@@ -32,6 +32,12 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The key of a fixture response that answers successive reads differently.
+const SEQUENCE: &str = "$sequence";
+
+/// The key of a fixture response whose first read replaces other responses.
+const THEN: &str = "$then";
+
 struct Fake {
     responses: RefCell<serde_json::Map<String, Value>>,
     apply: bool,
@@ -69,6 +75,58 @@ impl Api for Fake {
             "attestation source or workflow mismatch"
         );
         Ok(digest.into())
+    }
+
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        // Match the whole document against the fixture contract, including
+        // variable declarations, alias bindings and the selection set.
+        let variables = variables.as_object().unwrap();
+        let count = variables.len() / 2;
+        assert!((1..=25).contains(&count) && variables.len() == count * 2);
+        let declarations = (0..count)
+            .map(|i| format!("$owner{i}:String!,$name{i}:String!,"))
+            .collect::<String>();
+        let fields = (0..count)
+            .map(|i| {
+                format!("repo{i}:repository(owner:$owner{i},name:$name{i}){{nameWithOwner isEmpty defaultBranchRef{{target{{oid}}}}}} ")
+            })
+            .collect::<String>();
+        assert_eq!(
+            query,
+            format!("query ReleaseTrainHeads({declarations}){{{fields}}}")
+        );
+        if let Some(response) = self.responses.borrow().get("/graphql") {
+            return crate::github::response_data(response.clone());
+        }
+        let mut data = serde_json::Map::new();
+        for i in 0..count {
+            let repo = format!(
+                "{}/{}",
+                variables[&format!("owner{i}")].as_str().unwrap(),
+                variables[&format!("name{i}")].as_str().unwrap()
+            );
+            let metadata = self.request("GET", &format!("/repos/{repo}"), &Value::Null)?;
+            if let Some(empty) = metadata.get("empty") {
+                data.insert(
+                    format!("repo{i}"),
+                    json!({"nameWithOwner": repo,
+                    "isEmpty": empty, "defaultBranchRef": null}),
+                );
+                continue;
+            }
+            let base = string(&metadata, "/default_branch")?;
+            let head = self.request(
+                "GET",
+                &format!("/repos/{repo}/commits/{}", encode(&base)),
+                &Value::Null,
+            )?;
+            data.insert(
+                format!("repo{i}"),
+                json!({"nameWithOwner": repo, "isEmpty": false,
+                "defaultBranchRef": {"target": {"oid": head["sha"]}}}),
+            );
+        }
+        Ok(Value::Object(data))
     }
 
     fn request(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
@@ -132,8 +190,30 @@ impl Api for Fake {
                 "number": 7, "sha": "s", "title": body["title"], "labels": []}),
             );
         }
-        match self.responses.borrow().get(&decoded(path)) {
-            Some(body) if !body.is_null() => Ok(body.clone()),
+        let mut responses = self.responses.borrow_mut();
+        let key = decoded(path);
+        // The first read of a response with `THEN` answers its `body` and
+        // replaces the responses it names, as a commit landing elsewhere would.
+        if let Some(then) = responses.get(&key).and_then(|r| r.get(THEN)).cloned() {
+            let body = responses[&key]["body"].clone();
+            responses.insert(key.clone(), body);
+            for (other, response) in then.as_object().unwrap() {
+                responses.insert(other.clone(), response.clone());
+            }
+        }
+        let body = match responses.get_mut(&key) {
+            // Successive reads take a sequence's responses in turn, the last repeating.
+            Some(Value::Object(o)) if o.contains_key(SEQUENCE) => {
+                let sequence = o[SEQUENCE].as_array_mut().unwrap();
+                match sequence.len() {
+                    1 => sequence.first().cloned(),
+                    _ => Some(sequence.remove(0)),
+                }
+            }
+            body => body.cloned(),
+        };
+        match body {
+            Some(body) if !body.is_null() => Ok(body),
             _ => Err(Http {
                 method: method.into(),
                 path: path.split('?').next().unwrap_or_default().into(),
@@ -434,6 +514,12 @@ fn optional_host_stage_waits_for_review_and_is_off_by_default() {
 
 /// The pass's lines, then its writes; or its error.
 fn replay(fixture: &Value, apply: bool) -> Result<String, String> {
+    let (text, result) = replay_all(fixture, apply);
+    result.map(|()| text)
+}
+
+/// The pass's lines, then its writes, and its error, if any.
+fn replay_all(fixture: &Value, apply: bool) -> (String, Result<(), String>) {
     let config = Config::from_json(&fixture["config"]).unwrap();
     let now = parse_time(fixture["now"].as_str().unwrap()).unwrap();
     let fake = Fake {
@@ -451,7 +537,7 @@ fn replay(fixture: &Value, apply: bool) -> Result<String, String> {
         text.push_str(write);
         text.push('\n');
     }
-    result.map(|()| text).map_err(|e| format!("{e:#}"))
+    (text, result.map_err(|e| format!("{e:#}")))
 }
 
 #[test]
@@ -729,6 +815,86 @@ fn the_release_is_dispatched_once_for_the_version_on_main() {
         "POST /repos/cgwalters-forge/agentic-job/actions/workflows/release.yml/dispatches";
     let mut side = fixture("wrappers-887")["responses"][bump].clone();
     side[0]["base"]["ref"] = json!("side");
+    // tracker#1726: the train's bump closed, as another PR merged the same
+    // bump in `raise`, followed by an unrelated change to Cargo.toml.
+    let mut closed = fixture("wrappers-887")["responses"][bump].clone();
+    closed[0]["merged_at"] = Value::Null;
+    let (raise, before, later) = ("e".repeat(40), "b".repeat(40), "c".repeat(40));
+    let other = "https://github.com/cgwalters-forge/agentic-job/pull/4341";
+    let repo = "/repos/cgwalters-forge/agentic-job";
+    // safe-outputs keeps its own version, as in agentic-job.
+    let lock = |version: &str| {
+        let lock = format!(
+            "version = 4\n\n[[package]]\nname = \"agentic-job\"\nversion = \"{version}\"\n\n[[package]]\nname = \"anyhow\"\nversion = \"0.6.3\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"safe-outputs\"\nversion = \"0.6.3\"\n"
+        );
+        json!({"encoding": "base64", "content": base64(&lock)})
+    };
+    let toml = |version: &str| {
+        let toml = format!("[workspace.package]\nversion = \"{version}\"\n");
+        json!({"encoding": "base64", "content": base64(&toml)})
+    };
+    let merge = json!([{"state": "closed", "merged_at": "2026-10-23T10:00:00Z", "html_url": other,
+        "merge_commit_sha": raise, "base": {"ref": "main", "repo": {"full_name": "cgwalters-forge/agentic-job"}}}]);
+    let superseding = |lock_version: &str, pulls: Value| -> Vec<(String, Value)> {
+        vec![
+            (bump.into(), closed.clone()),
+            (
+                format!("{repo}/contents/Cargo.lock?ref={head}"),
+                lock(lock_version),
+            ),
+            (
+                format!("{repo}/commits?sha={head}&path=Cargo.toml&per_page=10"),
+                json!([{"sha": later, "parents": [{"sha": raise}]},
+                    {"sha": raise, "parents": [{"sha": before}]}]),
+            ),
+            (
+                format!("{repo}/contents/Cargo.toml?ref={later}"),
+                toml("0.6.4"),
+            ),
+            (
+                format!("{repo}/contents/Cargo.toml?ref={raise}"),
+                toml("0.6.4"),
+            ),
+            (
+                format!("{repo}/contents/Cargo.toml?ref={before}"),
+                toml("0.6.3"),
+            ),
+            (
+                format!("{repo}/contents/Cargo.lock?ref={before}"),
+                lock("0.6.3"),
+            ),
+            (format!("{repo}/commits/{raise}/pulls"), pulls),
+            (
+                format!("{repo}/compare/main...{raise}"),
+                json!({"status": "behind"}),
+            ),
+        ]
+    };
+    let superseded = |workspace: &str, edits: &[(String, Value)]| {
+        let edits: Vec<(&str, Value)> =
+            edits.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
+        unreleased(workspace, &edits)
+    };
+    let follows = format!(
+        "the version bump https://github.com/cgwalters-forge/agentic-job/pull/1775 was closed unmerged, but {other} merged v0.6.4: following it"
+    );
+    let mut recorded = superseding("0.6.4", merge.clone());
+    recorded.push((
+        comments.into(),
+        record("cgwalters-bot", "2026-10-23T13:50:00Z"),
+    ));
+    recorded.push((runs("2026-10-23T13:50:00Z"), json!({"workflow_runs": []})));
+    let mut unmerged = merge.clone();
+    unmerged[0]["merged_at"] = Value::Null;
+    let mut elsewhere = merge.clone();
+    elsewhere[0]["base"]["ref"] = json!("side");
+    let mut twice = merge.clone();
+    twice.as_array_mut().unwrap().push(merge[0].clone());
+    let mut reverted = superseding("0.6.4", merge.clone());
+    reverted.push((
+        format!("{repo}/contents/Cargo.toml?ref={later}"),
+        toml("0.6.3"),
+    ));
     // The state, whether to apply, then lines the pass must print.
     for (fixture, apply, expected) in [
         // Recorded first, then dispatched; the record is the pass's own.
@@ -808,6 +974,75 @@ fn the_release_is_dispatched_once_for_the_version_on_main() {
             false,
             vec![step("release")],
         ),
+        // A bump superseded by another PR's is released once, as that PR merged.
+        (
+            superseded("0.6.4", &superseding("0.6.4", merge.clone())),
+            true,
+            vec![
+                follows.clone(),
+                step("release"),
+                format!(
+                    "comment on {issue}: Running release.yml for 0.6.4 at {head}, as the bump merged: {other} {marker}"
+                ),
+                "run release.yml on cgwalters-forge/agentic-job for 0.6.4".into(),
+                "POST /repos/cgwalters-forge/tracker/issues/880/comments".into(),
+                dispatch.into(),
+            ],
+        ),
+        (
+            superseded("0.6.4", &recorded),
+            true,
+            vec![follows.clone(), step("wait (release.yml to start)")],
+        ),
+        // Without main at the version, the closed bump stalls as before.
+        (
+            superseded("0.6.3", &superseding("0.6.3", merge.clone())),
+            false,
+            vec![step("stall (the version bump was closed unmerged)")],
+        ),
+        // Evidence that does not prove the bump merged as one reviewed PR.
+        (
+            superseded("0.6.4", &superseding("0.6.3", merge.clone())),
+            false,
+            vec![halted(&format!(
+                "cgwalters-forge/agentic-job's main raised Cargo.toml to 0.6.4 in {raise}, but not its path packages in Cargo.lock from 0.6.3"
+            ))],
+        ),
+        (
+            superseded("0.6.4", &superseding("0.6.4", json!([]))),
+            false,
+            vec![halted(&format!(
+                "{raise} raised cgwalters-forge/agentic-job's main to 0.6.4, but is not the merge of one PR into it"
+            ))],
+        ),
+        (
+            superseded("0.6.4", &reverted),
+            false,
+            vec![halted(&format!(
+                "cgwalters-forge/agentic-job's main is at 0.6.4, but not since {later} changed Cargo.toml"
+            ))],
+        ),
+        (
+            superseded("0.6.4", &superseding("0.6.4", twice)),
+            false,
+            vec![halted(&format!(
+                "{raise} raised cgwalters-forge/agentic-job's main to 0.6.4, but is not the merge of one PR into it"
+            ))],
+        ),
+        (
+            superseded("0.6.4", &superseding("0.6.4", unmerged)),
+            false,
+            vec![halted(&format!(
+                "{raise} raised cgwalters-forge/agentic-job's main to 0.6.4, but is not the merge of one PR into it"
+            ))],
+        ),
+        (
+            superseded("0.6.4", &superseding("0.6.4", elsewhere)),
+            false,
+            vec![halted(&format!(
+                "{raise} raised cgwalters-forge/agentic-job's main to 0.6.4, but is not the merge of one PR into it"
+            ))],
+        ),
         // A bump merged past the default branch is not released.
         (
             unreleased("0.6.4", &[(bump, side)]),
@@ -857,6 +1092,36 @@ fn config_refuses_what_it_cannot_use() {
     let mut omitted = valid();
     omitted.as_object_mut().unwrap().remove("callers");
     assert!(Config::from_json(&omitted).unwrap().callers.is_empty());
+    assert_eq!(
+        Config::from_json(&omitted).unwrap().request_limit,
+        REQUEST_LIMIT
+    );
+    let mut raised = valid();
+    raised["requestLimit"] = json!(MAX_REQUEST_LIMIT);
+    assert_eq!(
+        Config::from_json(&raised).unwrap().request_limit,
+        MAX_REQUEST_LIMIT
+    );
+    assert!(
+        Config::from_json(&omitted)
+            .unwrap()
+            .unreached_workflows
+            .is_empty()
+    );
+    let mut unreached = valid();
+    unreached["wrappers"]["files"] = json!([".github/workflows/review.yml"]);
+    unreached["unreachedWorkflows"] = json!(["ci.yml", "lock.yml", "ci.yml"]);
+    assert_eq!(
+        Config::from_json(&unreached).unwrap().unreached_workflows,
+        BTreeSet::from(["ci.yml".to_owned(), "lock.yml".to_owned()])
+    );
+    // Callers run every configured wrapper.
+    unreached["unreachedWorkflows"] = json!(["review.yml"]);
+    let error = Config::from_json(&unreached).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("but callers run .github/workflows/review.yml"),
+        "{error:#}"
+    );
     // A pointer into the configuration, its value, then the error.
     for (pointer, value, expected) in [
         (
@@ -877,6 +1142,45 @@ fn config_refuses_what_it_cannot_use() {
         ("/labels/stalled", json!(""), "labels needs stalled"),
         ("/labels/extra", json!("x"), "unknown labels key extra"),
         ("/intervalHours", json!(-1), "intervalHours"),
+        ("/requestLimit", json!(0), "requestLimit must be"),
+        (
+            "/requestLimit",
+            json!(MAX_REQUEST_LIMIT + 1),
+            "requestLimit must be",
+        ),
+        ("/requestLimit", json!(u64::MAX), "requestLimit must be"),
+        ("/requestLimit", json!("400"), "requestLimit must be"),
+        ("/requestLimit", Value::Null, "requestLimit must be"),
+        (
+            "/unreachedWorkflows",
+            json!("ci.yml"),
+            "unreachedWorkflows must be",
+        ),
+        (
+            "/unreachedWorkflows",
+            json!(vec!["ci.yml"; MAX_UNREACHED_WORKFLOWS + 1]),
+            "unreachedWorkflows must be",
+        ),
+        (
+            "/unreachedWorkflows",
+            json!(["sub/ci.yml"]),
+            "invalid unreachedWorkflows entry",
+        ),
+        (
+            "/unreachedWorkflows",
+            json!([".."]),
+            "invalid unreachedWorkflows entry",
+        ),
+        (
+            "/unreachedWorkflows",
+            json!([""]),
+            "invalid unreachedWorkflows entry",
+        ),
+        (
+            "/unreachedWorkflows",
+            json!([1]),
+            "invalid unreachedWorkflows entry",
+        ),
     ] {
         let mut config = valid();
         let (parent, key) = pointer.rsplit_once('/').unwrap();
@@ -895,6 +1199,7 @@ const BOT_REPOS: &str =
     "/user/repos?affiliation=owner&visibility=all&sort=full_name&direction=asc&per_page=100&page=1";
 const CALLER_HEAD: &str = "1111111111111111111111111111111111111111";
 const WRAPPER_MERGE: &str = "2222222222222222222222222222222222222222";
+const WRAPPER_AHEAD: &str = "3333333333333333333333333333333333333333";
 const CALLER_WORKFLOW: &str = ".github/workflows/review.yml";
 
 /// The historical recording lacks inventory/tree reads and never reached the
@@ -910,8 +1215,10 @@ fn discovery_fixture(current: bool) -> Value {
         json!([wrapper_pr]);
     r[format!("/repos/cgwalters-forge/actions/compare/main...{WRAPPER_MERGE}")] =
         json!({"status": "behind"});
+    r[format!(
+        "/repos/cgwalters-forge/actions/compare/{WRAPPER_MERGE}...{CALLER_HEAD}?per_page=1"
+    )] = json!({"status": "behind"});
     r["/user"] = json!({"login": "cgwalters-bot", "public_repos": 4, "owned_private_repos": 0});
-    r["/users/cgwalters-forge"] = json!({"type": "Organization"});
     r["/orgs/cgwalters-forge"] = json!({"public_repos": 6, "owned_private_repos": 0});
     let names = [
         "tracker",
@@ -926,7 +1233,7 @@ fn discovery_fixture(current: bool) -> Value {
             .iter()
             .map(
                 |name| json!({"full_name": format!("cgwalters-forge/{name}"),
-        "archived": *name == "archived", "fork": *name == "fork", "default_branch": "main"})
+        "archived": *name == "archived", "fork": *name == "fork", "private": false, "default_branch": "main"})
             )
             .collect::<Vec<_>>()
     );
@@ -988,6 +1295,146 @@ fn discovery_fixture(current: bool) -> Value {
 }
 
 #[test]
+fn caller_free_inventory_completes_at_the_old_budget() {
+    let mut f = discovery_fixture(true);
+    f["config"]["callers"] = json!([]);
+    let r = &mut f["responses"];
+    let mut repos = vec![];
+    for i in 0..26 {
+        let repo = format!("cgwalters-forge/repo-{i:02}");
+        r[format!("/repos/{repo}")] = json!({"default_branch": "main"});
+        r[format!("/repos/{repo}/commits/main")] = json!({"sha": CALLER_HEAD});
+        r[format!("/repos/{repo}/git/trees/{CALLER_HEAD}?recursive=1")] =
+            json!({"truncated": false, "tree": []});
+        repos.push(json!({"full_name": repo, "archived": false, "fork": false,
+            "private": false, "default_branch": "main", "size": 1}));
+    }
+    r[OWNER_REPOS] = json!(repos);
+    r["/orgs/cgwalters-forge"]["public_repos"] = json!(repos.len());
+
+    // Before the late recheck there were 26 head reads and 26 tree reads,
+    // 10 other reads, and two writes. At the pinned head the cap needed 66.
+    f["config"]["requestLimit"] = json!(64);
+    let out = replay(&f, true).unwrap();
+    assert!(
+        out.contains("PATCH /repos/cgwalters-forge/tracker/issues/"),
+        "{out}"
+    );
+    assert!(out.contains("Done: v0.6.4"), "{out}");
+
+    // A singleton saves nothing by batching, but no longer needs a
+    // separate owner-type lookup. Its former cap is also sufficient.
+    let mut singleton = f.clone();
+    singleton["config"]["requestLimit"] = json!(14);
+    singleton["responses"][OWNER_REPOS] = json!([repos[0]]);
+    singleton["responses"]["/orgs/cgwalters-forge"]["public_repos"] = json!(1);
+    assert!(replay(&singleton, true).unwrap().contains("Done: v0.6.4"));
+
+    // A move after discovery of the repository in the second head batch
+    // must prevent both writes. Drive the move from its discovery tree read.
+    let repo = "/repos/cgwalters-forge/repo-25";
+    let tree = format!("{repo}/git/trees/{CALLER_HEAD}?recursive=1");
+    let r = &mut f["responses"];
+    r[&tree] = json!({"body": r[&tree], THEN: {
+        format!("{repo}/commits/main"): {"sha": WRAPPER_AHEAD}
+    }});
+    let (out, result) = replay_all(&f, true);
+    assert!(
+        result
+            .unwrap_err()
+            .contains("repo-25's default branch moved since discovery")
+    );
+    assert!(!out.contains("PATCH ") && !out.contains("POST "), "{out}");
+
+    // Empty repositories are skipped only when the response confirms they
+    // are empty. An unreadable nonempty repo is a coverage error.
+    let repo = "/repos/cgwalters-forge/repo-25";
+    f["responses"][repo] = json!({"empty": true});
+    assert!(replay(&f, true).unwrap().contains("Done: v0.6.4"));
+    let mut first_push = f.clone();
+    let earlier = format!("/repos/cgwalters-forge/repo-00/git/trees/{CALLER_HEAD}?recursive=1");
+    let r = &mut first_push["responses"];
+    r[&earlier] = json!({"body": r[&earlier], THEN: {repo: {"default_branch": "main"}}});
+    let (out, result) = replay_all(&first_push, true);
+    assert!(
+        result
+            .unwrap_err()
+            .contains("repo-25's default branch moved since discovery")
+    );
+    assert!(!out.contains("PATCH ") && !out.contains("POST "), "{out}");
+
+    // Even a configured file following main cannot promote the new head
+    // into the discovery snapshot: the first push also added a stale workflow.
+    let extra = "fixtures/pin.txt";
+    first_push["config"]["callers"] = json!([{
+        "repository": "cgwalters-forge/repo-25", "fork": "cgwalters-bot/repo-25", "files": [extra]
+    }]);
+    let r = &mut first_push["responses"];
+    let reference = "cgwalters-forge/actions/.github/workflows/cgwalters-review.yml";
+    r[format!("{repo}/contents/{extra}?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
+        "content": base64(&format!("pin = '{reference}@main'\n"))});
+    r["/repos/cgwalters-forge/actions/git/matching-refs/tags/main"] = json!([]);
+    r["/repos/cgwalters-forge/actions/git/ref/heads/main"] =
+        json!({"object": {"sha": WRAPPER_MERGE}});
+    r[&tree] = json!({"truncated": false, "tree": [
+        {"path": CALLER_WORKFLOW, "type": "blob", "mode": "100644"}
+    ]});
+    r[format!("{repo}/contents/{CALLER_WORKFLOW}?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
+        "content": base64(&format!("jobs:\n  review:\n    uses: {reference}@{CALLER_HEAD}\n"))});
+    let (out, result) = replay_all(&first_push, true);
+    assert!(
+        result
+            .unwrap_err()
+            .contains("was empty at discovery and has configured caller files")
+    );
+    assert!(!out.contains("PATCH ") && !out.contains("POST "), "{out}");
+
+    f["responses"][repo]["empty"] = json!(false);
+    let (out, result) = replay_all(&f, true);
+    assert!(
+        result
+            .unwrap_err()
+            .contains("read current default-branch head for cgwalters-forge/repo-25")
+    );
+    assert!(!out.contains("PATCH ") && !out.contains("POST "), "{out}");
+}
+
+#[test]
+fn later_forked_caller_is_read_after_earlier_caller_files() {
+    let mut f = discovery_fixture(true);
+    let r = &mut f["responses"];
+    let first = "/repos/cgwalters-forge/agent-board";
+    let later = "/repos/cgwalters-forge/tracker";
+    let first_head = format!("{first}/commits/main");
+    r[&first_head] = json!({SEQUENCE: [r[&first_head], {"sha": WRAPPER_AHEAD}]});
+    for (repo, sha) in [(first, WRAPPER_AHEAD), (later, WRAPPER_MERGE)] {
+        r[format!("{repo}/git/trees/{sha}?recursive=1")] =
+            r[format!("{repo}/git/trees/{CALLER_HEAD}?recursive=1")].clone();
+        let extra = if repo == first {
+            ".github/agentic-job/test_review.py"
+        } else {
+            ".github/poll/poll.test.cjs"
+        };
+        for path in [extra, CALLER_WORKFLOW] {
+            r[format!("{repo}/contents/{path}?ref={sha}")] =
+                r[format!("{repo}/contents/{path}?ref={CALLER_HEAD}")].clone();
+        }
+    }
+    let file = format!("{first}/contents/{CALLER_WORKFLOW}?ref={WRAPPER_AHEAD}");
+    r[&file] = json!({"body": r[&file], THEN: {
+        format!("{later}/commits/main"): {"sha": WRAPPER_MERGE}
+    }});
+    let stale = format!(
+        "jobs:\n  review:\n    uses: cgwalters-forge/actions/.github/workflows/cgwalters-review.yml@{CALLER_HEAD}\n"
+    );
+    r[format!("{later}/contents/{CALLER_WORKFLOW}?ref={WRAPPER_MERGE}")] =
+        json!({"encoding": "base64", "content": base64(&stale)});
+    let out = replay(&f, false).unwrap();
+    assert!(out.contains("v0.6.4: callers"), "{out}");
+    assert!(!out.contains("would: close"), "{out}");
+}
+
+#[test]
 fn discovery_finds_the_unlisted_site_and_adds_fixture_exceptions() {
     for apply in [false, true] {
         let f = discovery_fixture(false);
@@ -1029,11 +1476,422 @@ fn discovery_finds_the_unlisted_site_and_adds_fixture_exceptions() {
     }
 }
 
+/// A caller's bump closed unmerged halts the train only while the caller
+/// still has a pin to move (agent-board#1213).
 #[test]
-fn callers_following_the_wrappers_main_hold_done_until_it_serves_the_bump() {
+fn closed_caller_bump_halts_only_a_caller_that_needs_it() {
+    let repo = "cgwalters-forge/agent-board";
+    let closed = json!([{
+        "state": "closed",
+        "merged_at": null,
+        "html_url": format!("https://github.com/{repo}/pull/1171"),
+        "head": {"repo": {"full_name": "cgwalters-bot/agent-board"}, "ref": "release-train/v0.6.4"},
+        "base": {"repo": {"full_name": repo, "default_branch": "main"}, "ref": "main"},
+    }]);
+    let lookup = format!(
+        "/repos/{repo}/pulls?state=all&head=cgwalters-bot:release-train/v0.6.4&per_page=100"
+    );
+    let stalled = "v0.6.4: stall (cgwalters-forge/agent-board's pin bump was closed unmerged)";
+    // The other callers are current; agent-board's pin is behind the merge,
+    // at it, or on a diverged commit, which holds done.
+    let held = format!(
+        "cgwalters-forge/agent-board:{CALLER_WORKFLOW} pins cgwalters-forge/actions@{WRAPPER_AHEAD}, which diverges"
+    );
+    // A stray PR still stalls a current caller: it is not the train's step.
+    let stray = "v0.6.4: stall (cgwalters-forge/agent-board's pin bump is from other/agent-board:";
+    // The held stall is the only hold here, so it leads the joined holds.
+    for (pin, from, expected) in [
+        (CALLER_HEAD, "cgwalters-bot", stalled.to_owned()),
+        (WRAPPER_MERGE, "cgwalters-bot", "v0.6.4: done".to_owned()),
+        (
+            WRAPPER_AHEAD,
+            "cgwalters-bot",
+            format!("v0.6.4: stall ({held}"),
+        ),
+        (WRAPPER_MERGE, "other", stray.to_owned()),
+    ] {
+        let mut f = discovery_fixture(true);
+        let r = &mut f["responses"];
+        r[&lookup] = closed.clone();
+        r[&lookup][0]["head"]["repo"]["full_name"] = json!(format!("{from}/agent-board"));
+        let workflow = format!(
+            "jobs:\n  review:\n    uses: cgwalters-forge/actions/.github/workflows/cgwalters-review.yml@{pin}\n"
+        );
+        r[format!("/repos/{repo}/contents/{CALLER_WORKFLOW}?ref={CALLER_HEAD}")] =
+            json!({"encoding": "base64", "content": base64(&workflow)});
+        r[format!(
+            "/repos/cgwalters-forge/actions/compare/{WRAPPER_MERGE}...{WRAPPER_AHEAD}?per_page=1"
+        )] = json!({"status": "diverged"});
+        let out = replay(&f, false).unwrap();
+        assert!(out.contains(&expected), "{expected}: {out}");
+        if expected != stalled {
+            assert!(!out.contains(stalled), "{out}");
+        }
+    }
+}
+
+#[test]
+fn caller_pinned_ahead_of_the_wrappers_merge_is_current() {
+    let mut f = discovery_fixture(true);
+    let comparison = format!(
+        "/repos/cgwalters-forge/actions/compare/{WRAPPER_MERGE}...{WRAPPER_AHEAD}?per_page=1"
+    );
+    let file = format!(
+        "/repos/cgwalters-forge/cgwalters-forge.github.io/contents/{CALLER_WORKFLOW}?ref={CALLER_HEAD}"
+    );
+    let reference = "cgwalters-forge/actions/.github/workflows/cgwalters-review.yml";
+    let ahead = format!("    uses: {reference}@{WRAPPER_AHEAD} # agentic-job v0.6.5");
+    let workflow = format!("jobs:\n  review:\n{ahead}\n");
+    f["responses"][&comparison] = json!({"status": "ahead"});
+    f["responses"][&file] = json!({"encoding": "base64", "content": base64(&workflow)});
+    let wrappers = "/repos/cgwalters-forge/actions";
+    let trees = |f: &mut Value, ahead_tree: &str| {
+        for (at, tree) in [
+            (WRAPPER_MERGE, "5".repeat(40)),
+            (WRAPPER_AHEAD, ahead_tree.into()),
+        ] {
+            f["responses"][format!("{wrappers}/contents/.github?ref={at}")] =
+                json!([{"name": "workflows", "type": "dir", "sha": tree}]);
+        }
+    };
+    trees(&mut f, &"5".repeat(40));
+    // A descendant's .github without workflows, or no .github at all.
+    let ahead_listing = format!("{wrappers}/contents/.github?ref={WRAPPER_AHEAD}");
+    let without_workflows = [
+        json!([{"name": "poll", "type": "dir", "sha": "7".repeat(40)}]),
+        Value::Null,
+    ];
+    let mut no_fork = f.clone();
+    no_fork["responses"][BOT_REPOS]
+        .as_array_mut()
+        .unwrap()
+        .retain(|fork| fork["full_name"] != "cgwalters-bot/renamed-site");
+    no_fork["responses"]["/user"]["public_repos"] = json!(3);
+    let pinned = format!(
+        "cgwalters-forge/cgwalters-forge.github.io:{CALLER_WORKFLOW} pins cgwalters-forge/actions@{WRAPPER_AHEAD}"
+    );
+    for apply in [false, true] {
+        let out = replay(&no_fork, apply).unwrap();
+        assert!(out.contains("v0.6.4: done"), "{out}");
+        assert!(!out.contains("open a PR"), "{out}");
+        // A descendant that may have reverted the bump or removed its
+        // workflows, or a pin GitHub cannot resolve, is left alone and holds
+        // done, naming where it is, with or without a fork to move it from.
+        for f in [&f, &no_fork] {
+            let mut reverted = f.clone();
+            trees(&mut reverted, &"6".repeat(40));
+            let without = without_workflows.clone().map(|listing| {
+                let mut f = f.clone();
+                f["responses"][&ahead_listing] = listing;
+                (f, "which descends")
+            });
+            let mut unknown = f.clone();
+            unknown["responses"][&comparison] = Value::Null;
+            for (f, why) in [
+                (reverted, "which descends"),
+                (unknown, "which GitHub cannot"),
+            ]
+            .into_iter()
+            .chain(without)
+            {
+                let out = replay(&f, apply).unwrap();
+                assert!(
+                    out.contains(&format!("v0.6.4: stall ({pinned}, {why}")),
+                    "{out}"
+                );
+                assert!(!out.contains("open a PR"), "{out}");
+            }
+        }
+    }
+
+    // Stale when selected, but advanced by the fresh read for the edit: no write.
+    let mut advanced = f.clone();
+    let stale = format!("jobs:\n  review:\n    uses: {reference}@{CALLER_HEAD}\n");
+    advanced["responses"][&file]["content"] = json!(base64(&stale));
+    let repo = "/repos/cgwalters-forge/cgwalters-forge.github.io";
+    let head = advanced["responses"][format!("{repo}/commits/main")].clone();
+    let moved = json!({"sha": WRAPPER_AHEAD, "commit": {"tree": {"sha": WRAPPER_AHEAD}}});
+    // Discovery, then the callers' check, then the edit read the head.
+    advanced["responses"][format!("{repo}/commits/main")] =
+        json!({SEQUENCE: [head.clone(), head, moved]});
+    advanced["responses"][format!("{repo}/contents/{CALLER_WORKFLOW}?ref={WRAPPER_AHEAD}")] =
+        json!({"encoding": "base64", "content": base64(&workflow)});
+    let out = replay(&advanced, true).unwrap();
+    assert!(out.contains("v0.6.4: callers"), "{out}");
+    assert!(
+        out.contains("cgwalters-forge.github.io is already current"),
+        "{out}"
+    );
+    for write in [
+        "/repos/cgwalters-bot/renamed-site/",
+        &format!("POST {repo}/pulls"),
+    ] {
+        assert!(!out.contains(write), "{out}");
+    }
+
+    // Advanced after discovery to add a stale caller beside the current one:
+    // the callers' check lists workflows again and the bump moves the new one.
+    let mut added = f.clone();
+    let (newer, extra) = ("4".repeat(40), ".github/workflows/extra.yml");
+    let r = &mut added["responses"];
+    let head = r[format!("{repo}/commits/main")].clone();
+    let moved = json!({"sha": newer, "commit": {"tree": {"sha": newer}}});
+    r[format!("{repo}/commits/main")] = json!({SEQUENCE: [head, moved]});
+    r[format!("{repo}/git/trees/{newer}?recursive=1")] = json!({"truncated": false, "tree": [
+        {"path": CALLER_WORKFLOW, "type": "blob", "mode": "100644"},
+        {"path": extra, "type": "blob", "mode": "100644"}
+    ]});
+    for (path, content) in [(CALLER_WORKFLOW, &workflow), (extra, &stale)] {
+        r[format!("{repo}/contents/{path}?ref={newer}")] =
+            json!({"encoding": "base64", "content": base64(content)});
+    }
+    let out = replay(&added, true).unwrap();
+    assert!(out.contains("v0.6.4: callers"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "open a PR on cgwalters-forge/cgwalters-forge.github.io from cgwalters-bot/renamed-site:release-train/v0.6.4 changing {extra}:"
+        )),
+        "{out}"
+    );
+
+    // Without a fork, current at discovery but moved while the pass reads
+    // another caller's PRs, perhaps to an older pin: the train stays open,
+    // writing nothing, and the next pass judges the head; so does its held pin.
+    let old = format!("    uses: {reference}@{CALLER_HEAD} # agentic-job v0.6.3");
+    let mut later = no_fork.clone();
+    let r = &mut later["responses"];
+    let lookup = "/repos/cgwalters-forge/tracker/pulls?state=all&head=cgwalters-bot:release-train/v0.6.4&per_page=100";
+    let moved = json!({"sha": WRAPPER_AHEAD, "commit": {"tree": {"sha": WRAPPER_AHEAD}}});
+    r[lookup] = json!({THEN: {format!("{repo}/commits/main"): moved}, "body": r[lookup]});
+    let mut held = later.clone();
+    trees(&mut held, &"6".repeat(40));
+    // So does a repository with no caller at discovery, which may add a stale pin.
+    let mut uncalled = no_fork.clone();
+    let r = &mut uncalled["responses"];
+    let other = "/repos/cgwalters-forge/unrelated/commits/main";
+    r[lookup] = json!({THEN: {other: moved}, "body": r[lookup]});
+    for (f, apply) in [
+        (&later, false),
+        (&later, true),
+        (&held, false),
+        (&held, true),
+        (&uncalled, false),
+        (&uncalled, true),
+    ] {
+        let (out, result) = replay_all(f, apply);
+        let error = result.unwrap_err();
+        assert!(error.contains("moved since discovery"), "{error}");
+        assert!(!out.contains("POST ") && !out.contains("PATCH "), "{out}");
+    }
+    // The same move does not stop a stale caller's bump.
+    let mut bump = later;
+    bump["responses"]
+        [format!("/repos/cgwalters-forge/tracker/contents/{CALLER_WORKFLOW}?ref={CALLER_HEAD}")] =
+        json!({"encoding": "base64", "content": base64(&format!("jobs:\n  review:\n{old}\n"))});
+    let out = replay(&bump, true).unwrap();
+    assert!(out.contains("v0.6.4: callers"), "{out}");
+    assert!(
+        out.contains("POST /repos/cgwalters-forge/tracker/pulls"),
+        "{out}"
+    );
+
+    // Batched discovery and late forkless reads keep completion within the
+    // former cap, even when every pinned caller has a fork (`f`).
+    for (fixture, minimum, before) in [(&no_fork, 37, 44), (&f, 40, 46)] {
+        let budget = |limit: u32, apply| {
+            let mut f = fixture.clone();
+            f["config"]["requestLimit"] = json!(limit);
+            replay_all(&f, apply)
+        };
+        let limit = (1..=REQUEST_LIMIT)
+            .find(|&limit| budget(limit, true).1.is_ok())
+            .expect("a done pass within the default limit");
+        assert_eq!(limit, minimum, "requests for done");
+        for cap in [limit, before] {
+            let (out, result) = budget(cap, true);
+            result.unwrap();
+            assert!(out.contains("v0.6.4: done"), "{out}");
+            assert!(
+                out.contains("PATCH /repos/cgwalters-forge/tracker/issues/"),
+                "{out}"
+            );
+            assert!(out.contains("Done: v0.6.4"), "{out}");
+        }
+        for apply in [false, true] {
+            let (out, result) = budget(limit - 1, apply);
+            let error = result.unwrap_err();
+            assert!(error.contains("exhausted before closing"), "{error}");
+            assert!(!out.contains("PATCH ") && !out.contains("POST "), "{out}");
+            assert!(
+                !out.contains("would: close") && !out.contains("Done:"),
+                "{out}"
+            );
+        }
+    }
+
+    for (response, expected) in [
+        (
+            json!({"errors": [{"message": "incomplete read"}], "data": {}}),
+            "read default-branch heads",
+        ),
+        (
+            json!({"data": {"repo0": null}}),
+            "missing or mismatched repository",
+        ),
+    ] {
+        let mut f = no_fork.clone();
+        f["responses"]["/graphql"] = response;
+        let (out, result) = replay_all(&f, true);
+        let error = result.unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!out.contains("POST ") && !out.contains("PATCH "), "{out}");
+    }
+
+    // Inventory saw the ahead pin, but the default branch has moved since, which
+    // could have reverted it or added a caller: retry rather than drop the repository.
+    let repo = "/repos/cgwalters-forge/cgwalters-forge.github.io";
+    let r = &mut no_fork["responses"];
+    r[lookup] = json!({THEN: {repo: {"default_branch": "new-default"}}, "body": r[lookup]});
+    r[format!("{repo}/commits/new-default")] = json!({"sha": WRAPPER_MERGE});
+    let error = replay(&no_fork, true).unwrap_err();
+    assert!(error.contains("moved since discovery"), "{error}");
+
+    // An older pin in the same workflow still moves, without touching the newer one.
+    let mixed = format!("{workflow}  other:\n{old}\n");
+    f["responses"][&file]["content"] = json!(base64(&mixed));
+    f["responses"]["expectedTreeContent"] = json!([
+        ahead,
+        format!("    uses: {reference}@{WRAPPER_MERGE} # agentic-job v0.6.4")
+    ]);
+    // Also when the newer pin diverges: it holds done but not the bump.
+    for status in ["ahead", "diverged"] {
+        f["responses"][&comparison] = json!({"status": status});
+        let out = replay(&f, true).unwrap();
+        assert!(
+            out.contains("POST /repos/cgwalters-forge/cgwalters-forge.github.io/pulls"),
+            "{out}"
+        );
+    }
+    f["responses"][&file]["content"] = json!(base64(&workflow));
+    let out = replay(&f, true).unwrap();
+    assert!(
+        out.contains(&format!("v0.6.4: stall ({pinned}, which diverges")),
+        "{out}"
+    );
+    // The public tracking issue only counts a caller that is not public, or
+    // whose visibility the inventory omits; the pass output names it.
+    for private in [json!(true), Value::Null] {
+        let mut f = f.clone();
+        f["responses"][OWNER_REPOS][2]["private"] = private;
+        let out = replay(&f, true).unwrap();
+        assert!(
+            out.contains(&format!("hold: {pinned}, which diverges")),
+            "{out}"
+        );
+        let halted = out.lines().find(|l| l.contains("Halted:")).unwrap();
+        assert!(
+            halted.contains(
+                "Halted: held pins in callers that are not public: 1, listed in the pass output."
+            ),
+            "{out}"
+        );
+        assert!(!halted.contains("github.io"), "{halted}");
+    }
+
+    // A descendant without workflows does not stop the other callers' bumps.
+    for listing in without_workflows {
+        let mut f = discovery_fixture(false);
+        f["responses"][&comparison] = json!({"status": "ahead"});
+        f["responses"][&file] = json!({"encoding": "base64", "content": base64(&workflow)});
+        f["responses"][&ahead_listing] = listing;
+        let out = replay(&f, true).unwrap();
+        assert!(
+            out.contains("open a PR on cgwalters-forge/tracker "),
+            "{out}"
+        );
+        assert!(
+            !out.contains("open a PR on cgwalters-forge/cgwalters-forge.github.io "),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn holds_fit_a_comment_and_count_those_left_out() {
+    // Three fit with their separators, a fourth does not.
+    let hold = "h".repeat(HOLDS_LIMIT / 4);
+    let three = [hold.as_str(); 3].join("; ");
+    for (count, expected) in [
+        (1, hold.clone()),
+        (3, three.clone()),
+        (
+            5,
+            format!("{three}; 2 more holds, listed in the pass output"),
+        ),
+    ] {
+        assert_eq!(joined_holds(&vec![hold.clone(); count]), expected);
+    }
+    let long = "h".repeat(HOLDS_LIMIT + 1);
+    assert_eq!(
+        joined_holds(std::slice::from_ref(&long)),
+        "1 more holds, listed in the pass output"
+    );
+
+    // Public holds over the limit cut themselves, not the count of the others.
+    let held = BTreeMap::from([
+        (long, true),
+        ("private a".into(), false),
+        ("private b".into(), false),
+    ]);
+    assert_eq!(
+        joined_holds(&issue_holds(Some("followed".into()), &held)),
+        "held pins in callers that are not public: 2, listed in the pass output; followed; 1 more holds, listed in the pass output"
+    );
+}
+
+const FOLLOWING_AHEAD: &str = "4444444444444444444444444444444444444444";
+
+/// Tracker follows the wrappers' `main`, at `main`, whose `.github/workflows`
+/// tree is `trees.0` at the bump's merge and `trees.1` at `FOLLOWING_AHEAD`.
+fn following_fixture(
+    main: &str,
+    trees: (&str, &str),
+    tag: Option<&str>,
+    base: &str,
+    current: bool,
+) -> Value {
     let wrappers = "/repos/cgwalters-forge/actions";
     let followed = "cgwalters-forge/actions/.github/workflows/cgwalters-review.yml@main";
-    let ahead = "4".repeat(40);
+    let mut f = discovery_fixture(current);
+    // Following callers need no fork: tracker's would not resolve.
+    f["config"]["callers"][0]["fork"] = json!("cgwalters-bot/missing");
+    let r = &mut f["responses"];
+    // Both tracker's workflow and its configured fixture follow main.
+    let at = "/repos/cgwalters-forge/tracker/contents";
+    r[format!("{at}/{CALLER_WORKFLOW}?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
+        "content": base64(&format!("jobs:\n  review:\n    uses: {followed}\n"))});
+    r[format!("{at}/.github/poll/poll.test.cjs?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
+        "content": base64(&format!("assert pin == '{followed}'\n"))});
+    r[wrappers]["default_branch"] = json!(base);
+    if base != "main" {
+        // The bump is on the default branch either way.
+        r[format!("{wrappers}/compare/{base}...{WRAPPER_MERGE}")] = json!({"status": "behind"});
+    }
+    r[format!("{wrappers}/git/matching-refs/tags/main")] =
+        json!(tag.iter().map(|t| json!({"ref": t})).collect::<Vec<_>>());
+    r[format!("{wrappers}/git/ref/heads/main")] = json!({"object": {"sha": main}});
+    for (at, tree) in [(WRAPPER_MERGE, trees.0), (FOLLOWING_AHEAD, trees.1)] {
+        r[format!("{wrappers}/contents/.github?ref={at}")] = json!([
+            {"name": "dependabot.yml", "type": "file", "sha": "7".repeat(40)},
+            {"name": "workflows", "type": "dir", "sha": tree}
+        ]);
+    }
+    f
+}
+
+#[test]
+fn callers_following_the_wrappers_main_hold_done_until_it_serves_the_bump() {
+    let ahead = FOLLOWING_AHEAD.to_owned();
     let (bumped, reverted) = ("5".repeat(40), "6".repeat(40));
     let differ = "whose workflows at";
     for (main, workflows, tag, base, current, expected) in [
@@ -1077,31 +1935,7 @@ fn callers_following_the_wrappers_main_hold_done_until_it_serves_the_bump() {
         ),
     ] {
         for apply in [false, true] {
-            let mut f = discovery_fixture(current);
-            // Following callers need no fork: tracker's would not resolve.
-            f["config"]["callers"][0]["fork"] = json!("cgwalters-bot/missing");
-            let r = &mut f["responses"];
-            // Both tracker's workflow and its configured fixture follow main.
-            let at = "/repos/cgwalters-forge/tracker/contents";
-            r[format!("{at}/{CALLER_WORKFLOW}?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
-                "content": base64(&format!("jobs:\n  review:\n    uses: {followed}\n"))});
-            r[format!("{at}/.github/poll/poll.test.cjs?ref={CALLER_HEAD}")] = json!({"encoding": "base64",
-                "content": base64(&format!("assert pin == '{followed}'\n"))});
-            r[wrappers]["default_branch"] = json!(base);
-            if base != "main" {
-                // The bump is on the default branch either way.
-                r[format!("{wrappers}/compare/{base}...{WRAPPER_MERGE}")] =
-                    json!({"status": "behind"});
-            }
-            r[format!("{wrappers}/git/matching-refs/tags/main")] =
-                json!(tag.iter().map(|t| json!({"ref": t})).collect::<Vec<_>>());
-            r[format!("{wrappers}/git/ref/heads/main")] = json!({"object": {"sha": main}});
-            for (at, tree) in [(WRAPPER_MERGE, &bumped), (&ahead, workflows)] {
-                r[format!("{wrappers}/contents/.github?ref={at}")] = json!([
-                    {"name": "dependabot.yml", "type": "file", "sha": "7".repeat(40)},
-                    {"name": "workflows", "type": "dir", "sha": tree}
-                ]);
-            }
+            let mut f = following_fixture(main, (&bumped, workflows), tag, base, current);
             let out = replay(&f, apply).unwrap();
             assert!(out.contains(expected), "{out}");
             if tag == Some("refs/tags/main") || base != "main" {
@@ -1124,7 +1958,236 @@ fn callers_following_the_wrappers_main_hold_done_until_it_serves_the_bump() {
                 !current,
                 "{out}"
             );
+            if expected == "v0.6.4: done" {
+                // Tracker only follows main at discovery, but may add a stale
+                // pin while the pass reads another caller's PRs.
+                let r = &mut f["responses"];
+                let lookup = "/repos/cgwalters-forge/agent-board/pulls?state=all&head=cgwalters-bot:release-train/v0.6.4&per_page=100";
+                let head = "/repos/cgwalters-forge/tracker/commits/main";
+                r[lookup] = json!({THEN: {head: {"sha": ahead}}, "body": r[lookup]});
+                let (out, result) = replay_all(&f, apply);
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("tracker's default branch moved since discovery"),
+                    "{error}"
+                );
+                assert!(!out.contains("POST ") && !out.contains("PATCH "), "{out}");
+            }
         }
+    }
+}
+
+#[test]
+fn unreached_workflows_do_not_hold_callers_following_main() {
+    let wrappers = "/repos/cgwalters-forge/actions";
+    let (bumped, moved) = ("5".repeat(40), "6".repeat(40));
+    let entry = |path: &str, mode: &str, kind: &str, sha: char| json!({"path": path, "mode": mode, "type": kind, "sha": sha.to_string().repeat(40)});
+    let wrapper = |sha| entry("cgwalters-review.yml", "100644", "blob", sha);
+    let ci = |sha| entry("ci.yml", "100644", "blob", sha);
+    let differ = "whose workflows at";
+    let unreached = json!(["ci.yml", "lock.yml"]);
+    // The unreached files configured, main's workflows tree entries, then
+    // the outcome; the bump's are the wrapper at a and ci.yml at c.
+    for (configured, ahead, expected) in [
+        // Only CI changed since the bump.
+        (&unreached, vec![wrapper('a'), ci('d')], "v0.6.4: done"),
+        (&unreached, vec![wrapper('a')], "v0.6.4: done"),
+        (
+            &unreached,
+            vec![
+                wrapper('a'),
+                ci('c'),
+                entry("lock.yml", "100644", "blob", 'e'),
+            ],
+            "v0.6.4: done",
+        ),
+        (&json!([]), vec![wrapper('a'), ci('d')], differ),
+        (&Value::Null, vec![wrapper('a'), ci('d')], differ),
+        // The wrapper reverted, made executable, or ci.yml now a directory.
+        (&unreached, vec![wrapper('b'), ci('c')], differ),
+        (
+            &unreached,
+            vec![
+                entry("cgwalters-review.yml", "100755", "blob", 'a'),
+                ci('c'),
+            ],
+            differ,
+        ),
+        (
+            &unreached,
+            vec![wrapper('a'), entry("ci.yml", "040000", "tree", 'c')],
+            differ,
+        ),
+        (
+            &unreached,
+            vec![
+                wrapper('a'),
+                ci('c'),
+                entry("helper.sh", "100755", "blob", 'e'),
+            ],
+            differ,
+        ),
+    ] {
+        let mut f = following_fixture(FOLLOWING_AHEAD, (&bumped, &moved), None, "main", true);
+        if !configured.is_null() {
+            f["config"]["unreachedWorkflows"] = configured.clone();
+        }
+        let r = &mut f["responses"];
+        r[format!("{wrappers}/git/trees/{bumped}")] =
+            json!({"truncated": false, "tree": [wrapper('a'), ci('c')]});
+        r[format!("{wrappers}/git/trees/{moved}")] = json!({"truncated": false, "tree": ahead});
+        for apply in [false, true] {
+            let out = replay(&f, apply).unwrap();
+            assert!(out.contains(expected), "{configured} {ahead:?}: {out}");
+        }
+    }
+
+    // A truncated listing cannot show the rest is the bump's.
+    let mut f = following_fixture(FOLLOWING_AHEAD, (&bumped, &moved), None, "main", true);
+    f["config"]["unreachedWorkflows"] = unreached;
+    let r = &mut f["responses"];
+    for tree in [&bumped, &moved] {
+        r[format!("{wrappers}/git/trees/{tree}")] =
+            json!({"truncated": true, "tree": [wrapper('a')]});
+    }
+    let error = replay(&f, false).unwrap_err();
+    assert!(error.contains("truncated workflows tree"), "{error}");
+}
+
+#[test]
+fn main_followers_compare_reached_release_pins() {
+    let (bumped, moved) = ("5".repeat(40), "6".repeat(40));
+    let mut fixture = following_fixture(FOLLOWING_AHEAD, (&bumped, &moved), None, "main", true);
+    fixture["config"]["secureHost"] = json!({"fork": "cgwalters-bot/actions-1"});
+    host_merged(&mut fixture);
+    let repo = "/repos/cgwalters-forge/actions";
+    let review = |pin: &str| {
+        format!(
+            "on: workflow_call\njobs:\n  policy:\n    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@{pin}\n  run:\n    uses: ./.github/workflows/cgwalters-agent.yml\n"
+        )
+    };
+    let release_pin = "a".repeat(40);
+    let host = |pin: &str| {
+        format!(
+            "on: {{workflow_call: {{}}}}\njobs:\n  run:\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          repository: cgwalters-forge/agentic-job\n          ref: {release_pin}\n      - uses: cgwalters-forge/actions/secure-host@{pin}\n"
+        )
+    };
+    let host_pin = "b".repeat(40);
+    let add = |responses: &mut Value, tree: &str, key: char, review: &str, host: &str| {
+        let mut entries = vec![];
+        for (path, sha, text) in [
+            ("cgwalters-review.yml", key.to_string().repeat(40), review),
+            (
+                "cgwalters-agent.yml",
+                format!("{key}{}", "0".repeat(39)),
+                host,
+            ),
+        ] {
+            entries.push(json!({"path": path, "type": "blob", "mode": "100644", "sha": sha}));
+            responses[format!("{repo}/git/blobs/{sha}")] = json!({"encoding": "base64", "sha": sha,
+                "size": text.len(), "content": base64(text)});
+        }
+        responses[format!("{repo}/git/trees/{tree}")] =
+            json!({"tree": entries, "truncated": false});
+    };
+    add(
+        &mut fixture["responses"],
+        &bumped,
+        '7',
+        &review(&release_pin),
+        &host(&host_pin),
+    );
+    let edit = format!("name: Updated wrapper\n{}", review(&release_pin));
+    let nested_edit = host(&host_pin).replace(
+        "          ref:",
+        "          show-progress: false\n          ref:",
+    );
+    for (enabled, top, nested, expected) in [
+        (
+            None,
+            edit.clone(),
+            nested_edit.clone(),
+            "whose workflows at",
+        ),
+        (
+            Some(false),
+            edit.clone(),
+            nested_edit.clone(),
+            "whose workflows at",
+        ),
+        (
+            Some(true),
+            edit.clone(),
+            nested_edit.clone(),
+            "v0.6.4: done",
+        ),
+        (
+            Some(true),
+            review(&"c".repeat(40)),
+            nested_edit.clone(),
+            "whose reached release pins differ",
+        ),
+        (
+            Some(true),
+            edit.clone(),
+            host(&"d".repeat(40)),
+            "whose reached release pins differ",
+        ),
+    ] {
+        let mut f = fixture.clone();
+        if let Some(enabled) = enabled {
+            f["config"]["followReleasePins"] = json!(enabled);
+        }
+        add(&mut f["responses"], &moved, '8', &top, &nested);
+        for apply in [false, true] {
+            let out = replay(&f, apply).unwrap();
+            assert!(out.contains(expected), "{expected}: {out}");
+            assert_eq!(
+                out.contains("v0.6.4: done"),
+                expected.ends_with(": done"),
+                "{out}"
+            );
+        }
+    }
+
+    fixture["config"]["followReleasePins"] = json!(true);
+    add(&mut fixture["responses"], &moved, '8', &edit, &nested_edit);
+    let tree_path = format!("{repo}/git/trees/{moved}");
+    let nested_path = format!("{repo}/git/blobs/8{}", "0".repeat(39));
+    let not_callable = nested_edit.replace("on: {workflow_call: {}}", "on: push");
+    let not_callable_blob = json!({"encoding": "base64", "sha": format!("8{}", "0".repeat(39)),
+        "size": not_callable.len(), "content": base64(&not_callable)});
+    for (path, body, expected) in [
+        (
+            &tree_path,
+            json!({"truncated": true}),
+            "truncated workflows tree",
+        ),
+        (
+            &nested_path,
+            json!({"status": 404}),
+            "read release references in .github/workflows/cgwalters-agent.yml",
+        ),
+        (
+            &nested_path,
+            json!({"size": 262145}),
+            "workflow blob exceeds byte bound",
+        ),
+        (
+            &nested_path,
+            not_callable_blob,
+            "does not declare workflow_call",
+        ),
+    ] {
+        let mut f = fixture.clone();
+        f["responses"][path] = body;
+        let (out, result) = replay_all(&f, true);
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("cannot establish reached release pins") && err.contains(expected),
+            "{err}"
+        );
+        assert!(!out.contains(": done") && !out.contains("PATCH "), "{out}");
     }
 }
 
@@ -1224,6 +2287,7 @@ fn workflow_references_are_exact_and_commit_pinned() {
         pin: WRAPPER_MERGE.into(),
         version: "0.6.4".into(),
     };
+    let moves_forward = |_: &str, pin: &str| Ok(pin == CALLER_HEAD);
     for (path, head, line) in [
         (CALLER_WORKFLOW, "jobs:\n", "  {job}:\n    uses: {ref}\n"),
         ("tests/pin.txt", "", "'{ref}'\n"),
@@ -1231,13 +2295,13 @@ fn workflow_references_are_exact_and_commit_pinned() {
         let line = |job: &str, at: &str| line.replace("{job}", job).replace("{ref}", at);
         let files = [(path.into(), format!("{head}{}", line("a", &followed)))];
         assert!(
-            repin_caller(&files, &wrappers, "tool", &to)
+            repin_caller(&files, &wrappers, "tool", &to, moves_forward)
                 .unwrap()
                 .is_empty()
         );
         let both = format!("{head}{}{}", line("a", &followed), line("b", &reference));
         let files = [(path.into(), both)];
-        let moved = repin_caller(&files, &wrappers, "tool", &to).unwrap();
+        let moved = repin_caller(&files, &wrappers, "tool", &to, moves_forward).unwrap();
         assert_eq!(moved.len(), 1, "{path}");
         let moved = &moved[0].1;
         assert!(moved.contains(&followed), "{moved}");
@@ -1259,11 +2323,11 @@ fn workflow_references_are_exact_and_commit_pinned() {
         pin: WRAPPER_MERGE.into(),
         version: "0.6.4".into(),
     };
-    let moved = repin_caller(&files, &wrappers, "tool", &to).unwrap();
+    let moved = repin_caller(&files, &wrappers, "tool", &to, moves_forward).unwrap();
     assert_eq!(moved.len(), 2);
     assert!(moved.iter().all(|(_, t)| !t.contains(CALLER_HEAD)));
     assert!(
-        repin_caller(&moved, &wrappers, "tool", &to)
+        repin_caller(&moved, &wrappers, "tool", &to, moves_forward)
             .unwrap()
             .is_empty()
     );
@@ -1331,7 +2395,8 @@ fn complete_discovery_controls_preview_and_apply_stages() {
             (false, None, false, "v0.6.4: callers"),
             (true, None, false, "v0.6.4: done"),
             (true, Some("open"), false, "v0.6.4: wait"),
-            (true, Some("closed"), false, "v0.6.4: stall"),
+            // Current, so its bump closed unmerged is not needed.
+            (true, Some("closed"), false, "v0.6.4: done"),
             (true, Some("closed"), true, "v0.6.4: done"),
         ] {
             let mut f = discovery_fixture(current);
@@ -1400,6 +2465,10 @@ fn inventories_paginate_and_never_accept_partial_coverage() {
 
     struct Endless(std::cell::Cell<u32>);
     impl Api for Endless {
+        fn graphql(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("inventory does not query GraphQL")
+        }
+
         fn request(&self, _: &str, _: &str, _: &Value) -> Result<Value> {
             let page = self.0.get();
             self.0.set(page + 1);
@@ -1425,13 +2494,21 @@ fn inventories_paginate_and_never_accept_partial_coverage() {
         used_reads: BTreeSet::new(),
         read_bytes: 0,
         callers: vec![],
+        listed: BTreeMap::new(),
+        pin_states: BTreeMap::new(),
+        held: BTreeMap::new(),
+        public: BTreeSet::new(),
+        forkless: BTreeMap::new(),
         followed: None,
+        followed_head: None,
+        followed_roots: BTreeSet::new(),
+        discovering: None,
     };
     assert!(
         pass.inventory("/orgs/example/repos?type=all")
             .unwrap_err()
             .to_string()
-            .contains("budget exhausted")
+            .contains(&format!("request budget of {REQUEST_LIMIT} exhausted"))
     );
     assert_eq!(api.0.get(), 1);
 }
@@ -1446,6 +2523,10 @@ fn cached_discovery_revalidates_and_never_authorizes_a_fork_write() {
         hits: Cell<u32>,
     }
     impl Api for Cached {
+        fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+            self.inner.graphql(query, variables)
+        }
+
         fn request(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
             self.inner.request(method, path, body)
         }
@@ -1531,6 +2612,55 @@ fn partial_visibility_is_not_complete_coverage() {
         f["responses"]["/orgs/cgwalters-forge"] = metadata;
         let error = replay(&f, true).unwrap_err();
         assert!(error.contains("complete repository"), "{error}");
+    }
+}
+
+/// tracker#1861's run: more repositories than the default limit discovers.
+#[test]
+fn request_limit_bounds_discovery_and_names_where_it_stopped() {
+    const EXTRA: usize = 93;
+    let mut f = discovery_fixture(false);
+    let r = &mut f["responses"];
+    for i in 0..EXTRA {
+        let repo = format!("cgwalters-forge/extra-{i:02}");
+        r[OWNER_REPOS]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"full_name": repo,
+            "archived": false, "fork": false, "default_branch": "main"}));
+        r[format!("/repos/{repo}")] = json!({"default_branch": "main"});
+        r[format!("/repos/{repo}/commits/main")] = json!({"sha": CALLER_HEAD});
+        r[format!("/repos/{repo}/git/trees/{CALLER_HEAD}?recursive=1")] =
+            json!({"truncated": false, "tree": []});
+    }
+    r["/orgs/cgwalters-forge"]["public_repos"] = json!(6 + EXTRA);
+    for (limit, expected) in [
+        (
+            Some(100),
+            Err("request budget of 100 exhausted during discovery at cgwalters-forge/extra-"),
+        ),
+        (Some(MAX_REQUEST_LIMIT), Ok("v0.6.4: callers\n")),
+    ] {
+        if let Some(limit) = limit {
+            f["config"]["requestLimit"] = json!(limit);
+        }
+        match (replay(&f, false), expected) {
+            (Err(error), Err(expected)) => {
+                assert!(error.contains(expected), "{error}");
+                assert!(error.ends_with("; raise requestLimit"), "{error}");
+            }
+            (Ok(out), Ok(expected)) => {
+                assert!(out.contains(expected), "{out}");
+                let used = out
+                    .lines()
+                    .find_map(|l| l.strip_prefix("discovery used "))
+                    .and_then(|l| l.strip_suffix(&format!(" of {MAX_REQUEST_LIMIT} requests")))
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or_else(|| panic!("no discovery count\n{out}"));
+                assert!(used > 100, "{used}");
+            }
+            (result, _) => panic!("{limit:?}: {result:?}"),
+        }
     }
 }
 

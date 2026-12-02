@@ -228,7 +228,15 @@ epic: a sub-issue that is itself an epic is treated as any sub-issue. Refused ar
 - a `body` holding an `` ```agent-board-plan `` fence: the pass's `bodyPlans`
   would take it as the issue's plan, unchecked against the issue it names;
 - more than 20 actions, titles over 256 characters, bodies over 60,000 and
-  reasons over 4,000, and empty text.
+  reasons over 4,000, and empty text;
+- in apply and its preview (before and after claiming), more
+  `create_sub_issue` and `attach_sub_issue` actions than the epic has room
+  for: GitHub allows 100 sub-issues, closed ones included, and refuses the
+  link after the issue is created. Forgejo's relationship list allows 50
+  children. The GitHub planning brief gives the planner the remaining room,
+  including zero: a full epic can still be replanned to close or rescope
+  existing children or change their Priority. If new children are needed on
+  a full epic, the operator can file a successor epic.
 
 The pass treats an unclaimed plan whose only validation failures are actions
 targeting currently closed sub-issues as stale and requests a fresh whole plan.
@@ -419,7 +427,7 @@ Applied [this epic plan](https://github.com/OWNER/REPO/issues/7#issuecomment-1) 
 
 `outcome` is `claimed` (under way, or cut short before it could say),
 `applied`, `stopped` (a request failed) or `recovered` (cut short, and every
-action's effect later proved by [`agent-board pass`](pass.md#what-is-built)
+action's effect later proved by [`agent-board pass`](pass/built.md#what-is-built)
 from the identities the receipt confirmed). `fingerprint` is the sorted list
 of `[lowercase OWNER/REPO#N, OPEN-or-CLOSED]` pairs for all sub-issues once the
 apply ended (absent where that read failed): membership and state, not body or

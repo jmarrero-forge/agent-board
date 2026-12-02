@@ -4,9 +4,343 @@ fn recovery_policy() -> PollPolicy {
     policy
 }
 
+/// A pass's share of `left` reads, and the reads made of it in order.
+struct Metered<'a> {
+    fake: &'a Fake,
+    left: Cell<usize>,
+    trace: RefCell<Vec<String>>,
+}
+
+impl Metered<'_> {
+    fn read(&self, what: String) {
+        self.left.set(self.left.get().saturating_sub(1));
+        self.trace.borrow_mut().push(what);
+    }
+}
+
+impl Transport for Metered<'_> {
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        if !query.trim_start().starts_with("mutation") {
+            self.read(variables.to_string());
+        }
+        self.fake.graphql(query, variables)
+    }
+}
+
+impl Rest for Metered<'_> {
+    fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
+        self.read(url.into());
+        self.fake.get(url, validator)
+    }
+
+    fn send(&self, method: &str, url: &str, body: &Value) -> Result<(u16, Value)> {
+        self.fake.send(method, url, body)
+    }
+
+    fn share_left(&self) -> Option<usize> {
+        Some(self.left.get())
+    }
+}
+
+#[test]
+fn overlap_recovery_prefilters_scope_checks_by_canonical_repository() {
+    const MIXED_CASE: &str = "cgwalters-forge/Agentic-Job";
+    let fake = github();
+    let mut cfg = config();
+    cfg.policy.overlap_recovery_hours = Some(1);
+    cfg.policy.fix_bounds = bounds::FixBoundsSet::new(vec![bounds::FixBounds::parse(&format!(
+        "repos = [\"{REPO}\"]\n[outputs]\npush_to_pull_request_branch = {{ branches = [\"dispatch/**\"] }}\n"
+    )).unwrap()]);
+    let (owner, name) = MIXED_CASE.split_once('/').unwrap();
+    let pull = pull("pull-470", json!({"headRefName":"outside/470", "headRefOid":"b".repeat(40), "baseRefOid":"a".repeat(40), "isDraft":false}));
+    for (size, undecided, eligible) in [
+        (1, false, true),
+        (1, true, false),
+        (crate::pass::pressure::OLDER_LIMIT + 1, false, false),
+    ] {
+        let mut pass = Pass::new(&fake, &fake, &cfg, now());
+        pass.pressure.open.insert(REPO.into(), vec![Value::Null; size]);
+        pass.pressure.scope_checks.push((MIXED_CASE.into(), (owner.into(), name.into(), 470), pull.clone()));
+        let undecided = undecided.then(|| REPO.to_owned()).into_iter().collect();
+        pass.check_overlap_scope(&undecided, &mut Vec::new());
+        let seen = pass.pressure.recovery.get(REPO).and_then(|repo| repo.get(&470));
+        if eligible {
+            assert!(matches!(seen, Some(overlap_recovery::Observation::Excluded(_))));
+        } else {
+            assert!(seen.is_none());
+        }
+    }
+}
+
+#[test]
+fn overlap_recovery_replay_leaves_existing_steps_and_writes_alone() {
+    use time::Duration;
+    let base = "a".repeat(40);
+    for case in ["off", "aged", "ready", "failing ci", "fix bounds", "disjoint fix bounds", "stale excluded head", "stale draft", "stale hold", "action first quiet", "action first new member", "draft", "old approval", "parked", "active", "claimed", "files truncated", "reviews truncated", "census truncated", "unrelated blocker", "unrelated park", "review holds off", "dependency hold", "dependency closed", "dependency unread", "late dependency hold", "late dependency unread", "late hold", "repair starts", "share boundary", "disjoint merge"] {
+        let mut fake = github();
+        let mut listed = Vec::new();
+        let dependencies = case.starts_with("dependency ");
+        let late_dependency = case.starts_with("late dependency ");
+        let action_first = case.starts_with("action first ");
+        // #474 is a later, landable PR outside the cluster.
+        let last = if matches!(case, "share boundary" | "disjoint fix bounds" | "disjoint merge") { 474 } else if matches!(case, "unrelated park" | "stale excluded head" | "stale draft" | "stale hold") || dependencies || action_first { 473 } else { 472 };
+        for number in 470..=last {
+            let head = format!("{number:040x}");
+            let paths = match number {
+                470 => vec!["a"],
+                471 => vec!["a", "b"],
+                472 => vec!["b"],
+                473 if matches!(case, "stale draft" | "stale hold" | "stale excluded head" | "action first new member") => vec!["a"],
+                _ => vec!["z"],
+            };
+            let selected = number == 470;
+            let failing_ci = number == 471 && case == "failing ci";
+            let branch = if (number == 471 && case == "fix bounds") || (number == 474 && case == "disjoint fix bounds") { format!("outside/{number}") } else { format!("dispatch/{number}") };
+            let draft = (selected && case == "draft") || (number == 473 && case == "stale draft");
+            let labels = if (selected && case == "parked") || (number == 473 && case == "stale hold") { json!([{"name":"hold"}]) } else { json!([]) };
+            let mut p = pull("pull-470", json!({
+                "number":number,"headRefOid":head,"headRefName":branch,"baseRefOid":base,"isDraft":draft,
+                "mergeable":if failing_ci || (number == 474 && matches!(case, "share boundary" | "disjoint merge")) || (selected && case == "ready") { "MERGEABLE" } else { CONFLICTING },
+                "contexts":{"ci":{"conclusion": if failing_ci { "FAILURE" } else { "SUCCESS" }}},
+                "files":{"nodes":paths.iter().map(|path| json!({"path":path,"changeType":"MODIFIED"})).collect::<Vec<_>>(),"pageInfo":{"hasNextPage":selected && case == "files truncated"}},
+                "reviews":{"nodes":[review("APPROVED", user(&config().operator), if selected && case == "old approval" { HEAD } else { &head }, "") ]},
+                "labels":{"nodes":labels},"truncated":{"reviews":selected && case == "reviews truncated"},
+                "body":"Ordinary work.\n\nSupersedes #468\nSupersedes #469"
+            }));
+            p["headRepository"] = json!({"nameWithOwner": format!("{BOT}/repo")});
+            if dependencies || late_dependency {
+                fake.page(&format!("repos/{REPO}/issues/{number}/dependencies/blocked_by?per_page=11"), None, None, json!([]));
+            }
+            if number == 473 && dependencies {
+                p["isCrossRepository"] = json!(false);
+                p["body"] = json!("Depends on: other/repo#12");
+                let issue = match case {
+                    "dependency hold" => Some(json!({"number":12,"state":"open"})),
+                    "dependency closed" => Some(json!({"number":12,"state":"closed","state_reason":"not_planned"})),
+                    _ => None,
+                };
+                if let Some(issue) = issue {
+                    fake.page("repos/other/repo/issues/12", None, None, issue);
+                }
+            } else if number == 473 && case == "action first quiet" {
+                p["mergeable"] = json!("MERGEABLE");
+                p["updatedAt"] = json!("2026-10-12T01:30:00Z");
+                p["reviews"]["nodes"] = json!([review("COMMENTED", job(), &head, WITHHELD)]);
+                fake.page(&format!("repos/{REPO}/actions/runs/{REVIEW_RUN}"), None, None, job_run(&p["headRefOid"]));
+            } else if (number == 473 && !matches!(case, "disjoint fix bounds" | "stale draft" | "stale hold" | "action first new member"))
+                // Without assignHolds the poll does not park a requested review.
+                || (number == 471 && case == "review holds off")
+            {
+                p["reviewRequests"]["nodes"] = json!([{"requestedReviewer":{"login":config().operator}}]);
+            }
+            fake.pulls.insert(number, p);
+            if number != 473 || case != "action first new member" {
+                listed.push(json!({"number":number,"user":{"login":BOT},"head":{"sha":head},"base":{"sha":base},"draft":draft,"labels":labels}));
+            }
+            fake.page(&format!("repos/{REPO}/pulls/{number}/files?per_page=100"), None, None,
+                json!(paths.into_iter().map(|filename| json!({"filename":filename})).collect::<Vec<_>>()));
+            let comments = if selected && case == "active" {
+                fake.page(&format!("repos/{}/actions/runs/7", config().dispatch_repo), None, None, json!({"status":"in_progress"}));
+                json!([{"id":7,"user":{"login":BOT},"body":marker_body(&json!({"rounds":1,"run":7,"sha":head}),"Fix round") }])
+            } else if selected && case == "claimed" {
+                json!([{"id":7,"user":{"login":BOT},"body":format!("<!-- {CLAIM}: {} -->", json!({"from":"none","round":1,"sha":head}))}])
+            } else { json!([]) };
+            fake.page(&format!("repos/{REPO}/issues/{number}/comments?per_page=100"), None, None, comments);
+        }
+        if case == "late dependency hold" {
+            fake.page("repos/other/repo/issues/12", None, None, json!({"number":12,"state":"open"}));
+        }
+        if case == "unrelated blocker" {
+            // The ordinary conservative hold sees an apparent overlap which
+            // the full decisions do not substantiate.
+            fake.page(&format!("repos/{REPO}/pulls/470/files?per_page=100"), None, None, json!([{"filename":"b"}]));
+        }
+        let listing = format!("repos/{REPO}/pulls?state=open&per_page=100");
+        if case == "aged" {
+            listed.reverse();
+        }
+        fake.page(&listing, None, None, json!(listed));
+        if case == "census truncated" {
+            fake.rest.get_mut(&format!("{API_ROOT}{listing}")).unwrap().2 = Some(format!("<{API_ROOT}{listing}&page=2>; rel=\"next\""));
+        }
+        let dispatcher = Fake::default();
+        dispatcher.answers.borrow_mut().insert(DISPATCHES.into(), vec![(200, json!({"workflow_run_id": 1234}))]);
+        let mut cfg = config();
+        cfg.policy.action_first = action_first;
+        cfg.policy.quiet_waits = case == "action first quiet";
+        if action_first {
+            fake.page(&action_first::approved_path(&cfg), None, None, json!({"incomplete_results":false,"total_count":0,"items":[]}));
+        }
+        cfg.policy.open_pr_cap = Some(2);
+        cfg.policy.rebase_rounds = 2;
+        cfg.policy.assign_holds = case == "unrelated park";
+        cfg.policy.hold_dependencies = dependencies || late_dependency;
+        if matches!(case, "fix bounds" | "disjoint fix bounds") {
+            cfg.policy.fix_bounds = bounds::FixBoundsSet::new(vec![bounds::FixBounds::parse(&format!(
+                "repos = [\"{REPO}\"]\n[outputs]\npush_to_pull_request_branch = {{ branches = [\"dispatch/**\"] }}\n"
+            )).unwrap()]);
+        }
+        cfg.policy.overlap_recovery_hours = (case != "off").then_some(1);
+        let admit_repair = matches!(case, "late hold" | "repair starts" | "claimed");
+        if case == "late hold" {
+            fake.hold_after = Some(1);
+        }
+        if case == "share boundary" {
+            // Measure the ordinary walk's reads before #474, then leave it
+            // exactly the walk's margin there: the diagnostic's scope reads
+            // must not take it, and have no share left after it.
+            let metered = |cfg: &Config, left| {
+                let meter = Metered { fake: &fake, left: Cell::new(left), trace: RefCell::default() };
+                let dispatcher = Metered { fake: &dispatcher, left: Cell::new(usize::MAX), trace: RefCell::default() };
+                let caps = caps::Caps::new(caps::Limits {dispatch: Some(0), writes: Some(0), status_changes: None});
+                let outcome = run_capped(&meter, &meter, cfg, State::default(), (&[], &[REPO.to_owned()]), applying(&dispatcher), Some(&caps), now()).unwrap();
+                (outcome, meter.trace.take())
+            };
+            cfg.policy.overlap_recovery_hours = None;
+            let (_, trace) = metered(&cfg, usize::MAX);
+            let before = trace.iter().position(|t| t.contains("/474") || t.contains("\"number\":474")).unwrap();
+            cfg.policy.overlap_recovery_hours = Some(1);
+            let (outcome, _) = metered(&cfg, before + PULL_SHARE_MARGIN);
+            assert!(!outcome.lines.iter().any(|l| l.contains("request share is spent")), "{:?}", outcome.lines);
+            assert!(outcome.lines.iter().any(|l| l.contains(&format!("{REPO}#474"))), "{:?}", outcome.lines);
+            assert!(outcome.state.overlap_recovery.is_empty());
+            // Unlike a repository with no aged cluster, the deferral is said.
+            assert!(outcome.lines.iter().any(|l| l.starts_with("overlap recovery: ") && l.contains(" scope check(s) deferred for lack of budget")), "{:?}", outcome.lines);
+            assert!(fake.writes.borrow().is_empty());
+            continue;
+        }
+        let run = |fake: &Fake, state, at| {
+            let admit_repair = admit_repair || (late_dependency && at > now());
+            let caps = caps::Caps::new(caps::Limits {dispatch: Some(usize::from(admit_repair)), writes: Some(if admit_repair || (case == "disjoint merge" && at > now()) { 8 } else { 0 }), status_changes: None});
+            run_capped(fake, fake, &cfg, state, (&[], &[REPO.to_owned()]), applying(&dispatcher), Some(&caps), at).unwrap()
+        };
+        let new_member = (case == "action first new member").then(|| fake.pulls.remove(&473).unwrap());
+        let mut state = State::default();
+        if case == "action first quiet" {
+            state.bind_responses("same quiet scope");
+        }
+        let first = run(&fake, state, now());
+        if let Some(new_member) = new_member {
+            fake.pulls.insert(473, new_member);
+        }
+        if case == "claimed" {
+            assert!(first.lines.iter().any(|l| l.contains("another pass went first")), "{:?}", first.lines);
+        }
+        if case == "repair starts" {
+            assert!(first.state.overlap_recovery.is_empty());
+            assert_eq!(first.dispatched, 1, "{:?}", first.lines);
+            continue;
+        }
+        // A hosted export carries only the diagnostic history, not cached
+        // responses or the credential scope.
+        let saved = first.state.to_json();
+        let mut projected = json!({"schema":saved["schema"],"interval_seconds":saved["interval_seconds"]});
+        if let Some(history) = saved.get("overlap_recovery") {
+            projected["overlap_recovery"] = history.clone();
+        }
+        if case == "action first quiet" {
+            assert!(first.state.quiet_waits.contains_key(&quiet::key(REPO, 473)), "{:?}", first.lines);
+            projected = saved;
+        }
+        let mut restored = State::from_json(&projected).unwrap();
+        restored.bind_responses(if case == "action first quiet" { "same quiet scope" } else { "cold hosted scope" });
+        if late_dependency {
+            assert_eq!(first.state.overlap_recovery.len(), 1, "{case}: {:?}", first.lines);
+            // The initial decision and take() both see no dependency. The
+            // round's fresh check sees the prerequisites change just in time.
+            fake.read_answers.borrow_mut().insert(
+                format!("{API_ROOT}repos/{REPO}/issues/470/dependencies/blocked_by?per_page=11"),
+                vec![json!([]), json!([]), json!([{"number":12,"repository_url":format!("{API_ROOT}repos/other/repo")}])],
+            );
+        }
+        // Only the second census disagrees with the full PR decision.
+        match case {
+            "stale excluded head" => {
+                let mut rows = fake.rest[&format!("{API_ROOT}{listing}")].3.clone();
+                rows[3]["head"]["sha"] = json!("f".repeat(40));
+                fake.read_answers.borrow_mut().insert(format!("{API_ROOT}{listing}"), vec![rows]);
+            }
+            "stale draft" => fake.pulls.get_mut(&473).unwrap()["isDraft"] = json!(false),
+            "stale hold" => fake.pulls.get_mut(&473).unwrap()["labels"]["nodes"] = json!([]),
+            _ => (),
+        }
+        let second = run(&fake, restored, now() + Duration::hours(1));
+        let prefix = format!("{REPO}: overlap recovery for ");
+        let holds = |outcome: &Outcome| {
+            outcome.lines.iter().filter(|l| l.starts_with(&prefix)).cloned().collect::<Vec<_>>()
+        };
+        assert!(holds(&first).is_empty(), "{case}");
+        let members: &[u64] = match case {
+            "aged" | "disjoint fix bounds" | "unrelated park" | "review holds off" | "dependency hold" | "dependency closed" | "action first quiet" => &[470, 471, 472],
+            "parked" => &[471, 472],
+            _ => &[],
+        };
+        if case == "action first quiet" {
+            assert!(second.lines.iter().any(|l| l.contains("quietWaits decided 1 ")), "{:?}", second.lines);
+        }
+        if case == "action first new member" {
+            assert_eq!(first.state.overlap_recovery.len(), 1, "{:?}", first.lines);
+            assert!(second.state.overlap_recovery.is_empty(), "{:?}", second.lines);
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#473 ")) && l.contains("open-pr-cap: land")), "{:?}", second.lines);
+        }
+        if matches!(case, "stale excluded head" | "stale draft" | "stale hold") {
+            assert_eq!(first.state.overlap_recovery.len(), 1, "{case}: {:?}", first.lines);
+            assert!(second.state.overlap_recovery.is_empty(), "{case}: {:?}", second.lines);
+            if matches!(case, "stale draft" | "stale hold") {
+                assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#473 ")) && l.contains("open-pr-cap: land")), "{:?}", second.lines);
+            }
+        }
+        if case == "disjoint merge" {
+            // The cluster aged against the base that #474 then moved.
+            assert_eq!(first.state.overlap_recovery.len(), 1, "{:?}", first.lines);
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("merge {REPO}#474: ")) && l.ends_with(" -> merged")), "{:?}", second.lines);
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#471 ")) && l.contains("open-pr-cap: land")), "{:?}", second.lines);
+            assert!(second.state.overlap_recovery.is_empty(), "{:?}", second.lines);
+            let writes = fake.writes.borrow();
+            assert!(writes.len() == 1 && writes[0].0.contains("mergePullRequest"), "{writes:?}");
+            assert!(dispatcher.writes.borrow().is_empty());
+            continue;
+        }
+        if case == "disjoint fix bounds" {
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#474 ")) && l.contains("open-pr-cap: land") && l.contains("#473")), "{:?}", second.lines);
+        }
+        if dependencies {
+            let reason = match case {
+                "dependency hold" => "blocked by other/repo#12",
+                "dependency closed" => "dependency hold: other/repo#12 closed without completion/merge",
+                _ => "dependency hold:",
+            };
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#473 blocked: {reason}"))), "{case}: {:?}", second.lines);
+        }
+        if late_dependency {
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#470 ")) && l.contains(if case == "late dependency hold" { "not started: blocked by other/repo#12" } else { "not started: dependency hold:" })), "{case}: {:?}", second.lines);
+            assert!(second.state.overlap_recovery.is_empty(), "{case}");
+        }
+        let expected = if members.is_empty() {
+            vec![]
+        } else {
+            let pulls = members.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ");
+            let heads = members.iter().map(|n| format!("#{n}@{n:040x}")).collect::<Vec<_>>().join(", ");
+            vec![format!("{prefix}{pulls} held: caller must preserve ordered commits when opening one checked replacement PR; observed base {base}; source heads in rebuild order: {heads}")]
+        };
+        assert_eq!(holds(&second), expected, "{case}: {:?}", second.lines);
+        if matches!(case, "failing ci" | "fix bounds") {
+            assert!(second.lines.iter().any(|l| l.starts_with(&format!("{REPO}#471 ")) && l.contains("wait: open-pr-cap: land")), "{:?}", second.lines);
+            assert!(second.state.overlap_recovery.is_empty());
+        }
+        if !members.is_empty() {
+            assert_eq!(second.state.overlap_recovery.len(), 1);
+            assert!(second.lines.iter().any(|l| l.contains("wait: open-pr-cap: land")));
+        }
+        assert!(dispatcher.writes.borrow().is_empty(), "{case}");
+        assert!(fake.writes.borrow().is_empty(), "{case}: {:?}", fake.writes.borrow());
+    }
+}
+
 #[test]
 fn open_pr_cap_keeps_landing_work_and_serializes_oldest_paths() {
-    for cap in [None, Some(1), Some(2), Some(3)] {
+    // The pass's policy and a standalone poll's `openPrCap` decide alike.
+    for (cap, standalone, exempt) in [None, Some(1), Some(2), Some(3)].into_iter().flat_map(|cap| [(cap, false, false), (cap, true, false), (cap, false, true)]) {
         for shared in [false, true] {
             for (change, action) in [(json!({}), "merge"), (json!({"contexts":{"ci":{"conclusion":"FAILURE"}}}), "fix"), (json!({"mergeable":CONFLICTING}), "rebase")] {
                 let mut fake = github();
@@ -19,7 +353,13 @@ fn open_pr_cap_keeps_landing_work_and_serializes_oldest_paths() {
                 later["files"] = files(if shared { "src/a.rs" } else { "src/b.rs" });
                 fake.pulls.insert(471, later);
                 fake.page(&format!("repos/{REPO}/issues/471/comments?per_page=100"), None, None, json!([]));
-                let policy = PollPolicy { open_pr_cap:cap, rebase_rounds:2, ..PollPolicy::default() };
+                let policy = if standalone {
+                    let mut value = json!({"rebaseRounds": 2});
+                    if let Some(cap) = cap { value["openPrCap"] = cap.into(); }
+                    PollPolicy::from_json(&value).unwrap()
+                } else {
+                     PollPolicy { open_pr_cap:cap, open_pr_cap_exempt: exempt.then(|| REPO.to_ascii_lowercase()).into_iter().collect(), rebase_rounds:2, ..PollPolicy::default() }
+                };
                 let mut first = change;
                 first["files"] = files("src/a.rs");
                 let (out, _, _) = applied_policy(fake, policy, first, json!({"rounds":0}));
@@ -27,7 +367,7 @@ fn open_pr_cap_keeps_landing_work_and_serializes_oldest_paths() {
                 assert_eq!(out.steps[0].number, 470);
                 assert_eq!(out.steps[0].action, action, "{cap:?}/{shared}: {:?}", out.lines);
                 // A ready head merges past older overlapping work (#1035).
-                let held = shared && action != "merge" && cap.is_some_and(|cap| cap <= 2);
+                 let held = !exempt && shared && action != "merge" && cap.is_some_and(|cap| cap <= 2);
                 assert_eq!(out.steps[1].action, if held { "wait" } else { action }, "{cap:?}/{shared}/{action}: {:?}", out.lines);
                 if held { assert!(out.steps[1].reason.contains("open-pr-cap: land")); }
             }
@@ -130,9 +470,11 @@ fn assert_no_operator_park(fake: &Fake, dispatcher: &Fake) {
 
 #[test]
 fn recovery_exhausted_rounds_dispatch_triage_without_operator_parking() {
+    let draft = json!({"isDraft": true, "body": checkpointed("cap")});
     for (name, change, state) in [
         ("fix", json!({"contexts": {"ci": {"conclusion": "FAILURE"}}}), json!({"rounds": FIX_ROUNDS, "sha": "older"})),
-        ("continuation", json!({"isDraft": true, "body": "```checkpoint\n{\"reason\":\"cap\",\"done\":\"half\",\"left\":\"rest\",\"next\":\"finish\"}\n```"}), json!({"rounds": 0, "continued": 3, "sha": "older"})),
+        ("continuation", draft.clone(), json!({"rounds": 0, "continued": CONTINUATION_ROUNDS, "sha": "older"})),
+        ("continuation unchanged", draft, json!({"rounds": 0, "continued": CONTINUATION_ROUNDS, "continuing": true, "sha": HEAD, "at": "2026-10-10T00:00:00Z"})),
         ("rebase", json!({"mergeable": CONFLICTING}), json!({"rounds": 0, "rebased": 2, "sha": "older"})),
         ("unfinished", json!({"isDraft": true, "title": "[partial: incomplete] Work", "body": "**Partial work.**"}), json!({"rounds": 0, "continued": 3, "sha": "older"})),
     ] {
@@ -147,11 +489,137 @@ fn recovery_exhausted_rounds_dispatch_triage_without_operator_parking() {
         let writes = dispatcher.writes.borrow();
         assert_eq!(writes.len(), 1, "{name}");
         assert_eq!(writes[0].1["inputs"]["kind"], "triage");
-        assert!(writes[0].1["inputs"]["task"].as_str().unwrap().contains("independently checked"));
+        let task = writes[0].1["inputs"]["task"].as_str().unwrap();
+        assert!(task.contains("independently checked"));
+        if name.starts_with("continuation") {
+            assert!(task.contains("hit its continuation cap"), "{name}: {task}");
+            assert!(task.contains("\"decision\":\"replan\""), "{name}: {task}");
+            assert!(!task.contains("more-rounds"), "{name}: {task}");
+        }
         let saved = fake.writes.borrow().iter().rev().find_map(|(_, b)| parse_marker(MARKER, text(b, "/body"))).unwrap();
         assert_eq!(saved["recovery"]["run"], 1234);
         let read = find_marker(&[json!({"id": 99, "user": {"login": BOT}, "body": marker_body(&saved, "Triage")})], BOT);
         assert!(read.recovery.is_some());
+    }
+}
+
+#[test]
+fn recovery_capped_checkpoint_cannot_grant_more_rounds() {
+    for (continued, attempts, expected) in [
+        (1, 1, "triage-grant"),
+        (CONTINUATION_ROUNDS, 1, "triage"),
+        (CONTINUATION_ROUNDS, 2, "wait"),
+    ] {
+        let mut fake = github();
+        fake.pulls.insert(470, pull("pull-470", json!({"isDraft": true, "body": checkpointed("cap")})));
+        let state = json!({"rounds": 0, "continued": continued, "sha": "older", "recovery": {"head": HEAD, "run": 1234, "at": "2026-10-12T01:00:00Z", "granted": false, "pending": true, "attempts": attempts}});
+        let disposition = json!({"head": HEAD, "run": 1234, "decision": "more-rounds", "reason": "try again", "question": null});
+        let result = json!({"id": 6, "user": {"login": BOT}, "body": format!("```agent-board-pr-triage\n{disposition}\n```")});
+        let (out, fake, dispatcher) = recovery_result_pass(fake, result, state, json!({}));
+        assert_eq!(out.errors, 0, "{:?}", out.lines);
+        assert_eq!(out.steps[0].action, expected, "{:?}", out.lines);
+        assert_no_operator_park(&fake, &dispatcher);
+        let dispatches = dispatcher.writes.borrow();
+        assert_eq!(dispatches.len(), usize::from(expected == "triage"));
+        let saved = fake.writes.borrow().iter().rev().find_map(|(_, b)| parse_marker(MARKER, text(b, "/body")));
+        match expected {
+            "wait" => {
+                assert!(out.lines.iter().any(|line| line.contains("continuation cap reached")));
+                assert!(fake.writes.borrow().is_empty());
+            }
+            "triage" => {
+                assert_eq!(dispatches[0].1["inputs"]["kind"], "triage");
+                let saved = saved.unwrap();
+                assert_eq!(saved["continued"], continued);
+                assert_eq!(saved["recovery"]["granted"], false);
+                assert_eq!(saved["recovery"]["attempts"], 2);
+            }
+            _ => {
+                let saved = saved.unwrap();
+                assert!(saved.get("continued").is_none());
+                assert_eq!(saved["continued_before_grant"], continued);
+                assert_eq!(saved["recovery"]["granted"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_renews_untested_rounds_without_extending_the_checkpoint_cap() {
+    let mut cfg = config();
+    cfg.policy = recovery_policy();
+    cfg.policy.no_merge = vec![REPO.into()];
+    cfg.policy.continuation.untested = Some("devspace-rhel10-64".into());
+    let mut draft = pull("pull-470", json!({"isDraft": true, "body": "Decode.\n\nThe build could not run here."}));
+    draft["commits"]["nodes"][0]["commit"]["message"] = "Decode\n\nThe build could not run here.".into();
+    let checkpoint = json!({"body": checkpointed("cap")});
+    let reservation = json!({"rounds": 0, "continued": CONTINUATION_ROUNDS, "sha": "older", "recovery": {"head": HEAD, "run": 1234, "at": "2026-10-12T01:00:00Z", "granted": false, "pending": true, "attempts": 1}});
+    let disposition = json!({"head": HEAD, "run": 1234, "decision": "more-rounds", "reason": "try again"});
+    let result = json!({"id": 6, "user": {"login": BOT}, "body": format!("```agent-board-pr-triage\n{disposition}\n```")});
+    for late_checkpoint in [false, true] {
+        let mut fake = github();
+        fake.pulls.insert(470, draft.clone());
+        if late_checkpoint {
+            fake.late_pull_fields = Some(checkpoint.clone());
+        }
+        let (first, fake, dispatcher) = recovery_result_pass_with(&cfg, State::default(), fake, result.clone(), reservation.clone(), json!({}));
+        assert_eq!(first.errors, 0, "{:?}", first.lines);
+        assert_eq!(first.steps[0].action, "triage-grant", "{:?}", first.lines);
+        assert!(dispatcher.writes.borrow().is_empty());
+        let (saved, result) = if late_checkpoint {
+            assert!(first.lines.iter().any(|line| line.contains("not granted: draft is at its continuation cap")), "{:?}", first.lines);
+            assert!(fake.writes.borrow().is_empty());
+            (reservation.clone(), result.clone())
+        } else {
+            let saved = fake.writes.borrow().iter().rev().find_map(|(_, b)| parse_marker(MARKER, text(b, "/body"))).unwrap();
+            assert!(saved.get("continued").is_none());
+            assert_eq!(saved["continued_before_grant"], CONTINUATION_ROUNDS);
+            assert_eq!(saved["recovery"]["granted"], true);
+            (saved, Value::Null)
+        };
+        let state = State::from_json(&first.state.to_json()).unwrap();
+        // A checkpoint on the next pass must re-plan, whether the grant was
+        // already written or the final reread rejected it on the same head.
+        for (checkpointed_next, checkpoint_on_reread) in [(false, false), (true, false), (true, true)] {
+            if late_checkpoint && (!checkpointed_next || checkpoint_on_reread) { continue; }
+            let poll = |poll_state, checkpointed, reread| {
+                let mut fake = github();
+                let mut next = draft.clone();
+                if checkpointed { next["body"] = checkpoint["body"].clone(); }
+                if reread { fake.late_pull_fields = Some(checkpoint.clone()); }
+                fake.pulls.insert(470, next);
+                recovery_result_pass_with(&cfg, poll_state, fake, result.clone(), saved.clone(), json!({}))
+            };
+            let (out, fake, dispatcher) = if checkpoint_on_reread {
+                let (out, fake, dispatcher) = poll(state.clone(), false, true);
+                assert_eq!(out.errors, 0, "{:?}", out.lines);
+                assert!(out.lines.iter().any(|line| line.contains("draft is at its checkpoint continuation cap")), "{:?}", out.lines);
+                assert!(fake.writes.borrow().is_empty());
+                assert!(dispatcher.writes.borrow().is_empty());
+                poll(State::from_json(&out.state.to_json()).unwrap(), true, false)
+            } else {
+                poll(state.clone(), checkpointed_next, false)
+            };
+            assert_eq!(out.errors, 0, "{:?}", out.lines);
+            assert_no_operator_park(&fake, &dispatcher);
+            let writes = dispatcher.writes.borrow();
+            assert_eq!(writes.len(), 1, "{:?}", out.lines);
+            let saved = fake.writes.borrow().iter().rev().find_map(|(_, b)| parse_marker(MARKER, text(b, "/body"))).unwrap();
+            if checkpointed_next {
+                assert_eq!(out.steps[0].action, "triage", "{:?}", out.lines);
+                assert_eq!(writes[0].1["inputs"]["kind"], "triage");
+                assert_eq!(saved["recovery"]["attempts"], 2);
+                assert_eq!(saved["recovery"]["granted"], !late_checkpoint);
+            } else {
+                assert_eq!(out.steps[0].action, "continue", "{:?}", out.lines);
+                let inputs = &writes[0].1["inputs"];
+                assert_eq!(inputs["kind"], "fix");
+                assert_eq!(inputs["runner"], "devspace-rhel10-64");
+                assert!(text(inputs, "/task").contains("reason: untested"));
+                assert_eq!(saved["continued"], 1);
+                assert_eq!(saved["continued_before_grant"], CONTINUATION_ROUNDS);
+            }
+        }
     }
 }
 
@@ -219,9 +687,13 @@ fn recovery_serializes_overlapping_queue_paths_but_not_disjoint_entries() {
     }
 }
 
-fn recovery_result_pass(mut fake: Fake, result: Value, state: Value, run_change: Value) -> (Outcome, Fake, Fake) {
+fn recovery_result_pass(fake: Fake, result: Value, state: Value, run_change: Value) -> (Outcome, Fake, Fake) {
     let mut cfg = config();
     cfg.policy = recovery_policy();
+    recovery_result_pass_with(&cfg, State::default(), fake, result, state, run_change)
+}
+
+fn recovery_result_pass_with(cfg: &Config, poll_state: State, mut fake: Fake, result: Value, state: Value, run_change: Value) -> (Outcome, Fake, Fake) {
     let mut run_value = json!({"id": 1234, "repository": {"full_name": cfg.dispatch_repo}, "path": ".github/workflows/dispatch.yml", "event": DISPATCH_EVENT, "head_branch": DISPATCH_REF, "status": "completed", "conclusion": "success"});
     for (key, value) in run_change.as_object().unwrap() { run_value[key] = value.clone(); }
     fake.page(&format!("repos/{}/actions/runs/1234", cfg.dispatch_repo), None, None, run_value);
@@ -229,7 +701,7 @@ fn recovery_result_pass(mut fake: Fake, result: Value, state: Value, run_change:
     if !result.is_null() { comments.push(result); }
     fake.rest.get_mut(&format!("{API_ROOT}repos/{REPO}/issues/470/comments?per_page=100")).unwrap().3 = json!(comments);
     let dispatcher = Fake::default();
-    let out = run(&fake, &fake, &cfg, State::default(), &[], &[REPO.into()], applying(&dispatcher), now()).unwrap();
+    let out = run(&fake, &fake, cfg, poll_state, &[], &[REPO.into()], applying(&dispatcher), now()).unwrap();
     (out, fake, dispatcher)
 }
 
