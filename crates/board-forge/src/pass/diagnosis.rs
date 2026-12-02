@@ -121,7 +121,7 @@ trait Effects {
 /// receipt considered.
 fn diagnose<'r>(
     receipts: impl IntoIterator<Item = &'r Value>,
-    (cap, bot, apply): (usize, &str, bool),
+    (cap, bot, footer, apply): (usize, &str, &crate::Footer, bool),
     ours: impl Fn(&str) -> bool,
     caps: &Caps,
     effects: &mut impl Effects,
@@ -188,10 +188,7 @@ fn diagnose<'r>(
         let body = format!(
             "{marker}\nThe board pass started a diagnosis of pull request {}#{}, whose fix rounds \
              stopped at head {}. It comments here once; the comment is advisory.\n\n{}",
-            subject.repository,
-            subject.pull,
-            subject.head,
-            crate::Footer::default()
+            subject.repository, subject.pull, subject.head, footer
         );
         let id = match effects.comment(&issue, &body) {
             Ok(id) => id,
@@ -291,7 +288,7 @@ impl<C: Rest + Transport> Scheduler<'_, C> {
             target: self.config.target(git_ref),
         };
         let config = self.config;
-        let within = (cap, config.bot.as_str(), self.apply);
+        let within = (cap, config.bot.as_str(), &config.generated_by, self.apply);
         let ours = |repo: &str| poll::our_space(&config.dispatch_repo, &config.bot, repo);
         let lines = diagnose(&receipts, within, ours, self.caps, &mut forge);
         for line in lines {
@@ -495,6 +492,8 @@ mod tests {
             ),
         ];
         let ours = |repo: &str| repo.starts_with("cgwalters-forge/");
+        // Markers are signed with the configured generatedBy, not the default.
+        let footer = crate::Footer::from_json(Some(&json!("Generated-by: diagnosis"))).unwrap();
         for (case, receipts, cap, dispatch, issues, expected) in cases {
             for apply in [false, true] {
                 let mut fake = Fake::default();
@@ -514,7 +513,13 @@ mod tests {
                     dispatch,
                     ..Default::default()
                 });
-                let lines = diagnose(&receipts, (cap, BOT, apply), ours, &caps, &mut fake);
+                let lines = diagnose(
+                    &receipts,
+                    (cap, BOT, &footer, apply),
+                    ours,
+                    &caps,
+                    &mut fake,
+                );
                 assert_eq!(lines.len(), expected.len(), "{case}: {lines:?}");
                 for (line, (preview, applied)) in lines.iter().zip(&expected) {
                     let suffix = if apply { applied } else { preview };
@@ -543,6 +548,7 @@ mod tests {
                         body.starts_with(&format!("<!-- {DIAGNOSIS_MARKER}: {REPO}#")),
                         "{case}"
                     );
+                    assert!(body.ends_with(&format!("\n\n{footer}")), "{case}: {body}");
                     let inputs = &start["inputs"];
                     assert_eq!(inputs["repo"], REPO, "{case}");
                     assert_eq!(inputs["item"], n.to_string(), "{case}");
