@@ -1,12 +1,18 @@
 //! `agent-board pass` (docs/pass.md): the scheduled pass, previewed or applied.
+use crate::poll::{escape_stalled_head_delimiter, write_decision};
 use anyhow::{Context, Result, bail, ensure};
 use board_forge::caps::Limits;
 use board_forge::github::Client;
 use board_forge::github::{GraphQl, Transport};
-use board_forge::pass::{self, Config, Mode, PassRun, Recorder, Replay, Report, Seeded};
+use board_forge::pass::{
+    self, Config, Mode, PassRun, Recorder, Replay, Report, ResponseCache, Seeded,
+};
 use board_forge::poll::{Rest, State, bounds::FixBoundsSet};
 use std::time::{Duration, Instant};
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use tokio::runtime::Runtime;
 
 #[derive(clap::Args)]
@@ -17,6 +23,12 @@ pub struct Pass {
     /// The pass configuration (docs/pass.md), from a trusted default-branch checkout [default: .github/pass.json in the current directory]. Credentials come from GH_TOKEN, GITHUB_TOKEN or gh auth token (in that order), never the file; DISPATCH_TOKEN overrides the token for starts.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Keep GitHub responses in a separate disposable file instead of the configured state file. A live preview reads it; only --apply replaces it. Restore only a trusted previous pass's file.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check_config", "record", "replay"])]
+    pub cache: Option<PathBuf>,
+    /// Positive byte budget for --cache entries (default 25165824 bytes, or 24 MiB).
+    #[arg(long, value_name = "BYTES", requires = "cache", value_parser = cache_bytes)]
+    pub cache_bytes: Option<usize>,
     /// Decide only this open GitHub PR through stage 2, skipping all other scheduling and publication. Preview by default; --apply retains pacing, holds, overlap, leases, WIP, bounds and caps. The repository must be followed by the trusted config. Example: agent-board pass --pull 'OWNER/REPO#123'; apply locally with --apply --max-dispatch 1 --max-writes 3.
     #[arg(long, value_name = "OWNER/REPO#N", conflicts_with = "check_config")]
     pub pull: Option<board_forge::poll::PullSelector>,
@@ -38,6 +50,9 @@ pub struct Pass {
     /// Preview a recorded pass (a replay fixture) at its clock instead of reading the forge; needs no token. A Forgejo fixture replays only on the instance it was recorded on. On GitHub, with --record, it seeds the recording instead: its answers stand in for live reads, such as a usage snapshot the token cannot read or the broker's /usage.
     #[arg(long, value_name = "FILE", conflicts_with = "apply")]
     pub replay: Option<PathBuf>,
+    /// Replay the GitHub pass shuffle with this unsigned 64-bit seed, overriding the recording's seed.
+    #[arg(long, value_name = "N", requires = "replay", conflicts_with = "record")]
+    pub seed: Option<u64>,
     /// During GitHub replay, count charged REST root reads by normalized path and repeated successful decision metadata reads.
     #[arg(long, requires = "replay", conflicts_with = "record")]
     pub attribute_rest_root: bool,
@@ -47,6 +62,9 @@ pub struct Pass {
     /// Only check --config and --fix-bounds as a pass would, and exit. Explicit repository lists need no token or forge reads; organization entries need GH_TOKEN to resolve their bounded listing before policy validation. For a caller's pull request CI, so a configuration the pass refuses fails review instead of every pass after merge.
     #[arg(long, conflicts_with_all = ["apply", "replay", "record"])]
     pub check_config: bool,
+    /// Where the pass fails, write its outcome (docs/pass/outcome.md) to FILE, which must not exist yet: its run, mode, result and confirmed starts as an agent-board/passes/v1 document. Writes nothing to the forge. GitHub live passes only.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check_config", "record", "replay"])]
+    pub passes_out: Option<PathBuf>,
     /// Show repository resolution details as well as counts.
     #[arg(long)]
     pub verbose: bool,
@@ -55,9 +73,125 @@ pub struct Pass {
 /// What `pass --check-config` prints for a configuration the pass accepts.
 const CONFIG_OK: &str = "pass: configuration ok";
 
+fn cache_bytes(text: &str) -> Result<usize> {
+    let bytes = text.parse()?;
+    ensure!(bytes > 0, "cache bytes must be positive");
+    Ok(bytes)
+}
+
+/// Do not let the disposable cache replace another pass input or output.
+fn check_cache_path(
+    cache: &Path,
+    config_path: &Path,
+    config: &Config,
+    bounds: &[PathBuf],
+) -> Result<()> {
+    ensure!(
+        config.forgejo_board().is_none(),
+        "unsupported_capability: --cache: GitHub-only"
+    );
+    config
+        .state
+        .as_deref()
+        .context("--cache requires a state path in the pass config")?;
+    check_output_path("--cache", cache, config_path, config, bounds, &[], false)
+}
+
+/// Do not let the file `option` writes replace or alias another pass input
+/// or output, `others` included: the pass's own files, and their SQLite
+/// companions, which would make the store look damaged and be rebuilt.
+/// With `fold_case`, also refuse paths that differ only in ASCII case.
+fn check_output_path(
+    option: &str,
+    output: &Path,
+    config_path: &Path,
+    config: &Config,
+    bounds: &[PathBuf],
+    others: &[&Path],
+    fold_case: bool,
+) -> Result<()> {
+    #[cfg(unix)]
+    fn same_file(left: &Path, right: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (left.metadata(), right.metadata()) {
+            (Ok(left), Ok(right)) => (left.dev(), left.ino()) == (right.dev(), right.ino()),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn same_file(_left: &Path, _right: &Path) -> bool {
+        false // Existing paths are compared after canonicalization below.
+    }
+
+    fn destination(option: &str, path: &Path) -> Result<PathBuf> {
+        // Writing through a dangling link can create an alias that
+        // canonicalize cannot resolve before the pass writes.
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            ensure!(
+                !metadata.is_symlink(),
+                "{option} and other pass file paths must not be symlinks: {}",
+                path.display()
+            );
+        }
+        if let Ok(resolved) = path.canonicalize() {
+            return Ok(resolved);
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path.file_name().context("expected a file path")?;
+        Ok(parent
+            .canonicalize()
+            .unwrap_or(std::path::absolute(parent)?)
+            .join(name))
+    }
+    let output = destination(option, output)?;
+    let store = config.store.as_deref().map(Path::new);
+    let companions = store.map(board_forge::store::companion_paths);
+    // The pass never writes the configuration, so a link to it may resolve.
+    let config_path = config_path.canonicalize().unwrap_or(config_path.into());
+    for path in [
+        Some(config_path.as_path()),
+        config.state.as_deref().map(Path::new),
+        store,
+        config.living_status.as_deref().map(Path::new),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(bounds.iter().map(PathBuf::as_path))
+    .chain(companions.iter().flatten().map(PathBuf::as_path))
+    .chain(others.iter().copied())
+    {
+        // Before either file exists, identity cannot reveal an alias through
+        // case folding, so refuse spellings that differ only in ASCII case.
+        let other = destination(option, path)?;
+        let alias = if fold_case {
+            output
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&other.to_string_lossy())
+        } else {
+            output == other
+        };
+        ensure!(
+            !alias && !same_file(&output, path),
+            "{option} must differ from {}",
+            path.display()
+        );
+    }
+    // Before either spelling exists, file identity cannot reveal an alias
+    // through case folding or another mount of the store's directory.
+    ensure!(
+        store.is_none() || !board_forge::store::has_companion_suffix(&output),
+        "{option} must not use a SQLite companion suffix when store is configured"
+    );
+    Ok(())
+}
+
 #[derive(clap::Subcommand)]
 pub enum PassCommand {
-    /// After an applying pass in GitHub Actions (GITHUB_REPOSITORY, GITHUB_RUN_ID): wait until --wait-minutes after this run started, wake optional stale auxiliary workflows, then dispatch --workflow unless a newer applying run of it on --branch is still to finish; GH_TOKEN needs actions: write (docs/pass.md#the-next-pass).
+    /// After an applying pass in GitHub Actions (GITHUB_REPOSITORY, GITHUB_RUN_ID): wait until --wait-minutes after this run started, wake optional stale auxiliary workflows, then dispatch --workflow unless a newer applying run of it on --branch is still to finish; GH_TOKEN needs actions: write (docs/pass/next-pass.md#the-next-pass).
     Next(Next),
 }
 
@@ -177,7 +311,7 @@ fn record_pass<C: Rest + Transport + GraphQl + pass::Broker>(
     let preview = (Mode::Preview, limits);
     let pass = pass::run(&recorder, &recorder, config, State::default(), preview, now);
     let report = runtime.block_on(pass)?;
-    std::fs::write(path, recorder.fixture(now)?)
+    std::fs::write(path, recorder.fixture_with_seed(now, report.shuffle_seed)?)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(report)
 }
@@ -213,6 +347,41 @@ fn own_run() -> Result<PassRun> {
     board_forge::poll::validate_repository(&repository).context("GITHUB_REPOSITORY")?;
     let id = var("GITHUB_RUN_ID")?.parse().context("GITHUB_RUN_ID")?;
     Ok(PassRun { repository, id })
+}
+
+/// `GITHUB_RUN_ATTEMPT`, where it names one.
+fn run_attempt() -> Option<u64> {
+    std::env::var("GITHUB_RUN_ATTEMPT").ok()?.parse().ok()
+}
+
+/// Refuse `path` for --passes-out where anything, a link included, is
+/// there before the pass, so a file left from an earlier pass is never
+/// taken for this one's outcome.
+fn check_absent(path: &Path) -> Result<()> {
+    ensure!(
+        std::fs::symlink_metadata(path).is_err(),
+        "--passes-out must name a file that does not exist yet: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Write `value` to `path` as a new file: never over the pass's state,
+/// store, configuration or any other file, whatever path it is given.
+/// Owner-only, since the record names private repositories' issues and runs.
+fn write_new(path: &Path, value: &serde_json::Value) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create new file {}", path.display()))?;
+    file.write_all(&serde_json::to_vec(value)?)
+        .with_context(|| format!("write {}", path.display()))
 }
 
 /// Forgejo exports its own Actions variables and GitHub-compatible aliases.
@@ -266,6 +435,14 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
         args.pull.is_none() || config.forgejo_board().is_none(),
         "unsupported_capability: --pull: GitHub-only"
     );
+    ensure!(
+        !config.public_state || !args.apply || args.pull.is_none(),
+        "publicState cannot be used with --apply --pull"
+    );
+    ensure!(
+        !config.public_state || args.cache.is_none(),
+        "publicState cannot be used with --cache, which keeps private responses"
+    );
     config.pull = args.pull.clone();
     if !args.check_config {
         eprintln!("{}", config.off_feature_summary());
@@ -285,6 +462,22 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
     } else {
         args.fix_bounds.clone()
     };
+    if let Some(cache) = &args.cache {
+        check_cache_path(cache, path, &config, &bounds)?;
+    }
+    if let (Some(out), None) = (&args.passes_out, config.forgejo_board()) {
+        check_absent(out)?;
+        let cache = args.cache.as_deref();
+        check_output_path(
+            "--passes-out",
+            out,
+            path,
+            &config,
+            &bounds,
+            cache.as_slice(),
+            true,
+        )?;
+    }
     if let Some(board) = config.forgejo_board() {
         // Stop unsupported operations before opening files or looking up any
         // credentials, including the GitHub apply/record/replay paths below.
@@ -303,6 +496,16 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                 args.attribute_rest_root,
                 "--attribute-rest-root",
                 "REST root attribution is GitHub-only",
+            ),
+            (
+                args.seed.is_some(),
+                "--seed",
+                "the pass shuffle is GitHub-only",
+            ),
+            (
+                args.passes_out.is_some(),
+                "--passes-out",
+                "the pass outcome is GitHub-only",
             ),
         ] {
             ensure!(!supplied, "unsupported_capability: {option}: {reason}");
@@ -375,7 +578,7 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
             config.resolve(&client, &mut lines)?;
             for line in lines {
                 if args.verbose || !line.starts_with("repositories: detail ") {
-                    eprintln!("{line}");
+                    eprintln!("{}", escape_stalled_head_delimiter(&line));
                 }
             }
         }
@@ -398,16 +601,17 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
         Some(path) => {
             let value = serde_json::from_str(&read(path)?)
                 .with_context(|| format!("decode {}", path.display()))?;
-            Some(Replay::from_json(&value)?)
+            Some(Replay::from_json_with_seed(&value)?)
         }
         None => None,
     };
     let report = match (&replay, &args.record) {
-        (Some(replay), None) => runtime.block_on(pass::run_replay(
+        (Some((replay, seed)), None) => runtime.block_on(pass::run_replay(
             replay,
             &config,
             limits,
             args.attribute_rest_root,
+            args.seed.or(seed.filter(|_| config.shuffle_walk)),
         ))?,
         (seed, record) => {
             let now = time::OffsetDateTime::now_utc();
@@ -416,7 +620,7 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(pass::PASS_SECONDS_LIMIT);
             let client = pass_client()?.retry_within(deadline);
             match (seed, record) {
-                (Some(seed), Some(path)) => {
+                (Some((seed, _)), Some(path)) => {
                     let seeded = Seeded {
                         seed,
                         live: &client,
@@ -433,8 +637,17 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                             lost.join("; ")
                         );
                     }
-                    // Only an applying pass writes the cache; a preview reads it.
-                    let mut state = config.state.as_deref().map(load_state).unwrap_or_default();
+                    // Only an applying pass writes state; a preview reads it.
+                    let mut state = match config.state.as_deref() {
+                        Some(path) if config.public_state => public_start(path, &config.follow),
+                        Some(path) => load_state(path, None),
+                        None => State::default(),
+                    };
+                    let public = state.public;
+                    let cache_bytes = args.cache_bytes.unwrap_or(ResponseCache::DEFAULT_BYTES);
+                    if let Some(path) = &args.cache {
+                        ResponseCache::restore(path, cache_bytes, &mut state);
+                    }
                     if let (true, Some(path)) = (config.change_sweep_hours > 0, &config.store) {
                         state.changes = load_changes(path);
                     }
@@ -446,18 +659,78 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                     let dispatcher = Client::from_var("DISPATCH_TOKEN")
                         .map(|dispatcher| dispatcher.retry_within(deadline));
                     let dispatcher = dispatcher.as_ref().unwrap_or(&client);
-                    let pass = pass::run(&client, dispatcher, &config, state, (mode, limits), now);
-                    let report = runtime.block_on(pass)?;
-                    if let (true, Some(path), Some(state)) =
-                        (args.apply, &config.state, &report.state)
+                    let ran = runtime.block_on(pass::run_with_response_cache(
+                        &client,
+                        dispatcher,
+                        &config,
+                        state,
+                        (mode, limits),
+                        now,
+                        args.cache.as_ref().map(|_| cache_bytes),
+                    ));
+                    let outcome = args.passes_out.as_ref().and_then(|out| {
+                        let document = pass::outcome::document(
+                            mode,
+                            run_attempt(),
+                            (now, time::OffsetDateTime::now_utc()),
+                            ran.as_ref().ok(),
+                        )?;
+                        Some((out, document))
+                    });
+                    let saved = ran.and_then(|mut report| {
+                        let mut cache = None;
+                        if let (true, Some(state_path), Some(public)) =
+                            (args.apply, &config.state, public)
+                        {
+                            save_public_state(state_path, public, &report)?;
+                        } else if let (true, Some(state_path), Some(state)) =
+                            (args.apply, &config.state, &mut report.state)
+                        {
+                            cache = args.cache.as_ref().and_then(|_| ResponseCache::take(state));
+                            let bytes = serde_json::to_vec(&state.to_json())?;
+                            ensure!(
+                                bytes.len() as u64 <= pass::STATE_BYTES,
+                                "pass state exceeds {} bytes",
+                                pass::STATE_BYTES
+                            );
+                            std::fs::write(state_path, bytes)
+                                .with_context(|| format!("write {state_path}"))?;
+                        }
+                        let stored = match (args.apply, &config.store) {
+                            (true, Some(path)) => save_store(path, &report, now),
+                            _ => true,
+                        };
+                        if let (Some(cache_path), Some(cache)) = (&args.cache, cache) {
+                            // The files could not be compared by identity until
+                            // state and store existed (e.g. case-folded aliases),
+                            // so skip the write if the store was not saved.
+                            let saved = if stored {
+                                check_cache_path(cache_path, path, &config, &bounds)
+                                    .and_then(|()| cache.save(cache_path))
+                            } else {
+                                Err(anyhow::anyhow!("the store was not saved"))
+                            };
+                            if let Err(error) = saved {
+                                eprintln!(
+                                    "warning: could not save pass response cache {}: {error:#}",
+                                    cache_path.display()
+                                );
+                            }
+                        }
+                        Ok(report)
+                    });
+                    // Last, once every file the pass writes exists: an alias
+                    // of one that no path check could see before it existed
+                    // (e.g. case folding) then makes the new file's creation
+                    // fail instead of a later write replacing the outcome.
+                    // Only a failed pass has an outcome, and the command fails
+                    // with it, so a write error only warns.
+                    if let Some((out, document)) = outcome
+                        && let Err(error) = write_new(out, &document)
                     {
-                        std::fs::write(path, serde_json::to_vec(&state.to_json())?)
-                            .with_context(|| format!("write {path}"))?;
+                        eprintln!("warning: pass outcome not written: {error:#}");
                     }
-                    if let (true, Some(path)) = (args.apply, &config.store) {
-                        save_store(path, &report, now);
-                    }
-                    report
+                    saved?
                 }
             }
         }
@@ -465,7 +738,7 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
     print_report(&report, out, args.verbose)
 }
 
-/// The pass's client, and `changes`'s (docs/pass.md#local-github-credentials).
+/// The pass's client, and `changes`'s (docs/pass/credentials.md#local-github-credentials).
 pub(crate) fn pass_client() -> Result<Client> {
     Client::from_env_or_else(|| {
         let mut command = std::process::Command::new("gh");
@@ -500,7 +773,7 @@ fn gh_token(mut command: std::process::Command) -> Result<String> {
 
 /// This file is supplied only by the trusted previous pass in the chain.
 /// Missing, oversized or unreadable state costs requests, not availability.
-fn load_state(path: &str) -> State {
+fn load_state(path: &str, public_follow: Option<&[String]>) -> State {
     let load = || -> Result<State> {
         use std::io::Read;
         let file = std::fs::File::open(path)?;
@@ -510,7 +783,11 @@ fn load_state(path: &str) -> State {
             bytes.len() as u64 <= pass::STATE_BYTES,
             "pass state is too large"
         );
-        State::from_json(&serde_json::from_slice(&bytes)?)
+        if let Some(follow) = public_follow {
+            pass::public_state::decode(&bytes, follow)
+        } else {
+            State::from_json(&serde_json::from_slice(&bytes)?)
+        }
     };
     match load() {
         Ok(state) => state,
@@ -519,6 +796,30 @@ fn load_state(path: &str) -> State {
             State::default()
         }
     }
+}
+
+/// Where a `publicState` pass starts, from the first position where the file
+/// is missing or not a public one. Nothing writes the file before the pass
+/// has validated its inputs and run, so a rejected configuration cannot
+/// clobber a file the state path aliases.
+fn public_start(path: &str, follow: &[String]) -> State {
+    let position = load_state(path, Some(follow)).public.unwrap_or_default();
+    pass::public_state::state(position, follow)
+}
+
+/// Written once the pass has validated its inputs and run, whatever failures
+/// it reports; the caller uploads it by its format (docs/pass/public-state.md#public-state).
+/// As with private state, a pass that leaves none, such as one deferred by a
+/// zero request budget, writes nothing.
+fn save_public_state(
+    path: &str,
+    public: pass::public_state::Position,
+    report: &Report,
+) -> Result<()> {
+    if report.state.is_none() {
+        return Ok(());
+    }
+    pass::public_state::save(path.as_ref(), public.after(report))
 }
 
 /// The changes watermarks in the store, read only, for stage 0; none where
@@ -538,7 +839,8 @@ fn load_changes(path: &str) -> Option<board_forge::changes::diff::State> {
 /// changes watermarks in the store.
 /// No decision reads it yet, so a store that cannot be saved only warns:
 /// the pass's own writes are done, and the next pass rebuilds it.
-fn save_store(path: &str, report: &Report, now: time::OffsetDateTime) {
+/// Whether the store was saved.
+fn save_store(path: &str, report: &Report, now: time::OffsetDateTime) -> bool {
     let records = report.records.borrow();
     match board_forge::store::save(std::path::Path::new(path), &records, now) {
         Ok(saved) => {
@@ -553,18 +855,22 @@ fn save_store(path: &str, report: &Report, now: time::OffsetDateTime) {
                 "store: {} dispatch record(s), {} triage verdict(s), {} plan(s), {} hold(s){watermarks}",
                 saved.dispatches, saved.verdicts, saved.plans, saved.holds
             );
+            true
         }
-        Err(error) => eprintln!("warning: store {path} not saved: {error:#}"),
+        Err(error) => {
+            eprintln!("warning: store {path} not saved: {error:#}");
+            false
+        }
     }
 }
 
 fn print_report(report: &Report, out: &mut impl Write, verbose: bool) -> Result<()> {
-    for line in &report.lines {
+    for (index, line) in report.lines.iter().enumerate() {
         if verbose || !line.starts_with("repositories: detail ") {
-            writeln!(out, "{line}")?;
+            write_decision(out, "", line, report.stalled_heads.get(&index))?;
         }
     }
-    writeln!(out, "{}", report.summary_line())?;
+    write_decision(out, "", &report.summary_line(), None)?;
     ensure!(report.failures == 0, "{}", report.failure_summary());
     Ok(())
 }
@@ -573,6 +879,76 @@ fn print_report(report: &Report, out: &mut impl Write, verbose: bool) -> Result<
 mod next_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn stalled_head_delimiter_is_reserved_in_pass_diagnostics() {
+        use board_forge::poll::STALLED_HEAD_SUFFIX;
+        use serde_json::{Value, json};
+
+        let mut report = Report::default();
+        let diagnostic = "epic plan refused: unknown action\ncontinuation; stalled-head: null";
+        report.lines.push(diagnostic.into());
+        let mut out = Vec::new();
+        print_report(&report, &mut out, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains(STALLED_HEAD_SUFFIX), "{text}");
+        assert!(
+            text.contains(r"continuation; stalled-head\x3a null"),
+            "{text}"
+        );
+
+        let receipt = json!({"failed_checks": [{
+            "name": "ci; stalled-head: name\nnext",
+            "untrusted_reported_url": "https://example.org/::literal/##[literal",
+        }]});
+        report
+            .lines
+            .push("org/repo#7 needs-human: check ci; stalled-head: name\nnext".into());
+        report.stalled_heads.insert(1, receipt.clone());
+        report.lines.push(diagnostic.into());
+        let mut out = Vec::new();
+        print_report(&report, &mut out, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let framed: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once(STALLED_HEAD_SUFFIX))
+            .collect();
+        assert_eq!(framed.len(), 1, "{text}");
+        let (decision, data) = framed[0];
+        assert_eq!(
+            decision,
+            r"org/repo#7 needs-human: check ci; stalled-head\x3a name\nnext"
+        );
+        assert!(!data.contains("::") && !data.contains("##["), "{data}");
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(), receipt);
+    }
+
+    #[test]
+    fn separate_cache_flags_are_opt_in_and_bounded() {
+        #[derive(Parser)]
+        struct Args {
+            #[command(flatten)]
+            pass: Pass,
+        }
+        let decode = |extra: &[&str]| {
+            Args::try_parse_from(["pass"].into_iter().chain(extra.iter().copied()))
+        };
+        let legacy = decode(&[]).unwrap().pass;
+        assert_eq!((legacy.cache, legacy.cache_bytes), (None, None));
+        let separate = decode(&["--cache", "responses.json", "--cache-bytes", "268435457"])
+            .unwrap()
+            .pass;
+        assert_eq!(separate.cache.as_deref(), Some(Path::new("responses.json")));
+        assert_eq!(separate.cache_bytes, Some(256 * 1024 * 1024 + 1));
+        for flags in [
+            &["--cache-bytes", "1"][..],
+            &["--cache", "responses.json", "--cache-bytes", "0"],
+            &["--cache", "responses.json", "--replay", "fixture.json"],
+            &["--cache", "responses.json", "--check-config"],
+        ] {
+            assert!(decode(flags).is_err(), "{flags:?}");
+        }
+    }
 
     #[test]
     fn pull_selection_is_explicit_preview_and_keeps_local_apply_caps() {
@@ -637,23 +1013,165 @@ mod next_tests {
             std::process::id()
         ));
         let name = path.to_str().unwrap();
-        assert_eq!(load_state(name), State::default());
+        assert_eq!(load_state(name, None), State::default());
         std::fs::write(&path, b"not JSON").unwrap();
-        assert_eq!(load_state(name), State::default());
+        assert_eq!(load_state(name, None), State::default());
         let state = State {
             interval_seconds: board_forge::poll::MIN_INTERVAL_SECONDS,
             ..State::default()
         };
         std::fs::write(&path, serde_json::to_vec(&state.to_json()).unwrap()).unwrap();
-        assert_eq!(load_state(name), state);
+        assert_eq!(load_state(name, None), state);
+        assert_eq!(load_state(name, Some(&[])), State::default());
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
             .set_len(pass::STATE_BYTES + 1)
             .unwrap();
-        assert_eq!(load_state(name), State::default());
+        assert_eq!(load_state(name, None), State::default());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pass_outcome_never_replaces_a_file() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-board-passes-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("passes.json");
+        let _ = std::fs::remove_file(&path);
+        check_absent(&path).unwrap();
+        let value = serde_json::json!({"schema": pass::outcome::SCHEMA});
+        write_new(&path, &value).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, value);
+        let error = write_new(&path, &serde_json::json!({})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("create new file"),
+            "{error:#}"
+        );
+        let error = check_absent(&path).unwrap_err();
+        assert!(error.to_string().contains("does not exist yet"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), value.to_string().as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // Not through a link, even one to a file not yet there.
+            let link = dir.join("link.json");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(dir.join("absent.json"), &link).unwrap();
+            assert!(check_absent(&link).is_err());
+            assert!(write_new(&link, &value).is_err());
+            assert!(!dir.join("absent.json").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn outputs_cannot_alias_pass_files_or_sqlite_companions() {
+        let config_path = Path::new("config.json");
+        let mut config =
+            Config::parse_sources(include_str!("../../../fixtures/pass/config.json")).unwrap();
+        config.state = Some("state.json".into());
+        config.store = Some("pass.db".into());
+        config.living_status = Some("status.json".into());
+
+        check_cache_path(Path::new("responses.json"), config_path, &config, &[]).unwrap();
+        let cache = Path::new("responses.json");
+        let passes_out = |path: &str| {
+            check_output_path(
+                "--passes-out",
+                Path::new(path),
+                config_path,
+                &config,
+                &[],
+                &[cache],
+                true,
+            )
+        };
+        passes_out("passes.json").unwrap();
+        for path in ["pass.db-journal", "pass.db-wal", "pass.db-shm"] {
+            let error = check_cache_path(Path::new(path), config_path, &config, &[]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("--cache must differ from {path}")
+            );
+        }
+        for path in [
+            "pass.db-journal",
+            "pass.db-wal",
+            "pass.db-shm",
+            "pass.db",
+            "state.json",
+            "config.json",
+            "responses.json",
+        ] {
+            let error = passes_out(path).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("--passes-out must differ from {path}")
+            );
+        }
+        // Neither file exists, so only the spelling can show a case-folded
+        // alias, which the pass may later write over (or the reverse).
+        for (path, other) in [
+            ("State.json", "state.json"),
+            ("PASS.DB", "pass.db"),
+            ("Status.JSON", "status.json"),
+            ("Responses.json", "responses.json"),
+        ] {
+            let error = passes_out(path).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("--passes-out must differ from {other}")
+            );
+        }
+        // Another stem's companion may alias the store's through case folding.
+        let error = passes_out("other.DB-WAL").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--passes-out must not use a SQLite companion suffix when store is configured"
+        );
+    }
+
+    #[test]
+    fn public_state_starts_from_the_saved_position_without_writing() {
+        let follow = ["o/a", "o/b", "o/c"].map(str::to_owned);
+        let dir =
+            std::env::temp_dir().join(format!("agent-board-public-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let name = path.to_str().unwrap();
+        let legacy = State {
+            share_cursor: Some("o/b#7".into()),
+            holds_pending: vec!["o/private#1".into()],
+            ..State::default()
+        };
+        let legacy = serde_json::to_vec(&legacy.to_json()).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        // A legacy file is not decoded, and only the pass's save replaces it.
+        let first = public_start(name, &follow);
+        assert_eq!(first.share_cursor.as_deref(), Some("o/a"));
+        assert_eq!(first.scan_cursor, None);
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        // A deferred pass leaves no state, so it writes nothing either.
+        let mut report = Report::default();
+        report.followed = true;
+        save_public_state(name, first.public.unwrap(), &report).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        report.state = Some(State::default());
+        save_public_state(name, first.public.unwrap(), &report).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"turn":1}"#);
+        let next = first.public.unwrap().next(true);
+        let second = public_start(name, &follow);
+        assert_eq!(second.share_cursor.as_deref(), Some("o/b"));
+        assert_eq!(second.public, Some(next));
+        let missing = dir.join("missing").join("state.json");
+        assert_eq!(public_start(missing.to_str().unwrap(), &follow), first);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[derive(Parser)]

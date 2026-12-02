@@ -45,14 +45,102 @@ start of a line, holding one JSON object:
 | `effort` | no | Only `"heavy"`: request the selected pool's optional heavy model; omit for the existing default model. Null, empty, `"default"` and other values are refused |
 | `brief` | yes | The task, at most 16,000 characters; the run gets it after the kind's profile |
 | `stacks_on` | no | Another issue number in `repo` whose pull request this implement run builds on ([stacking](#stacking)) |
-| `past_cap` | no | Why this implement plan starts although its repository is at the pass's [`openPrCap`](pass.md#repository-pr-backpressure): one line of at most 200 characters, which the start line records |
+| `past_cap` | no | Why this implement plan starts although its repository is at the pass's [`openPrCap`](pass/pr-backpressure.md#repository-pr-backpressure): one line of at most 200 characters, which the start line records |
+| `ci_repair` | no | Only `true`: this implement plan repairs its repository's red CI, and with the pass's `ciRepair` starts only under that repository's one [CI repair claim](#ci-repair-claims). Not with `target_repo` or `stacks_on` |
+| `members` | no | 1 to 5 more items of one implement run, in order: `{"issue": N}` or `{"pull": N}` in `repo` ([multi-item plans](#multi-item-plans)). Not with `target_repo`, `stacks_on` or `ci_repair`; no caller takes one yet, so it is held |
 
-Every field but `schema` and `past_cap` maps onto one input of the caller's dispatch workflow
+Every field but `schema`, `past_cap`, `ci_repair` and `members` maps onto one input of the caller's dispatch workflow
 ([dispatch](dispatch.md#the-request); `brief` is `task`; `stacks_on` becomes
 `base`, a branch dispatch finds).
 Anything else, including `null` for a field, is refused: the caller has no inputs
 for the base branch, budget or allowed outputs yet, so a plan must not appear to
 set them. One plan per comment; a comment with two is refused.
+
+### CI repair plans
+
+If stacked or sibling repairs would each leave CI red on causes another repair
+fixes, use one plan for the verified causes of the same incident. Callers can
+put this policy in the file selected by the GitHub pass's
+[`guidance` mapping](pass/repository-guidance.md#repository-guidance) for the repository holding
+the tracking issue or epic. For example:
+
+> For a CI incident in the work repository that the current issue or epic
+> covers, verify the failures and group only causes shown to belong to that
+> incident into one implement plan. List each cause and its evidence in the
+> brief and ask the implement job to document each separately in its PR.
+> Do not disable checks. If the evidence links a new cause to a repair already
+> in progress for the same incident, report it for operator follow-up instead
+> of proposing a sibling repair. An open PR or a body marker alone is not proof
+> of a shared incident.
+
+This is planner guidance, not a lock or a routing rule. By itself it does not
+prevent concurrent or rerun jobs from opening sibling repairs, send later
+causes to a repair PR, or change ordinary fix rounds. The operator starts any
+follow-up. Initial publication still carries one patch as one commit.
+
+#### CI repair claims
+
+The concrete failure is two passes, or a pass and a rerun, each starting a
+repair of the same red CI, so that neither PR can pass alone. With the GitHub
+pass's `ciRepair` (off by default), an implement plan with `ci_repair: true`
+starts only under its repository's one claim: the ref
+`refs/agent-board/ci-repairs/HEX` in the private `dispatchRepo`, HEX the
+lowercase `OWNER/REPO` in hexadecimal. Its commit message is
+`{"repo", "item", "pull", "taken_at", "expires_at"}`. It is written as a
+[lease](pass/leases.md#leases) is: created where GitHub refuses an existing ref, or
+moved by a fast forward from the commit read. Of two starts that read the
+claim free, at most one takes it.
+
+The claim is the incident. The dispatch takes it at the send, with the
+start's lease, and gives it back where the start sent nothing (a refused
+lease or an HTTP 4xx). An ambiguous answer keeps it. Before binding, a claim
+holds for 24 hours against repairs of other issues. If GitHub names a fresh
+dispatch's run, the pass records it in the claim commit's tree so older versions
+can still read the message during rollback. The pass prefers the bot's open pull
+request from the named run's standard publication branch, even if its issue
+link was edited. Otherwise it looks for one from a `dispatch/` branch that
+closes or is part of the claimed issue. A missing match never shortens the
+timeout: a configured publisher can use another branch, even if the run ended
+in failure.
+The claim is then bound to that pull request by number and holds while that
+pull request is open, whatever its body says later. A repository with more than
+100 open pull requests cannot show the claim has none, so the start fails
+and is reported rather than freeing it. A start of another issue's repair
+waits on the claim, as does a rerun, which checks again. A start or rerun of the
+claim's own issue retakes it unless its pull request is open. A preview reads
+the claim and holds as a start would, but writes nothing. An applying pass
+binds a pull request it finds as one write step.
+
+This slice does not send later causes to the repair PR: a waiting plan says
+which PR holds the claim, and the operator or planner folds the cause into
+it. Nor does it change how the first repair is published, or ordinary fix
+rounds. `stackHeld` never stacks a CI repair. Only the pass takes the claim:
+`agent-board dispatch` does not. The field and option are GitHub only.
+
+### Multi-item plans
+
+One implement run may take several related items and land them together
+rather than one run per issue, each waiting on and conflicting with the
+next ([agent-board#1082](https://github.com/cgwalters-forge/agent-board/issues/1082)).
+`members` names them after the plan's own `item`: issues the run also does
+and pull requests it supersedes, six items in all at most, each number once.
+Unlike [batching](#batching), the plan names its items itself, and they need
+not be small siblings of one epic. Only the contract exists so far.
+Without a caller that takes such a run, starting it as an ordinary run would
+drop its members. So the pass holds the plan for the operator, the Forgejo pass
+holds it too, and every other reader of an issue's newest plan, such as
+`agent-board dispatch`, batching and promotion's stack gate, refuses it as it
+would an invalid plan. Epic and session plans may
+not name members, since their lowering would drop them. Nothing yet checks
+that a `pull` member is a pull request or that its head is the bot's.
+
+Naming a pull request grants nothing: grouping ready items into one run,
+waiving the overlap with the pull requests it supersedes and closing them
+once its work merges are left to later slices and
+[agent-board#1081](https://github.com/cgwalters-forge/agent-board/issues/1081).
+They depend on a caller that preserves the run's ordered commits or publishes
+a series. [agentic-job#3438](https://github.com/cgwalters-forge/agentic-job/issues/3438)
+proved offline checking and receipt replay, not caller integration or publication.
 
 ### Issues staged outside the work repository
 
@@ -72,6 +160,12 @@ fork. The pass's midstream triage brief asks the planner to do this and list
 plans without the field are not retargeted implicitly. For example, work on
 tracker#1574 for the ostree midstream uses `repo: "cgwalters-forge/tracker"`,
 `item: 1574`, `target_repo: "cgwalters-forge/ostree"`.
+
+[Operator-direction triage](pass/operator-direction.md) also receives the
+issues-disabled mapping from verified GitHub parent metadata. For an implementation
+request on an already tracked upstream thread, it can propose that same staged
+plan without waiting for a fork issue. It does not retarget cross-project or
+controller work.
 
 GitHub dispatch sends `repo=TARGET`, `issue_repo=SOURCE`, `item=N`; claims and
 receipts remain on the tracking issue. Deploy the receiving workflow's
@@ -195,7 +289,7 @@ run that has ended does not start its plan again. A `triage` plan is not
 checked for [overlap](#overlap), [stacked](#stacking) or
 [batched](#batching), as its run changes no files. A `triage` plan targeting an
 issue other than the one it is on, and a `research` or `session` plan, stay manual dispatches
-unless [`researchPlans`](pass.md#one-configuration-file) or
+unless [`researchPlans`](pass/configuration.md#one-configuration-file) or
 [`sessionPlans`](sessions.md) is set: the pass would not follow up either run's output.
 Even then a `session` plan starts only as the operator's own, written and last
 edited by them: a run over a whole repository is never an agent's to start.
@@ -218,13 +312,13 @@ writer wrote it and no one else edited it since, as for a plan. Dispatch posts
 that plan as the token's own comment and then starts exactly it by the
 protocol above: the same record, read back and edited, and the same overlap
 and collaborator checks. A later pass sees a recorded plan and does not start
-the issue again; the [state store](pass.md#the-state-store) indexes the record
+the issue again; the [state store](pass/state-store.md#the-state-store) indexes the record
 when a pass reads it, as any other.
 
 It refuses an issue with a writer's plan (dispatch that without `--kind`) or
 any writer's dispatch record. The threat is a start outside the pass skipping
 its WIP limit and pacing, so `--config`, the pass configuration, must have
-[`leases`](pass.md#leases) on and name `--caller` and `--workflow` as its
+[`leases`](pass/leases.md#leases) on and name `--caller` and `--workflow` as its
 `dispatchRepo` and `dispatchWorkflow`, and `--pool` must be one of its pools:
 the send takes a lease, with `GH_TOKEN`, as the pass's own starts do. Where
 the lease is refused, or the run waits on overlap, nothing is sent: the
@@ -408,3 +502,45 @@ whose base is not the repository's default branch, and when the bot's newest
 pull request from that base has merged it retargets the upper one to the
 branch that one merged into. An approval from before the base changed does
 not merge it (see [pull request follow-up](poll.md#configuration)).
+
+### Stacking held work
+
+With the pass's `stackHeld` (GitHub only, off by default,
+[#1144](https://github.com/cgwalters-forge/agent-board/issues/1144)), an
+accepted, undispatched implement plan for the issue it is on, with no
+`stacks_on` or `target_repo`, is stacked by the pass instead of held, as if
+it said `stacks_on: N` for its own issue N, when the issue's own open pull
+request holds it (`pr-open`): the only one of the operator's or the bot's
+among the issue's complete closing pull requests, and the bot's.
+
+That pull request must then be the base the stacking rules above accept (the
+bot's, from a `dispatch/` branch of the repository itself). Otherwise it
+keeps holding as before: a run in flight on the issue or on that pull request
+(such as a fix round), two or more pull requests, a pull request from a fork
+or by the operator, a read that fails, a plan of another kind, or an issue in
+a promotion or midstream fork (or any, while the midstream forks are unread),
+since promotion reads the stored plan, which names no `stacks_on`, and would
+publish the run's pull request without waiting for its base to merge. An overlap or an open
+blocker issue is never stacked past. Unlike a plan's own `stacks_on`, the run
+is still checked for overlap: any overlap but its base's (by number) holds it,
+whatever the pass's `overlap` waivers would release, as does a run waiting,
+requested or pending, and a read its bounds cut short (more than one page of
+open pull requests, a pull request with as many files as are read or one
+whose name is not a plain path, more runs
+than are read, or a brief or issue text, its own or a run's, naming more paths
+than are read). When the start reads the issue again, its own pull request
+must still be all that holds it. The start line ends ` stacked=OWNER/REPO#P`; the dispatch checks the
+base and the overlap again, and waits if the base is a different pull request
+or none. That check compares the pull request number, not its head: a push
+to P since the pass read it is not caught, and the run starts from P's
+branch as it is then. Each `pr-open` candidate
+the option could stack costs a read of its comments before it holds, as most
+such issues have already dispatched their plan. With `skipActiveWork`, its
+active-work holds (an open pull request included) are not stacked past.
+
+The record of any stacked run, whether its plan or the pass stacked it,
+carries a hidden `<!-- agent-board-stacked: P -->` line, and the pass's
+`reruns` and `starts` recovery leave such a run, once it failed, to a person:
+its inputs name a base that may since have moved. As for any implement run,
+a rerun that again failed before its agent started releases the record
+instead, so a later dispatch resolves the base again.

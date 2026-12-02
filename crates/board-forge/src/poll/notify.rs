@@ -637,7 +637,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             let (done, what) = self.comment_triage(
                 repo,
                 number,
-                (false, Some(&login), None),
+                (&issue, Some(&login), None),
                 (&comments, tries),
                 &said,
             )?;
@@ -789,7 +789,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
         let pull = issue.get("pull_request").is_some_and(|p| !p.is_null());
         let bot = self.config.bot.clone();
         let mine = pull && text(issue, "/user/login") == bot;
-        // A tracking triage copies comments to the dispatch repository. Natural
+        // A tracking triage copies comments to the tracker. Natural
         // asks must not bypass the legacy notification path's public check.
         if !self.config.ours(repo)
             && let Some(why) = self.not_public(repo)?
@@ -869,10 +869,12 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                 let tracker = self.tracking_repository(repo);
                 let target = self.get(&format!("repos/{tracker}/issues/{tracking}"))?;
                 ensure!(
-                    text(&target, "/repository_url") == format!("{API_ROOT}repos/{tracker}")
-                        && text(&target, "/user/login") == bot
-                        && text(&target, "/title") == comments::tracking_title(repo, number)
-                        && target.get("pull_request").is_none_or(Value::is_null),
+                    comments::is_tracking_issue(
+                        &target,
+                        &tracker,
+                        &bot,
+                        &comments::tracking_title(repo, number)
+                    ),
                     "notification: tracking issue identity changed"
                 );
                 format!("https://github.com/{tracker}/issues/{tracking}")
@@ -1043,6 +1045,7 @@ mod tests {
             operator: OPERATOR.into(),
             bot: BOT.into(),
             dispatch_repo: DISPATCH.into(),
+            tracking_repo: DISPATCH.into(),
             review_workflow: None,
             policy: PollPolicy::from_json(&policy).unwrap(),
         }
@@ -1165,7 +1168,7 @@ mod tests {
         let mut config = config(json!({}));
         config.policy.notification_intake = Some(BTreeMap::from([(
             OTHER.into(),
-            "upstream/midstream".into(),
+            IntakeRoute::Direct("upstream/midstream".into()),
         )]));
         config
     }
@@ -1649,14 +1652,28 @@ mod tests {
     }
 
     #[test]
-    fn upstream_association_excludes_prs_and_fallback_trackers() {
-        for (pull, fallback) in [(true, false), (false, true)] {
+    fn upstream_association_depends_on_route_not_destination() {
+        const TRACKER: &str = "upstream/midstream";
+        for (pull, route, upstream) in [
+            (true, IntakeRoute::Direct(TRACKER.into()), None),
+            (
+                false,
+                IntakeRoute::Fallback {
+                    fork: "upstream/fork".into(),
+                    work: true,
+                },
+                None,
+            ),
+            (false, IntakeRoute::Direct(TRACKER.into()), Some(2)),
+            (false, IntakeRoute::Direct(DISPATCH.into()), None),
+        ] {
             let fake = intake_github(OTHER, pull, "mention", OPERATOR);
             let mut config = search_intake(&fake, OTHER);
-            if fallback {
-                config.policy.notification_intake =
-                    Some(BTreeMap::from([(OTHER.into(), DISPATCH.into())]));
-            }
+            let destination = route.repository(TRACKER).to_owned();
+            let staged = matches!(&route, IntakeRoute::Fallback { .. });
+            config.tracking_repo = TRACKER.into();
+            config.policy.notification_intake = Some(BTreeMap::from([(OTHER.into(), route)]));
+            config.policy.notification_tracker_work = true;
             let report = pass(&fake, &config, State::default(), true);
             assert_eq!(report.errors, 0, "{:?}", report.lines);
             let writes = fake.writes.borrow();
@@ -1666,9 +1683,115 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(issues.len(), 1);
             assert_eq!(
-                crate::upstream::parse(text(&issues[0].1, "/body")).unwrap(),
-                None
+                issues[0].0,
+                format!("POST {API_ROOT}repos/{destination}/issues")
             );
+            assert_eq!(
+                crate::upstream::parse(text(&issues[0].1, "/body")).unwrap(),
+                upstream
+            );
+            let starts = dispatches(&fake);
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0]["kind"], "triage");
+            assert_eq!(starts[0]["repo"], destination);
+            assert_eq!(
+                text(&starts[0], "/task").contains("set target_repo to upstream/fork"),
+                staged
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_reply_uses_only_its_own_admitted_staged_route() {
+        for (tracking_title, author, tracker_work, work, expected) in [
+            (
+                true,
+                BOT,
+                true,
+                Some(true),
+                Some("set target_repo to upstream/fork"),
+            ),
+            (
+                true,
+                BOT,
+                true,
+                Some(false),
+                Some("upstream/fork has issues disabled and is not in workRepositories"),
+            ),
+            (
+                true,
+                BOT,
+                false,
+                Some(true),
+                Some("fallback tracking repository upstream/tracker is not in workRepositories"),
+            ),
+            (
+                true,
+                BOT,
+                true,
+                None,
+                Some("no topic-admitted midstream route"),
+            ),
+            (false, BOT, true, Some(true), None),
+            (true, "visitor", true, Some(true), None),
+        ] {
+            let fake = intake_github(DISPATCH, false, "mention", OPERATOR);
+            let path = format!("{API_ROOT}repos/{DISPATCH}/issues/2");
+            {
+                let mut pages = fake.rest.borrow_mut();
+                let issue = pages.get_mut(&path).unwrap();
+                issue["user"]["login"] = author.into();
+                issue["title"] = if tracking_title {
+                    comments::tracking_title("Other/Place", 3)
+                } else {
+                    "Unrelated controller issue".into()
+                }
+                .into();
+                // The association comes from the tracking title, not the body.
+                issue["body"] = "Target: wrong/project".into();
+            }
+            reword(&fake, DISPATCH, "@worker please implement this");
+            let mut config = search_intake(&fake, DISPATCH);
+            let mut routes = BTreeMap::from([(
+                "wrong/project".into(),
+                IntakeRoute::Fallback {
+                    fork: "upstream/unrelated".into(),
+                    work: true,
+                },
+            )]);
+            if let Some(work) = work {
+                routes.insert(
+                    OTHER.into(),
+                    IntakeRoute::Fallback {
+                        fork: "upstream/fork".into(),
+                        work,
+                    },
+                );
+            }
+            config.policy.notification_intake = Some(routes);
+            config.policy.notification_tracker_work = tracker_work;
+            let report = pass(&fake, &config, State::default(), true);
+            assert_eq!(report.errors, 0, "{:?}", report.lines);
+            let starts = dispatches(&fake);
+            assert_eq!(starts.len(), 1, "{:?}", report.lines);
+            assert_eq!(starts[0]["kind"], "triage");
+            assert_eq!(starts[0]["repo"], DISPATCH);
+            assert_eq!(starts[0]["item"], "2");
+            let brief = text(&starts[0], "/task");
+            assert!(!brief.contains("upstream/unrelated"), "{brief}");
+            assert_eq!(
+                brief.contains("set target_repo"),
+                tracking_title && author == BOT && tracker_work && work == Some(true),
+                "{brief}"
+            );
+            assert_eq!(
+                brief.contains(r#"{"verdict":"needs-issue"}"#),
+                expected.is_some(),
+                "{brief}"
+            );
+            if let Some(expected) = expected {
+                assert!(brief.contains(expected), "{brief}");
+            }
         }
     }
 
@@ -1818,7 +1941,7 @@ mod tests {
         // Once the fork exists, each waiting thread is retried and done.
         config.policy.notification_intake = Some(BTreeMap::from([(
             OTHER.into(),
-            "upstream/midstream".into(),
+            IntakeRoute::Direct("upstream/midstream".into()),
         )]));
         // A capped one stays to retry, a few runs each pass.
         let mut state = state;
@@ -2627,13 +2750,19 @@ mod tests {
             fake.page(
                 &format!("repos/{repo}/pulls/2"),
                 json!({
-                "head": {"sha": "abcdef0123456789"}, "labels": []}),
+                    "state": "open", "user": {"login": BOT},
+                    "head": {"sha": "abcdef0123456789"}, "labels": []}),
             );
             let mut config = search_intake(&fake, repo);
             config.policy.operator_review_fixes = enabled;
             if !fix {
-                config.policy.notification_intake =
-                    Some(BTreeMap::from([(repo.into(), DISPATCH.into())]));
+                config.policy.notification_intake = Some(BTreeMap::from([(
+                    repo.into(),
+                    IntakeRoute::Fallback {
+                        fork: "upstream/fork".into(),
+                        work: true,
+                    },
+                )]));
             }
             // This is not our space, but fixes on the bot's own PR are allowed.
             config.policy.own_space_only = true;
@@ -2723,14 +2852,17 @@ mod tests {
     fn operator_review_fixes_keep_existing_holds_and_caps() {
         for case in [
             "label",
+            "closed",
+            "foreign author",
             "rounds",
             "running",
             "dispatch cap",
             "write cap",
             "fix bounds",
+            "stack moved before walk",
         ] {
             let repo = "upstream/app";
-            let fake = intake_github(repo, true, "comment", OPERATOR);
+            let mut fake = intake_github(repo, true, "comment", OPERATOR);
             let issue = format!("repos/{repo}/issues/2");
             fake.rest
                 .borrow_mut()
@@ -2759,13 +2891,45 @@ mod tests {
                 &format!("repos/{repo}/pulls/2/comments?per_page=100"),
                 json!([]),
             );
-            fake.page(
-                &format!("repos/{repo}/pulls/2"),
-                json!({"head": {"sha": "abcdef0123456789"},
-                "labels": if case == "label" { json!([{"name": LABEL}]) } else { json!([]) }}),
-            );
+            let path = format!("repos/{repo}/pulls/2");
+            let url = format!("{API_ROOT}{path}");
+            let open = json!({"state": "open", "user": {"login": BOT},
+                "head": {"sha": "abcdef0123456789"}, "labels": []});
+            let mut pull = open.clone();
+            let mut previous = State::default();
+            match case {
+                "label" => pull["labels"] = json!([{"name": LABEL}]),
+                "closed" => pull["state"] = json!("closed"),
+                "foreign author" => pull["user"]["login"] = json!("someone"),
+                _ => (),
+            }
+            let changed = matches!(case, "closed" | "foreign author");
+            if changed {
+                // Both the issue view and a conditional GET of the PR would
+                // still show the old admission facts.
+                fake.modified
+                    .borrow_mut()
+                    .insert(url.clone(), UPDATED.into());
+                previous.responses.insert(
+                    url,
+                    crate::pass::cache::seal(json!({"last_modified": UPDATED, "body": open})),
+                );
+            }
+            fake.page(&path, pull);
             let mut config = search_intake(&fake, repo);
             config.policy.operator_review_fixes = true;
+            if case == "stack moved before walk" {
+                config.policy.direction_first = true;
+                config.policy.stack_recovery = true;
+                fake.stack_pull = Some(json!({
+                    "state": "OPEN", "author": {"login": BOT}, "headRefOid": "abcdef0123456789",
+                    "baseRefName": "main", "baseRepository": {"defaultBranchRef": {"name": "main"}},
+                    "labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+                    "stackChange": {"nodes": [{"__typename": "AutomaticBaseChangeSucceededEvent",
+                        "oldBase": "dispatch/1", "createdAt": UPDATED}], "pageInfo": {"hasPreviousPage": false}},
+                    "stackRewrite": {"nodes": [], "pageInfo": {"hasPreviousPage": false}}
+                }));
+            }
             if case == "fix bounds" {
                 config.policy.fix_bounds = super::super::bounds::FixBoundsSet::new(vec![
                         super::super::bounds::FixBounds::parse(
@@ -2782,7 +2946,7 @@ mod tests {
                 &fake,
                 &fake,
                 &config,
-                State::default(),
+                previous,
                 (&[], &[]),
                 Some(Apply {
                     dispatcher: &fake,
@@ -2795,6 +2959,25 @@ mod tests {
             )
             .unwrap();
             assert_eq!(outcome.errors, 0, "{case}: {:?}", outcome.lines);
+            if case == "stack moved before walk" {
+                assert!(
+                    outcome
+                        .lines
+                        .iter()
+                        .any(|line| line.contains("retargeted from stack branch dispatch/1")),
+                    "{:?}",
+                    outcome.lines
+                );
+            }
+            if changed {
+                assert!(
+                    outcome.lines.iter().any(|line| {
+                        line.contains("the pull request is no longer open and bot-authored")
+                    }),
+                    "{case}: {:?}",
+                    outcome.lines
+                );
+            }
             assert!(dispatches(&fake).is_empty(), "{case}: {:?}", outcome.lines);
             assert!(
                 fake.writes.borrow().is_empty(),
@@ -4043,6 +4226,7 @@ mod tests {
                 evicted: 0,
                 remaining,
                 cut: None,
+                rotation: None,
                 apply: Some(Apply {
                     dispatcher: &fake,
                     workflow: "dispatch.yml".into(),
@@ -4050,6 +4234,7 @@ mod tests {
                     git_ref: None,
                 }),
                 dispatched: 0,
+                stalled_heads_reported: 0,
                 merged: 0,
                 preview_merges: 0,
                 queues: BTreeMap::new(),
@@ -4071,6 +4256,7 @@ mod tests {
                 review_unread: None,
                 deferred: Vec::new(),
                 deferring: None,
+                turn_floor: None,
                 planned: 0,
                 folds: Vec::new(),
                 report_pulls: BTreeMap::new(),

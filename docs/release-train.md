@@ -19,7 +19,15 @@ The steps of a train, each a pass:
    release workflow with `version`. A tracking comment records the dispatch
    first, and only the bot's run of the workflow at the recorded commit counts
    as its run, so a later pass never dispatches it again; a recorded dispatch
-   with no run after an hour stalls.
+   with no run after an hour stalls. If the train's bump closed unmerged
+   because another PR carried the same bump
+   ([tracker#1726](https://github.com/cgwalters-forge/tracker/issues/1726)),
+   the train follows that PR instead of stalling: the default branch's head
+   must have the version in `Cargo.toml` and in a path package of
+   `Cargo.lock` raised from the previous version, and the newest commit
+   raising `Cargo.toml` to it, among the last ten changing that file, must be
+   the merge commit of exactly one merged PR into that branch: a squash merge,
+   or a rebase merge whose last commit is the bump. Anything less stalls.
 3. **secure-host** (optional, off by default): once the release is out, resolve
    `ghcr.io/cgwalters-forge/secure-host:vX.Y.Z` with `skopeo inspect`, then verify
    the immutable digest with `gh attestation verify`. This stops an unattested
@@ -50,10 +58,35 @@ The steps of a train, each a pass:
    publish; bypassing only that forwarder breaks the cycle. All other release
    workflow/action pins remain on the reviewed release commit.
 5. **callers**: once that merges into the default branch, a PR on each caller
-   moving its commit pins of the configured wrapper workflows to that merge commit.
+   moving its older commit pins of the configured wrapper workflows to that merge commit.
+   A pin at the merge is already current, and so is a descendant whose
+   `.github/workflows` tree matches the merge's. A descendant whose workflows
+   differ or are gone (it may have reverted the bump), a divergent pin and a pin GitHub
+   cannot compare are left alone and, like callers following `main` below,
+   hold done: the other callers still get their PRs, and then the train
+   stalls naming each such pin. A caller's bump closed unmerged stalls the
+   train only while that caller still has a pin to move; a held caller
+   stalls on its hold instead. Only that summary of held pins is redacted:
+   it names pins in callers the inventory reported public when discovery
+   read it, and only counts the rest. Other messages on the tracking issue
+   may still name callers, and the pass output names every caller and hold,
+   so it is only as private as the log that holds it. A repository the
+   train does not track with a fork (a caller whose pins need no move, one
+   that only follows `main`, or one with no caller, which may add a stale pin)
+   is judged at the commit discovery read. Before closing the train or
+   stalling on held pins, the pass reads fresh default-branch heads in GraphQL
+   batches of up to 25 repositories, charging one request per batch. A changed
+   or unreadable head ends the pass with an error, and the next one retries.
+   The other callers' bumps do not wait on that read. A move or first push
+   after a repository's re-read is not seen, nor is a repository created
+   after the inventory read. For a
+   caller with a fork, the head is read individually after its pull request
+   and just before its files. The workflows are listed again at a newer head, so a
+   bump also moves a caller workflow added since discovery.
    Discover callers across every non-archived, non-fork repository of the
    wrappers repository's owner, not just the configuration's exceptions.
-6. **done**: close the tracking issue.
+6. **done**: close the tracking issue and comment. A pass that has no
+   requests left for both reports the error in preview as well as apply.
 
 A pass doesn't keep state: it reads the stage from the only open tracking issue (an
 issue by the bot titled `NAME vX.Y.Z release train`, carrying the tracking
@@ -75,8 +108,10 @@ stalled label and says why in a comment; the train waits until the label is
 removed. Close the tracking issue to drop a train.
 
 Before deciding callers or done, each pass lists the owner's repositories with
-complete pagination, resolves their current default-branch heads, reads their
-complete recursive trees, and inspects `.github/workflows/*.yml` and `*.yaml`.
+complete pagination, resolves their current default-branch heads in GraphQL
+batches of up to 25, reads their complete recursive trees, and inspects
+`.github/workflows/*.yml` and `*.yaml`. Only repositories confirmed empty
+may skip the tree read for a missing head; their heads are still rechecked.
 Only actual workflow `jobs.<job>.uses` values naming an exact workflow path in
 `wrappers.files` count. Each must use a full 40-character lowercase hexadecimal
 commit SHA or `main`; other paths and repositories do not count. A caller at
@@ -86,19 +121,40 @@ wrappers' default branch and has no same-named tag, which GitHub would run in
 its place. Pinned callers still get their PRs, but the train stalls instead of
 closing while the wrappers' `.github/workflows` at `main` differ from the
 merged wrappers bump's, as a later commit may have reverted it; any workflow
-change there counts, so check what they run and close the issue by hand. The output
+change there counts, so check what they run and close the issue by hand.
+The optional `unreachedWorkflows` lists up to 32 file names in that directory
+that no caller runs, directly or as a nested reusable workflow, such as `ci.yml`.
+When the trees differ, the train then compares each entry's name, mode, type
+and object at both commits, leaving out only files with those names, at the cost of
+a tree read per commit compared, counted against `requestLimit`. Listing a file a caller does run lets the train close while it
+runs an older release; configured wrapper files are refused. The same comparison
+applies to a pinned caller that descends from the bump. The output
 is sorted by repository, file, wrapper path and current pin. Multiple files
 and different pins in one repository produce one PR. Already-current files
 need no edit or PR.
+
+Set `followReleasePins: true` to compare declared release pins for `@main`
+callers instead of comparing their workflow trees. The train starts at the
+wrappers those callers reference and follows local reusable calls at the same
+commit, at both `main` and the merged bump. Commit-pinned release workflows,
+release actions and checkouts, and secure-host action pins must match at their
+points of use. This checks pins, not whether the workflows behave identically.
+A changed pin holds completion, and unreadable files, unsupported reusable
+calls, or a missing release pin (or missing secure-host pin with `secureHost`)
+refuse completion. The walk reads at most 32 workflow files per commit, each
+at most 256 KiB, within the pass's existing request and response byte limits.
+The default-branch and tag checks still apply. This option is off by default;
+it does not use `unreachedWorkflows` and does not change SHA-pinned callers.
 
 `callers` entries add extra files, including test fixture strings, and select
 fork-name overrides; they never restrict discovery. Files are deduplicated.
 An entry with `files: []` only overrides a discovered repository's fork. The
 train inventories the bot's forks and reads their parent metadata, so a renamed
-fork works without an override. A missing or ambiguous fork, wrong parent,
-unreadable repository, truncated tree, incomplete inventory or exhausted request
-budget ends the pass with an explicit error, not partial coverage or done. No
-fork is created. Existing PRs still have to pass the default-branch, fork and
+fork works without an override. A missing fork is allowed only for an
+already-current caller without an override. Ambiguous forks, invalid overrides,
+unreadable repositories, truncated trees, incomplete inventories and exhausted
+request budgets end the pass with an explicit error, not partial coverage or done.
+No fork is created. Existing PRs still have to pass the default-branch, fork and
 review checks; stale pins after a merged bump require intervention, not done.
 
 ## Preview and apply
@@ -108,7 +164,8 @@ write it would make as `would: ...`. Outside those changed steps the lines
 are the ones train.cjs printed, so the two can be diffed on the same state. `--apply` makes the writes with
 `GH_TOKEN`, which must be the bot's: it opens the PRs from the bot's forks,
 comments on and labels the tracking issue, and dispatches the release workflow.
-A pass makes at most 200 GitHub API requests. The optional image stage and its
+A pass makes at most `requestLimit` GitHub API requests, 200 unless configured
+(at most 2000). The optional image stage and its
 wrapper consumer each invoke at most two external commands (no retry), each
 limited by GNU `timeout` to 60 seconds plus 5 seconds to kill. They require
 `timeout`, `skopeo` and a `gh` supporting attestation verification on the caller's
@@ -117,8 +174,13 @@ train. Run one pass at a time, for example in a
 workflow `concurrency` group without `cancel-in-progress`: passes that overlap
 race on the same step, though only one of them dispatches a release.
 
-Discovery shares that fixed 200-request budget, including pagination and cache
-revalidation. Full inventory pages always require the next page. Organization
+Discovery shares that budget, including pagination and cache revalidation, and
+prints `discovery used N of LIMIT requests` once it completes. A pass that runs
+out during discovery fails naming the repository it had reached, or the
+inventory or bot forks; raise `requestLimit` past what that implies. The next
+pass discovers from the start again: completing coverage in one pass is what
+lets it decide callers or done, and the cache saves response bytes, not
+requests. Full inventory pages always require the next page. Organization
 inventories must match the owner's independently reported `public_repos` plus
 `owned_private_repos` counts, including archives and forks before filtering.
 Missing private-count visibility or a count mismatch refuses completion rather
@@ -150,7 +212,8 @@ identical reference in a `run` string is left untouched.
 ## Configuration
 
 The file comes from the caller's protected default branch; every key is
-required except `secureHost` and `callers`, and unknown keys are refused. `callers`
+required except `secureHost`, `callers`, `requestLimit`, `unreachedWorkflows`
+and `followReleasePins`, and unknown keys are refused. `callers`
 may be omitted or empty. An example with an additive test fixture exception:
 
 ```json
@@ -170,8 +233,10 @@ may be omitted or empty. An example with an additive test fixture exception:
 
 The shape is train.cjs's `config.json` with `bot` (formerly read from the
 poll's `agent-board.json`) added and `pageSize`, `maxRequests` and
-`requestTimeoutSeconds` removed: inventory listings paginate in pages of 100, the request
-bound is fixed, and every request has the client's 30-second timeout.
+`requestTimeoutSeconds` removed: inventory listings paginate in pages of 100
+and every request has the client's 30-second timeout. `requestLimit`, a count
+from 1 to 2000, replaces `maxRequests`; the cap keeps a mistyped limit from
+spending the token's hourly allowance.
 
 ### Caller settings
 

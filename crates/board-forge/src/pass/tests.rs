@@ -13,6 +13,11 @@ const BOARD: &str = include_str!("../../../../fixtures/pass/board-2026-10-23.jso
 /// Move an existing unplanned issue out of the project and into the next
 /// incremental repository listing. Its existing comment fixture is unchanged.
 fn intake_fixture() -> Replay {
+    intake_fixture_since(2)
+}
+
+/// [`intake_fixture`] for a first listing that looks back `days`.
+fn intake_fixture_since(days: i64) -> Replay {
     let mut replay = without_epics(replay());
     let mut fresh = Value::Null;
     for entry in &mut replay.requests {
@@ -34,7 +39,7 @@ fn intake_fixture() -> Replay {
     fresh["updatedAt"] = fresh["createdAt"].clone();
     fresh["projectItems"] = json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
     let variables = json!({"owner":"cgwalters-forge","name":"tracker",
-        "since": (replay.now - time::Duration::days(2)).format(&Rfc3339).unwrap()});
+        "since": (replay.now - time::Duration::days(days)).format(&Rfc3339).unwrap()});
     replay.requests.push(json!({"request":graphql_key(&intake::query(false), &variables),
         "answer":{"data":{"repository":{"issues":{"nodes":[fresh],"pageInfo":{"hasNextPage":false}}}}}}));
     for path in ["events?per_page=100", "pulls?state=open&per_page=100"] {
@@ -231,6 +236,150 @@ fn issue_intake_state_round_trips_and_rejects_bad_watermarks() {
     }
 }
 
+/// `intakeLookbackDays` widens only a work repository's first listing, adds
+/// at most ten older issues a pass, retaining the watermark for the rest, and
+/// none to a board with 1,000 open issues; reopened issues are not backfill.
+#[test]
+fn issue_intake_lookback_backfills_work_repositories_in_bounded_steps() {
+    let cfg = |work: &str| {
+        config(
+            json!({"issueIntake":true,"intakeLookbackDays":30,"state":"state.json",
+            "triage":{},"follow":["cgwalters-forge/tracker"],"workRepositories":[work],
+            "pr":{"fixPools":["claude"]}}),
+        )
+    };
+    let limit = "intake warning: cgwalters-forge/tracker: intake backfill limit of 10";
+    let full = "intake warning: cgwalters-forge/tracker#459: backfill stops at 1000";
+    let tracker = "cgwalters-forge/tracker";
+    // (case, work repository, listing lookback, older issues listed, when
+    // reopened, open issues on the board, summary, warning)
+    for (name, work, days, older, reopened, on_board, summary, warning) in [
+        (
+            "work repository",
+            tracker,
+            30,
+            1,
+            None,
+            0,
+            "intake: 1 new issue(s) (cgwalters-forge/tracker#459)",
+            None,
+        ),
+        (
+            "past the pass's backfill",
+            tracker,
+            30,
+            11,
+            None,
+            0,
+            "intake: 10 new issue(s)",
+            Some(limit),
+        ),
+        (
+            "reopened",
+            tracker,
+            30,
+            11,
+            Some(time::Duration::hours(1)),
+            0,
+            "intake: 11 new issue(s)",
+            None,
+        ),
+        (
+            "reopened before the default window",
+            tracker,
+            30,
+            11,
+            Some(time::Duration::days(5)),
+            0,
+            "intake: 10 new issue(s)",
+            Some(limit),
+        ),
+        (
+            "full board",
+            tracker,
+            30,
+            1,
+            None,
+            1000,
+            "intake: 0 new issue(s)",
+            Some(full),
+        ),
+        (
+            "followed only",
+            "cgwalters-forge/other",
+            2,
+            1,
+            None,
+            0,
+            "intake: 0 new issue(s)",
+            None,
+        ),
+    ] {
+        let mut fixture = intake_fixture_since(days);
+        let at = |age: time::Duration| (fixture.now - age).format(&Rfc3339).unwrap();
+        let created = at(time::Duration::days(10));
+        let listing = fixture
+            .requests
+            .iter_mut()
+            .find(|e| e["request"]["graphql"] == fnv(&intake::query(false)))
+            .unwrap();
+        let nodes = listing["answer"]["data"]["repository"]["issues"]["nodes"]
+            .as_array_mut()
+            .unwrap();
+        let mut issue = nodes[0].clone();
+        issue["createdAt"] = json!(created);
+        // Visitors' issues, so that only intake reads them.
+        issue["author"]["login"] = json!("visitor");
+        if let Some(age) = reopened {
+            issue["timelineItems"] = json!({"nodes":[{"createdAt":at(age)}]});
+        }
+        let numbered = |n: usize, base: usize| {
+            let mut issue = issue.clone();
+            if n > 0 || base > 0 {
+                issue["number"] = json!(base + n);
+                issue["id"] = json!(format!("issue-{}", base + n));
+            }
+            issue
+        };
+        *nodes = (0..older).map(|n| numbered(n, 0)).collect();
+        // Open visitors' issues, already on the board.
+        let cards: Vec<_> = (0..on_board)
+            .map(|n| json!({"content":numbered(n, 20_000),"priority":null,"status":{"name":"Todo"},"why":null}))
+            .collect();
+        for entry in &mut fixture.requests {
+            if let Some(nodes) =
+                entry["answer"].pointer_mut("/data/repositoryOwner/projectV2/items/nodes")
+            {
+                *nodes = json!(cards);
+            }
+        }
+        let report = preview(&cfg(work), &fixture);
+        assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
+        assert!(
+            report.lines.iter().any(|l| l.starts_with(summary)),
+            "{name}: {:#?}",
+            report.lines
+        );
+        for line in [limit, full] {
+            assert_eq!(
+                report.lines.iter().any(|l| l.starts_with(line)),
+                warning == Some(line),
+                "{name}: {:#?}",
+                report.lines
+            );
+        }
+    }
+    for (days, ok) in [(0, false), (2, false), (3, true), (365, true), (366, false)] {
+        let mut settings: Value = serde_json::from_str(CONFIG).unwrap();
+        settings["intakeLookbackDays"] = json!(days);
+        settings["state"] = json!("state.json");
+        assert!(Config::parse(&settings.to_string()).is_err(), "{days}");
+        settings["issueIntake"] = json!(true);
+        let parsed = Config::parse(&settings.to_string());
+        assert_eq!(parsed.is_ok(), ok, "{days}: {parsed:?}");
+    }
+}
+
 /// Extend the existing applying forge with checked project-field receipts.
 struct IntakeForge {
     forge: Forge,
@@ -360,18 +509,40 @@ fn issue_intake_apply_counts_writes_and_retains_failed_enrollments() {
 
 #[test]
 fn issue_intake_initial_priority_repair_and_reopen() {
-    let cfg = config(json!({"issueIntake":true,"state":"state.json","triage":{},
-        "follow":["cgwalters-forge/tracker"],"workRepositories":["cgwalters-forge/tracker"],"pr":{"fixPools":["claude"]}}));
-    let (fresh, old) = (time::Duration::hours(1), time::Duration::days(30));
-    // (case, issue age, card creator and age, card Status, last reopened, writes)
+    let cfg = |lookback: Option<u16>| {
+        let mut settings = json!({"issueIntake":true,"state":"state.json","triage":{},
+            "follow":["cgwalters-forge/tracker"],"workRepositories":["cgwalters-forge/tracker"],
+            "pr":{"fixPools":["claude"]}});
+        if let Some(days) = lookback {
+            settings["intakeLookbackDays"] = json!(days);
+        }
+        config(settings)
+    };
+    let (fresh, mid, old) = (
+        time::Duration::hours(1),
+        time::Duration::days(10),
+        time::Duration::days(30),
+    );
+    // (case, intakeLookbackDays, issue age, card creator and age, card
+    // Status, last reopened, writes)
     let bot = "cgwalters-bot";
     let done = || json!({"name":"Done"});
-    for (name, created, card, status, reopened, expected) in [
-        ("new", fresh, None, Value::Null, None, 3),
-        ("old, only updated", old, None, Value::Null, None, 0),
-        ("old, reopened", old, None, Value::Null, Some(fresh), 3),
+    let lookback = Some(20);
+    for (name, days, created, card, status, reopened, expected) in [
+        ("new", None, fresh, None, Value::Null, None, 3),
+        ("old, only updated", None, old, None, Value::Null, None, 0),
+        (
+            "old, reopened",
+            None,
+            old,
+            None,
+            Value::Null,
+            Some(fresh),
+            3,
+        ),
         (
             "interrupted",
+            None,
             fresh,
             Some((bot, fresh)),
             Value::Null,
@@ -380,6 +551,7 @@ fn issue_intake_initial_priority_repair_and_reopen() {
         ),
         (
             "cleared by hand",
+            None,
             old,
             Some((bot, old)),
             Value::Null,
@@ -388,6 +560,7 @@ fn issue_intake_initial_priority_repair_and_reopen() {
         ),
         (
             "another's card",
+            None,
             fresh,
             Some(("operator", fresh)),
             Value::Null,
@@ -396,15 +569,25 @@ fn issue_intake_initial_priority_repair_and_reopen() {
         ),
         (
             "reopened",
+            None,
             old,
             Some(("operator", old)),
             done(),
             Some(fresh),
             1,
         ),
-        ("done earlier", old, Some((bot, old)), done(), Some(old), 0),
+        (
+            "done earlier",
+            None,
+            old,
+            Some((bot, old)),
+            done(),
+            Some(old),
+            0,
+        ),
         (
             "done, never reopened",
+            None,
             fresh,
             Some((bot, fresh)),
             done(),
@@ -413,15 +596,56 @@ fn issue_intake_initial_priority_repair_and_reopen() {
         ),
         (
             "in progress",
+            None,
             fresh,
             Some((bot, fresh)),
             json!({"name":"In Progress"}),
             Some(fresh),
             0,
         ),
+        // The lookback finds missing issues, but leaves existing cards to
+        // the default window.
+        ("backfilled", lookback, mid, None, Value::Null, None, 3),
+        (
+            "backfill, reopened and since done",
+            lookback,
+            old,
+            Some(("operator", old)),
+            done(),
+            Some(mid),
+            0,
+        ),
+        (
+            "backfill, reopened",
+            lookback,
+            old,
+            Some(("operator", old)),
+            done(),
+            Some(fresh),
+            1,
+        ),
+        (
+            "backfill, cleared by hand",
+            lookback,
+            mid,
+            Some((bot, mid)),
+            Value::Null,
+            None,
+            0,
+        ),
+        (
+            "backfill, interrupted",
+            lookback,
+            mid,
+            Some((bot, fresh)),
+            Value::Null,
+            None,
+            1,
+        ),
     ] {
+        let cfg = cfg(days);
         let mut forge = Forge::new(None, false);
-        forge.replay = intake_fixture();
+        forge.replay = intake_fixture_since(days.map_or(2, i64::from));
         let now = forge.replay.now;
         let at = |age: time::Duration| (now - age).format(&Rfc3339).unwrap();
         let project = forge
@@ -625,13 +849,49 @@ fn top_down_fills_slots_before_reading_unrelated_parents() {
     }
 }
 
+#[test]
+fn seeded_schedule_shuffles_peers_without_crossing_priority_or_epic_groups() {
+    let replay = top_down_fixture();
+    let cfg = config(json!({"topDown": true, "wip": 4}));
+    let preview = |seed| {
+        block(run_replay(
+            &replay,
+            &cfg,
+            Limits::default(),
+            false,
+            Some(seed),
+        ))
+        .unwrap()
+    };
+    let mut orders = BTreeSet::new();
+    for seed in 0..8 {
+        let report = preview(seed);
+        assert_eq!(report.failures, 0, "{:?}", report.lines);
+        let starts: Vec<_> = report
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("start "))
+            .cloned()
+            .collect();
+        assert_eq!(starts.len(), 2, "{:?}", report.lines);
+        assert!(
+            starts
+                .iter()
+                .all(|l| l.contains("tracker#446 ") || l.contains("tracker#459 "))
+        );
+        assert_eq!(report.lines, preview(seed).lines, "seed {seed}");
+        orders.insert(starts);
+    }
+    assert_eq!(orders.len(), 2);
+}
+
 /// A recorded REST fixture with live conditional semantics. Every validator
 /// is checked; 304s contain no body or pagination headers.
 struct ConditionalFixture(Replay);
 
 /// The same histories via REST, including timestamps used to bind GraphQL's
 /// editor evidence. No private usage or holds history is copied into these.
-fn rest_comment_pages(replay: &mut Replay) {
+pub(super) fn rest_comment_pages(replay: &mut Replay) {
     let mut pages = Vec::new();
     for entry in &replay.requests {
         if entry["request"]["graphql"] != fnv(plan::COMMENTS_QUERY)
@@ -761,6 +1021,16 @@ fn next_state(report: &Report) -> State {
     State::from_json(&report.state.as_ref().unwrap().to_json()).unwrap()
 }
 
+/// Continue the scan without replaying any cached responses.
+fn scan_only(report: &Report) -> State {
+    let state = next_state(report);
+    State {
+        scan_cursor: state.scan_cursor,
+        scan_seed: state.scan_seed,
+        ..State::default()
+    }
+}
+
 fn starts(report: &Report) -> Vec<String> {
     (report.lines.iter().filter(|l| l.starts_with("start ")))
         .cloned()
@@ -780,6 +1050,60 @@ fn a_stopped_scan_resumes_after_its_last_read_in_the_next_pass() {
             "graphql":{"remaining":remaining,"reset":1700000000}}}}})
     };
     fixture.0.requests.push(headroom(300));
+    let seeded = |seed, state| {
+        let bounds = Bounds::new(
+            PASS_REQUEST_LIMIT,
+            Instant::now() + std::time::Duration::from_secs(60),
+        );
+        bounds.shuffle_seed.set(Some(seed));
+        block(run_within(
+            &fixture,
+            &fixture,
+            &cfg,
+            (state, Mode::Preview, Limits::default(), fixture.0.now),
+            &bounds,
+        ))
+        .unwrap()
+    };
+    let seeded_first = seeded(0, State::default());
+    assert!(starts(&seeded_first).is_empty());
+    let saved = scan_only(&seeded_first);
+    assert_eq!(saved.scan_seed, Some(0));
+    let cursor = saved
+        .scan_cursor
+        .as_deref()
+        .expect("seeded scan reaches its cut");
+    let mut peers: Vec<_> = (6000..6080).collect();
+    peers.sort_by_key(|&n| shuffle_key(0, TRACKER, Some(n)));
+    let last = peers
+        .iter()
+        .position(|n| cursor == format!("{TRACKER}#{n}"))
+        .unwrap();
+    let deferred = format!("{TRACKER}#{}", peers[last + 1]);
+    let seeded_second = seeded(1, saved);
+    assert_eq!(seeded_second.failures, 0);
+    let first_hold = seeded_second
+        .lines
+        .iter()
+        .find(|l| l.starts_with("hold cgwalters-forge/tracker#60"));
+    assert!(
+        first_hold.is_some_and(|l| l.starts_with(&format!("hold {deferred}:"))),
+        "{deferred}: {first_hold:?}"
+    );
+    let mut pass = seeded_second;
+    for seed in 2..10 {
+        if !starts(&pass).is_empty() {
+            break;
+        }
+        pass = seeded(seed, scan_only(&pass));
+        assert_eq!(pass.failures, 0, "{:#?}", pass.lines);
+    }
+    assert!(
+        starts(&pass)
+            .iter()
+            .any(|line| line.contains("tracker#446 ") || line.contains("tracker#459 ")),
+        "unchanged low headroom starved later ready work"
+    );
     let stale = State {
         scan_cursor: Some("cgwalters-forge/tracker#999".into()),
         ..State::default()
@@ -916,41 +1240,76 @@ fn an_unattempted_candidate_does_not_advance_the_scan_cursor() {
         // Eleven reads precede consideration (two more validate a focus); the
         // held plan takes two more, leaving exactly the start/write reserves.
         let remaining = 2 * (11 + usize::from(focus) * 2 + 2 + WRITE_RESERVE + START_RESERVE);
-        fixture
-            .0
-            .requests
-            .push(json!({"request":{"get":format!("{API_ROOT}rate_limit")},
-        "answer":{"status":200,"body":{"resources":{
-            "core":{"remaining":remaining,"reset":1700000000},
-            "graphql":{"remaining":remaining,"reset":1700000000}}}}}));
-        let cfg = config(settings);
-        let first = pass_from(&fixture, &cfg, State::default());
-        assert!(starts(&first).is_empty());
-        assert_eq!(
-            first.scan_cursor.as_deref(),
-            Some("cgwalters-forge/tracker#6000")
-        );
-        assert_eq!(first.spent.by_cause["cgwalters-forge/tracker#6000"], 2);
-        assert!(
-            !first
-                .spent
-                .by_cause
-                .contains_key("cgwalters-forge/tracker#446")
-        );
-        // Drop response caches, not the cursor: changing responses cannot refund
-        // reads, and unchanged headroom must still let the ready candidate start.
-        let second = pass_from(
-            &fixture,
-            &cfg,
-            State {
-                scan_cursor: next_state(&first).scan_cursor,
-                ..State::default()
-            },
-        );
-        assert_eq!(
-            starts(&second),
-            ["start triage cgwalters-forge/tracker#446 pool=claude"]
-        );
+        let headroom = |remaining| {
+            json!({"request":{"get":format!("{API_ROOT}rate_limit")},
+            "answer":{"status":200,"body":{"resources":{
+                "core":{"remaining":remaining,"reset":1700000000},
+                "graphql":{"remaining":remaining,"reset":1700000000}}}}})
+        };
+        for shuffled in [false, true] {
+            fixture.0.requests.push(headroom(remaining));
+            settings["shuffleWalk"] = json!(shuffled);
+            let cfg = config(settings.clone());
+            let first = pass_from(&fixture, &cfg, State::default());
+            assert!(starts(&first).is_empty());
+            assert_eq!(
+                first.scan_cursor.as_deref(),
+                Some("cgwalters-forge/tracker#6000")
+            );
+            assert_eq!(first.spent.by_cause["cgwalters-forge/tracker#6000"], 2);
+            assert!(
+                !first
+                    .spent
+                    .by_cause
+                    .contains_key("cgwalters-forge/tracker#446")
+            );
+            assert_eq!(first.scan_seed.is_some(), shuffled);
+
+            // Changing responses cannot refund reads. Under the same headroom,
+            // the scan must resume across tiers and reach the ready candidate.
+            let second = pass_from(&fixture, &cfg, scan_only(&first));
+            assert_eq!(
+                starts(&second),
+                ["start triage cgwalters-forge/tracker#446 pool=claude"]
+            );
+
+            settings["shuffleWalk"] = json!(!shuffled);
+            let switched = pass_from(&fixture, &config(settings.clone()), scan_only(&first));
+            assert!(
+                starts(&switched).is_empty(),
+                "a mode change should start with P0 again"
+            );
+            assert_eq!(switched.scan_seed.is_some(), !shuffled);
+
+            // Take away the two reads that were available for consideration.
+            // The walk finds its cut but cannot advance it.
+            fixture.0.requests.pop();
+            fixture.0.requests.push(headroom(remaining - 4));
+            let stopped = pass_from(&fixture, &cfg, scan_only(&first));
+            assert!(
+                stopped
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("scan resumed")),
+                "{:?}",
+                stopped.lines
+            );
+            assert!(starts(&stopped).is_empty());
+            assert_eq!(stopped.scan_cursor, first.scan_cursor);
+            assert_eq!(stopped.scan_seed, first.scan_seed);
+
+            // A cut this read did not discover (as when discovery runs out
+            // before its parent) is kept by a walk that attempts nothing.
+            let undiscovered = State {
+                scan_cursor: Some("cgwalters-forge/tracker#999".into()),
+                ..scan_only(&first)
+            };
+            let kept = pass_from(&fixture, &cfg, undiscovered.clone());
+            assert!(starts(&kept).is_empty());
+            assert_eq!(kept.scan_cursor, undiscovered.scan_cursor);
+            assert_eq!(kept.scan_seed, undiscovered.scan_seed);
+            fixture.0.requests.pop();
+        }
     }
 }
 
@@ -1144,10 +1503,13 @@ impl crate::github::GraphQl for ConditionalFixture {
 
 /// Replay the same server state with synthetic ETags. This measures the
 /// transport opportunity, not GitHub's actual validator availability or costs.
-struct ConditionalRecording<T = Replay> {
-    replay: T,
-    reads: RefCell<BTreeMap<String, usize>>,
-    traffic: RefCell<Vec<(String, bool)>>,
+pub(super) struct ConditionalRecording<T = Replay> {
+    pub(super) replay: T,
+    pub(super) reads: RefCell<BTreeMap<String, usize>>,
+    pub(super) traffic: RefCell<Vec<(String, bool)>>,
+    /// A transport that names no credential context while still answering
+    /// validators with 304s.
+    pub(super) contextless: Cell<bool>,
 }
 
 impl<T> ConditionalRecording<T> {
@@ -1169,8 +1531,15 @@ impl<T: Rest> Rest for ConditionalRecording<T> {
         Some(self.reads.borrow().values().sum())
     }
 
+    /// The inner transport's identity where it names one (a test rotating
+    /// credentials), else one fixed recorded identity; none when contextless.
     fn cache_context(&self) -> Option<String> {
-        Some("recorded-identity".into())
+        if self.contextless.get() {
+            return None;
+        }
+        self.replay
+            .cache_context()
+            .or_else(|| Some("recorded-identity".into()))
     }
 
     fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
@@ -1391,6 +1760,7 @@ fn response_cache_recorded_steady_state_comparison() {
         replay,
         reads: RefCell::default(),
         traffic: RefCell::default(),
+        contextless: Cell::default(),
     };
     let config = config(json!({"state": ".state/poll.json"}));
     let pass = |state| {
@@ -1431,6 +1801,10 @@ fn response_cache_recorded_steady_state_comparison() {
     let lost = pass(lost_state);
     let lost_network: usize = forge.reads.borrow().values().sum();
     assert_eq!(warm.failures, 0, "{:?}", warm.lines);
+    assert!(warm.lines.iter().any(|l| l.contains("0 evicted this pass")));
+    assert!(warm.lines.iter().any(|l| {
+        l.starts_with("cache: evicted 0 disposable responses this pass, 0 more on save;")
+    }));
     assert_eq!(lost.failures, 0, "{:?}", lost.lines);
     let decisions = |r: &Report| {
         r.lines
@@ -1492,13 +1866,37 @@ fn cached_pass(
 /// on the forge, not in the disposable response map, including on a rerun.
 #[test]
 fn response_cache_applying_cold_warm_and_lost_preserve_actions() {
+    const CACHE_BYTES: usize = 512 * 1024 * 1024;
     let config = config(json!({"state": ".state/poll.json"}));
     let mut expected = None;
-    for cache in ["cold", "warm", "lost"] {
+    for cache in ["cold", "warm", "lost", "separate warm", "separate lost"] {
+        let separate = cache.starts_with("separate");
+        let pass = |forge: &ConditionalRecording<Forge>, state, apply| {
+            if !separate {
+                return cached_pass(forge, &config, state, apply);
+            }
+            let own = own();
+            let mode = if apply {
+                Mode::Actions(&own)
+            } else {
+                Mode::Preview
+            };
+            block(run_with_response_cache(
+                forge,
+                forge,
+                &config,
+                state,
+                (mode, Limits::default()),
+                forge.replay.replay.now,
+                Some(CACHE_BYTES),
+            ))
+            .unwrap()
+        };
         let mut forge = ConditionalRecording {
             replay: Forge::new(None, false),
             reads: RefCell::default(),
             traffic: RefCell::default(),
+            contextless: Cell::default(),
         };
         rest_comment_pages(&mut forge.replay.replay);
         let mut state = State::default();
@@ -1507,10 +1905,43 @@ fn response_cache_applying_cold_warm_and_lost_preserve_actions() {
             .insert("o/r#1".into(), "2026-10-23T00:00:00Z".into());
         state.intake_refused.push("o/r#1/issuecomment-2".into());
         if cache != "cold" {
-            let seed = cached_pass(&forge, &config, state, false);
+            let seed = pass(&forge, state, false);
             assert_eq!(seed.failures, 0, "{:?}", seed.lines);
-            state = State::from_json(&seed.state.unwrap().to_json()).unwrap();
-            assert!(!state.responses.is_empty());
+            let mut seeded = seed.state.unwrap();
+            assert!(!seeded.responses.is_empty());
+            if separate {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("responses.json");
+                if cache == "separate warm" {
+                    let padding = cache::seal(json!({"body": "x".repeat(192 * 1024)}));
+                    for n in 0..176 {
+                        seeded.responses.insert(
+                            format!("{API_ROOT}unused/{n}{}", cache::REPRESENTATION),
+                            padding.clone(),
+                        );
+                    }
+                }
+                let file = ResponseCache::take(&mut seeded).unwrap();
+                let durable = seeded.to_json();
+                assert!(durable.to_string().len() as u64 <= STATE_BYTES);
+                state = State::from_json(&durable).unwrap();
+                assert!(state.responses.is_empty() && state.pass_responses.is_empty());
+                if cache == "separate warm" {
+                    file.save(&path).unwrap();
+                    assert!(std::fs::metadata(&path).unwrap().len() > STATE_BYTES);
+                }
+                ResponseCache::restore(&path, CACHE_BYTES, &mut state);
+                if cache == "separate warm" {
+                    assert!(
+                        state.responses.contains_key(&format!(
+                            "{API_ROOT}unused/175{}",
+                            cache::REPRESENTATION
+                        ))
+                    );
+                }
+            } else {
+                state = State::from_json(&seeded.to_json()).unwrap();
+            }
             assert!(forge.replay.writes.borrow().is_empty());
             if cache == "lost" {
                 state.responses.clear();
@@ -1518,7 +1949,7 @@ fn response_cache_applying_cold_warm_and_lost_preserve_actions() {
         }
         forge.reads.borrow_mut().clear();
         forge.traffic.borrow_mut().clear();
-        let report = cached_pass(&forge, &config, state, true);
+        let report = pass(&forge, state, true);
         assert_eq!(report.failures, 0, "{cache}: {:?}", report.lines);
         assert_eq!(
             forge.replay.dispatches().len(),
@@ -1536,7 +1967,7 @@ fn response_cache_applying_cold_warm_and_lost_preserve_actions() {
             traffic[..first_write]
                 .iter()
                 .any(|(_, conditional)| *conditional),
-            cache == "warm"
+            cache.ends_with("warm")
         );
         drop(traffic);
         let writes = forge.replay.writes.borrow().clone();
@@ -1545,13 +1976,23 @@ fn response_cache_applying_cold_warm_and_lost_preserve_actions() {
         } else {
             expected = Some(writes.clone());
         }
-        let state = State::from_json(&report.state.unwrap().to_json()).unwrap();
+        let mut state = report.state.unwrap();
+        if separate {
+            let file = ResponseCache::take(&mut state).unwrap();
+            if cache == "separate warm" {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("kept.json");
+                file.save(&path).unwrap();
+                assert!(std::fs::metadata(&path).unwrap().len() > STATE_BYTES);
+            }
+        }
+        let state = State::from_json(&state.to_json()).unwrap();
         assert_eq!(state.intake_waiting["o/r#1"], "2026-10-23T00:00:00Z");
         assert_eq!(state.intake_refused, ["o/r#1/issuecomment-2"]);
         // Simulate loss after real writes too, leaving the action state alone.
         let mut lost = state;
         lost.responses.clear();
-        let again = cached_pass(&forge, &config, lost, true);
+        let again = pass(&forge, lost, true);
         assert_eq!(again.failures, 0, "{cache}: {:?}", again.lines);
         assert_eq!(
             *forge.replay.writes.borrow(),
@@ -1578,6 +2019,7 @@ fn response_cache_applying_rechecks_concurrent_start_holds() {
             replay: Forge::new(None, false),
             reads: RefCell::default(),
             traffic: RefCell::default(),
+            contextless: Cell::default(),
         };
         rest_comment_pages(&mut forge.replay.replay);
         let seed = cached_pass(&forge, &config, State::default(), false);
@@ -1694,6 +2136,7 @@ fn response_cache_applying_ambiguous_dispatch_is_not_replayed() {
             replay: Forge::new(Some("/dispatches"), false),
             reads: RefCell::default(),
             traffic: RefCell::default(),
+            contextless: Cell::default(),
         };
         rest_comment_pages(&mut forge.replay.replay);
         only(&mut forge.replay.replay, &["cgwalters-forge/tracker#446"]);
@@ -1771,6 +2214,7 @@ fn response_cache_applying_rechecks_merge_and_label_holds() {
                     replay: Forge::new(None, false),
                     reads: RefCell::default(),
                     traffic: RefCell::default(),
+                    contextless: Cell::default(),
                 };
                 let (fields, comments) = if action == "merge" {
                     (
@@ -2366,6 +2810,10 @@ pub(super) fn without_epics(mut replay: Replay) -> Replay {
 pub(super) const TEST_FOOTER: &str = "Generated-by: https://example.org/pass-tests";
 
 pub(super) fn config(edit: Value) -> Config {
+    Config::parse(&config_text(edit)).unwrap()
+}
+
+fn config_text(edit: Value) -> String {
     let mut value: Value = serde_json::from_str(CONFIG).unwrap();
     value["generatedBy"] = json!(TEST_FOOTER);
     value
@@ -2375,7 +2823,7 @@ pub(super) fn config(edit: Value) -> Config {
     // Preserve these fixtures' pre-preserve_order pool order. Production Pools
     // deliberately reads the order in the caller's text, not Value iteration.
     value.sort_all_objects();
-    Config::parse(&value.to_string()).unwrap()
+    value.to_string()
 }
 
 /// The pass signs with its configuration's `generatedBy` alone: of the
@@ -2512,7 +2960,7 @@ fn every_counted_failure_is_named_in_the_summary() {
 #[test]
 fn rate_limit_collapse_counts_operations_not_duplicate_diagnostics() {
     let bounds = Bounds::new(PASS_REQUEST_LIMIT, Instant::now() + Duration::from_secs(60));
-    *bounds.rate_limited.borrow_mut() = Some("server throttled".into());
+    *bounds.rate_limited.borrow_mut() = Some(("server throttled".into(), Stage::Schedule));
     let mut report = Report::default();
     report.failure("schedule error: server throttled".into());
     report.failure("follow error: connection lost".into());
@@ -2771,7 +3219,7 @@ fn replay_idle_board_starts_work() {
     // classes and the causes: each started candidate's reads are its own,
     // the epics' theirs, and the rest the stage's.
     let spent = &report.spent;
-    assert_eq!(spent.by_stage, [0, 0, 0, 0, 0, 16, 37, 3, 0, 0]);
+    assert_eq!(spent.by_stage, [0, 0, 0, 0, 0, 16, 37, 3, 0, 0, 0]);
     assert_eq!(spent.by_stage.iter().sum::<usize>(), spent.requests);
     assert_eq!(spent.by_class.values().sum::<usize>(), spent.requests);
     assert_eq!(spent.by_cause.values().sum::<usize>(), spent.requests);
@@ -2836,14 +3284,14 @@ fn spent_names_each_stage_that_spent() {
             "requests 0, points 7",
         ),
         (
-            [1, 0, 0, 0, 40, 0, 2, 0, 0, 0],
+            [1, 0, 0, 0, 40, 0, 2, 0, 0, 0, 0],
             true,
             counts(&[]),
             counts(&[]),
             "requests 43 (setup 1, pull requests 40, schedule 2), points ~7",
         ),
         (
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0],
             false,
             counts(&[]),
             counts(&[]),
@@ -2852,14 +3300,14 @@ fn spent_names_each_stage_that_spent() {
         // Most requests first, then by name; the stage's own reads are a
         // cause like a candidate's.
         (
-            [0, 0, 0, 0, 0, 0, 6, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0],
             false,
             counts(&[("issues comments", 2), ("graphql repository.issue", 4)]),
             counts(&[("o/r#2", 2), ("schedule", 2), ("o/r#1", 2)]),
             r#"requests 6 (schedule 6), endpoints {"graphql repository.issue":4,"issues comments":2}, causes {"o/r#1":2,"o/r#2":2,"schedule":2}, points 7"#,
         ),
         (
-            [0, 0, 0, 0, 0, 0, 24, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0],
             false,
             counts(&[("issues", 24)]),
             many.clone(),
@@ -2878,6 +3326,7 @@ fn spent_names_each_stage_that_spent() {
             revalidated: 0,
             by_class: by_class.clone(),
             by_cause: by_cause.clone(),
+            by_operation: BTreeMap::new(),
         };
         assert_eq!(spent.to_string(), *expected);
     }
@@ -2902,6 +3351,7 @@ fn rest_root_attribution_counts_reads_without_reusing_them() {
         replay,
         reads: RefCell::default(),
         traffic: RefCell::default(),
+        contextless: Cell::default(),
     };
     let bounds = Bounds::new(50, Instant::now() + Duration::from_secs(60));
     *bounds.root_reads.borrow_mut() = Some(RootReads::default());
@@ -3175,11 +3625,16 @@ fn pr_budget_is_derived_and_exhaustion_resumes_without_errors() {
         "answer": {"status": 200, "link": null, "body": {"resources": {
             "core": {"limit": 5000, "remaining": 1400, "reset": 1700000000},
             "graphql": {"limit": 5000, "remaining": 1400, "reset": 1700000000}}}}}));
-    let mut cfg = config(
-        json!({"wip": 0, "state": "pass-state.json", "requestShare": 50,
-        "follow": repositories, "pr": {"noMerge": repositories, "fixPools": ["claude"]}}),
-    );
-    cfg.epics = None;
+    let settings = |follow, public| {
+        let mut cfg = config(
+            json!({"wip": 0, "state": "pass-state.json", "requestShare": 50,
+            "follow": follow, "publicState": public,
+            "pr": {"noMerge": repositories, "fixPools": ["claude"]}}),
+        );
+        cfg.epics = None;
+        cfg
+    };
+    let cfg = settings(repositories, false);
     // requestShare derives 700 requests from the recorded headroom.
     let run = |state, limit| {
         block(run_within(
@@ -3201,6 +3656,8 @@ fn pr_budget_is_derived_and_exhaustion_resumes_without_errors() {
     };
     let first = run(State::default(), 700);
     assert_eq!(first.failures, 0, "{:#?}", first.lines);
+    // A walk its share cut still ran, which `publicState`'s turn counts.
+    assert!(first.followed);
     assert!(
         first.spent.requests > poll::POLL_REQUEST_LIMIT,
         "{}",
@@ -3228,6 +3685,43 @@ fn pr_budget_is_derived_and_exhaustion_resumes_without_errors() {
         first_decision.starts_with(&format!("{cursor} ")),
         "{first_decision}; expected {cursor}"
     );
+
+    // A fresh public-state recording and its replay both run out of share,
+    // starting at the configured first repository, not the sorted first one.
+    let mut order = repositories;
+    order.rotate_right(1);
+    let public = settings(order, true);
+    let recorder = Recorder::new(&forge.replay);
+    let recorded = block(super::run(
+        &recorder,
+        &recorder,
+        &public,
+        State::default(),
+        (Mode::Preview, Limits::default()),
+        forge.replay.now,
+    ))
+    .unwrap();
+    let fixture = serde_json::from_str(&recorder.fixture(forge.replay.now).unwrap()).unwrap();
+    let replay = Replay::from_json(&fixture).unwrap();
+    let replayed = block(run_replay(&replay, &public, Limits::default(), false, None)).unwrap();
+    assert_eq!(recorded.failures, 0, "{:#?}", recorded.lines);
+    assert_eq!(recorded.lines, replayed.lines);
+    let first_decision = recorded
+        .lines
+        .iter()
+        .find(|line| line.starts_with("example/") && line.contains('#'))
+        .unwrap();
+    assert!(
+        first_decision.starts_with("example/zzz#1 "),
+        "{first_decision}"
+    );
+    assert!(
+        recorded
+            .lines
+            .iter()
+            .any(|line| line.starts_with("pull requests: the stage's request share is spent"))
+    );
+
     let rate_limit = forge
         .replay
         .requests
@@ -3342,6 +3836,127 @@ fn a_changes_diff_past_its_share_leaves_the_walk_its_requests() {
         "{}",
         second.spent
     );
+}
+
+#[test]
+fn change_sweep_replays_a_merged_queue_blocker() {
+    use crate::changes::{diff, format_time};
+
+    const REPO: &str = "cgwalters-forge/agentic-job";
+    let mut config = config(json!({
+        "wip": 0, "changeSweepHours": 6, "store": "s.db", "state": "s.json",
+        "follow": [REPO], "pr": {"mergeQueue": {}, "agentRecovery": true,
+            "mergeAuthors": ["contributor"], "fixPools": ["claude"]}
+    }));
+    config.epics = None;
+    let first = Forge::new(None, false).replay.now;
+    let mut state = State::default();
+    for landed in [false, true] {
+        let mut forge = Forge::new(None, false);
+        let now = first + time::Duration::minutes(if landed { 10 } else { 0 });
+        let since = format_time(
+            first
+                - if landed {
+                    diff::SKEW
+                } else {
+                    diff::FIRST_WINDOW
+                },
+        )
+        .unwrap();
+        forge.replay.now = now;
+        for (number, author) in [
+            (6, "cgwalters-bot"),
+            (7, "contributor"),
+            (8, "cgwalters-bot"),
+        ] {
+            followed(
+                &mut forge.replay,
+                (REPO, number),
+                json!({"author": {"__typename":"User", "login":author},
+                "isDraft":number == 8,
+                "reviews": {"nodes":[{"state":"APPROVED", "author":{"__typename":"User", "login":"cgwalters"},
+                    "commit":{"oid":"abc"}, "submittedAt":since}], "pageInfo":{"hasPreviousPage":false}}}),
+                json!([]),
+            );
+        }
+        let root = format!("{API_ROOT}repos/{REPO}");
+        let listing = json!([{"number":6,"user":{"login":"cgwalters-bot"}},
+            {"number":7,"user":{"login":"contributor"}}, {"number":8,"user":{"login":"cgwalters-bot"}}]);
+        for entry in &mut forge.replay.requests {
+            if entry["request"]["get"] == format!("{root}/pulls?state=open&per_page=100") {
+                entry["answer"]["body"] = listing.clone();
+            }
+            if entry["request"]["get"] == format!("{root}/rules/branches/main") {
+                entry["answer"]["body"] = json!([{"type":"merge_queue"}]);
+            }
+        }
+        let entries = if landed {
+            json!([])
+        } else {
+            json!([{"pullRequest":{"number":5,"files":{"nodes":[{"path":"README.md"}],"pageInfo":{"hasNextPage":false}}}}])
+        };
+        let listed = if landed {
+            json!([{"number":5}])
+        } else {
+            json!([])
+        };
+        forge.replay.requests.extend([
+            json!({"request":{"get":format!("{API_ROOT}user")},
+                "answer":{"status":200,"body":{"login":"cgwalters-bot"}}}),
+            json!({"request":graphql_key(poll::QUEUE_QUERY, &json!({"owner":"cgwalters-forge",
+                "name":"agentic-job","branch":"main","entries":poll::QUEUE_READS,"files":overlap::FILE_READS})),
+                "answer":{"data":{"repository":{"mergeQueue":{"entries":{"nodes":entries,"pageInfo":{"hasNextPage":false}}}}}}}),
+            json!({"request":{"get":format!("{root}/issues?state=all&sort=updated&direction=asc&since={since}&per_page=100")},
+                "answer":{"status":200,"body":listed}}),
+            json!({"request":graphql_key(&diff::detail_query(&[5]), &json!({"owner":"cgwalters-forge", "name":"agentic-job", "since":since})),
+                "answer":{"data":{"repository":{"i0":{"__typename":"PullRequest", "number":5,
+                    "title":"Blocker", "url":format!("https://github.com/{REPO}/pull/5"), "state":"MERGED",
+                    "createdAt":since, "updatedAt":now.format(&Rfc3339).unwrap(), "merged":true,
+                    "mergedAt":now.format(&Rfc3339).unwrap(), "timelineItems":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}}),
+        ]);
+        // Apply the observation, but cap writes so no enqueue need be mocked.
+        let limits = Limits {
+            writes: Some(0),
+            ..Limits::default()
+        };
+        let bounds = Bounds::new(
+            PASS_REQUEST_LIMIT,
+            Instant::now() + Duration::from_secs(PASS_SECONDS_LIMIT),
+        );
+        let report = block(run_within(
+            &forge,
+            &forge,
+            &config,
+            (state, Mode::Actions(&own()), limits, now),
+            &bounds,
+        ))
+        .unwrap();
+        assert_eq!(report.failures, 0, "{:#?}", report.lines);
+        for number in [6, 7] {
+            assert!(
+                report.lines.iter().any(|line| if landed {
+                    (line.starts_with(&format!("merge {REPO}#{number}:"))
+                        || (line.starts_with(&format!("{REPO}#{number} "))
+                            && line.contains(" merge: ")))
+                        && line.ends_with("held by --max-writes")
+                } else {
+                    line.starts_with(&format!("{REPO}#{number} "))
+                        && line.contains("is ahead in the merge queue")
+                }),
+                "{:#?}",
+                report.lines
+            );
+        }
+        assert_eq!(
+            !landed,
+            report
+                .lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{REPO}#8 ")))
+        );
+        state = State::from_json(&report.state.unwrap().to_json()).unwrap();
+        state.changes = report.records.borrow().changes.clone();
+    }
 }
 
 #[test]
@@ -5829,6 +6444,8 @@ pub(super) struct Forge {
     passes: Vec<Value>,
     /// A confirmed response to workflow dispatch, instead of a successful start.
     dispatch_status: Option<u16>,
+    /// Stateful Git data for tests that take real (simulated) refs on apply.
+    git: Option<ci_repair::tests::Forge>,
     /// Fails the first write whose method and URL contain it before it is
     /// made, unlike `fail`, which loses the answer to one that was.
     refuse: RefCell<Option<String>>,
@@ -5889,6 +6506,7 @@ impl Forge {
             on_get: None,
             passes: vec![],
             dispatch_status: None,
+            git: None,
             refuse: RefCell::new(None),
             rival: None,
             chain_reads: RefCell::new(Vec::new()),
@@ -6143,6 +6761,13 @@ impl Broker for Forge {
 impl Rest for Forge {
     fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
         self.failing(&format!("GET {url}"))?;
+        if let Some(git) = &self.git
+            && let Some(path) =
+                url.strip_prefix(&format!("{API_ROOT}repos/cgwalters-forge/tracker"))
+            && (path.is_empty() || path.starts_with("/git/"))
+        {
+            return git.get(url, validator);
+        }
         let runs = format!("{API_ROOT}repos/cgwalters-forge/tracker/actions/");
         if url == format!("{runs}runs/4242") {
             return Ok(listed(json!({"id": 4242, "workflow_id": 77})));
@@ -6178,6 +6803,11 @@ impl Rest for Forge {
             bail!("connection refused during {what}");
         }
         drop(refuse);
+        if let Some(git) = &self.git
+            && url.starts_with(&format!("{API_ROOT}repos/cgwalters-forge/tracker/git/"))
+        {
+            return git.send(method, url, body);
+        }
         let written = self.write(method, url, body)?;
         self.failing(&what)?;
         Ok(written)
@@ -6215,6 +6845,13 @@ impl Transport for Forge {
         if query.starts_with(FRESH_QUERY) {
             let mut data = self.fresh(&variables)?;
             self.late(&variables.to_string(), &mut data);
+            if let Some(racing) = self
+                .racing
+                .as_ref()
+                .filter(|_| self.dispatches().is_empty())
+            {
+                racing(query, &mut data);
+            }
             return Ok(data);
         }
         if query.starts_with("query InboxInventory(") {
@@ -6284,7 +6921,8 @@ impl Transport for Forge {
                 "updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_new"}},
                 "addSubIssue": {"issue": {"id": "I_epic"}}}));
         }
-        if query.contains(needs::epics::CHAIN_FIELDS) {
+        let activity_versions = query.starts_with("query HoldsActivityVersions {");
+        if activity_versions || query.contains(needs::epics::CHAIN_FIELDS) {
             let mut data = json!({});
             let mut read = Vec::new();
             for (n, part) in query.split("repository(owner: ").skip(1).enumerate() {
@@ -6306,7 +6944,11 @@ impl Transport for Forge {
                     .map(|a| a["repository"].clone())
                     .unwrap_or(Value::Null);
                 let node = &mut data[format!("r{n}")]["issueOrPullRequest"];
-                if let Some(fields) = node.as_object_mut()
+                if activity_versions {
+                    if let Some(comments) = node["comments"].as_object_mut() {
+                        comments.remove("nodes");
+                    }
+                } else if let Some(fields) = node.as_object_mut()
                     && let Some(state) = fields.remove("state")
                 {
                     let field = if fields.contains_key("closingIssuesReferences") {
@@ -6318,9 +6960,20 @@ impl Transport for Forge {
                 }
             }
             assert!(read.len() <= 100);
-            self.chain_reads.borrow_mut().push(read);
+            if activity_versions && query.contains("rateLimit { cost }") {
+                data["rateLimit"] = json!({"cost": 2});
+            } else if !activity_versions {
+                self.chain_reads.borrow_mut().push(read);
+            }
             return Ok(data);
         }
+        let query = if query.contains("id updatedAt number state repository")
+            && query == needs::epics::versioned_context_query()
+        {
+            needs::epics::CONTEXT_QUERY
+        } else {
+            query
+        };
         let mut data = match self.replay.graphql(query, variables.clone()) {
             // An issue whose body was not recorded: the operator's, unedited.
             Err(_) if query == BODY_QUERY => {
@@ -6484,8 +7137,270 @@ fn invalid_bot_plan_replans_once() {
     assert!(forgejo::check_options(&json!({"replanInvalid": true})).is_err());
 }
 
+/// The closed target's facts read: tracker#446's board content as
+/// agentic-job#2822 in `state`, labelled `label` where given.
+fn target_2822(replay: &mut Replay, state: &str, label: Option<&str>) {
+    let pages = (replay.requests.iter())
+        .filter_map(|e| e["answer"].pointer("/data/repositoryOwner/projectV2/items/nodes"))
+        .filter_map(Value::as_array);
+    let node = pages.flatten().find(|n| n["content"]["number"] == 446);
+    let mut issue = node.unwrap()["content"].clone();
+    issue["number"] = 2822.into();
+    issue["state"] = state.into();
+    issue["repository"]["nameWithOwner"] = "cgwalters-forge/agentic-job".into();
+    if let Some(label) = label {
+        let labels = &mut issue["labels"];
+        labels["nodes"] = json!([{"name": label}]);
+        labels["totalCount"] = 1.into();
+    }
+    let variables = json!({"owner": "cgwalters-forge", "name": "agentic-job", "number": 2822});
+    replay.requests.push(json!({
+        "request": graphql_key(&format!("{ISSUE_QUERY}{FACTS}"), &variables),
+        "answer": {"data": {"repository": {"issue": issue}}},
+    }));
+}
+
+/// tracker#1623: tracker#1189's newest plan, the bot's own, named the
+/// separate agentic-job#2822, closed before the plan was posted, and pass
+/// 44859597800 held tracker#1189 on it (`its plan's …: closed`). Replayed
+/// on #446: with `replanClosedTarget`, one replacement triage of the source
+/// carrying the stale plan, nothing written to the closed issue; its
+/// partly answer without a plan (as pass 43591952364's were) is not asked
+/// again while nothing changes, and is asked once after a change. Anything
+/// but the bot's hosted implement plan held only by a closed issue keeps
+/// the hold.
+#[test]
+fn closed_target_plan_replans_once() {
+    let bot = "cgwalters-bot";
+    let held =
+        "hold cgwalters-forge/tracker#446: its plan's cgwalters-forge/agentic-job#2822: closed";
+    let operator = "hold cgwalters-forge/tracker#446: its plan's cgwalters-forge/agentic-job#2822 is closed, and its one replacement triage was asked already, ";
+    let start = "start triage cgwalters-forge/tracker#446 pool=claude record=";
+    // Name, an edit of the recording, and the line it gives.
+    type Case<'a> = (&'a str, &'a str);
+    #[rustfmt::skip]
+    let cases: Vec<Case> = vec![
+        ("off", held),
+        ("bot", start),
+        ("operator", held),
+        ("operator-edit", held),
+        ("unnamed-edit", "hold cgwalters-forge/tracker#446: its newest plan is invalid"),
+        ("profile", held),
+        ("labelled", held),
+        ("in-flight", held),
+        ("open", "hold cgwalters-forge/tracker#446: its plan's cgwalters-forge/agentic-job#2822: labelled needs-human"),
+        ("pull", "hold cgwalters-forge/tracker#446: its plan's cgwalters-forge/agentic-job#2822 is a pull request"),
+        ("unreadable", "hold cgwalters-forge/tracker#446: its plan's cgwalters-forge/agentic-job#2822 could not be read"),
+        ("asked", operator),
+        ("asked-by-visitor", start),
+        ("triage-off", held),
+        ("cap", "held by --max-dispatch: start triage cgwalters-forge/tracker#446"),
+    ];
+    for (case, expected) in cases {
+        let mut replay = without_epics(replay());
+        only(&mut replay, &["cgwalters-forge/tracker#446"]);
+        assignments(&mut replay, 446, &[], &[]);
+        let plan = json!({"schema": JOB_PLAN_SCHEMA, "repo": "cgwalters-forge/agentic-job",
+            "item": 2822, "kind": "implement",
+            "runner": if case == "profile" {"devspace-rhel10-64"} else {"hosted"},
+            "brief": "Implement a runner-only diagnostic follow-up to closed agentic-job#2822."});
+        let editor = match case {
+            "operator-edit" => json!({"login": "cgwalters"}),
+            _ => Value::Null,
+        };
+        let edited = match case {
+            "operator-edit" | "unnamed-edit" => json!("2026-10-23T01:00:00Z"),
+            _ => Value::Null,
+        };
+        let marker = format!("<!-- {CLOSED_TARGET_MARKER}: cgwalters-forge/agentic-job#2822 -->");
+        let nodes =
+            answer(&mut replay, r#""name":"tracker","number":446"#)["data"]["repository"]["issue"]
+                ["comments"]["nodes"]
+                .as_array_mut()
+                .unwrap();
+        if let Some(author) = match case {
+            "asked" => Some(bot),
+            "asked-by-visitor" => Some("visitor"),
+            _ => None,
+        } {
+            nodes.push(json!({"url": "https://github.com/cgwalters-forge/tracker/issues/446#issuecomment-8",
+                "body": format!("{CLOSED_REPLAN}: earlier.\n\n{marker}"),
+                "createdAt": "2026-10-22T00:00:00Z", "lastEditedAt": null,
+                "author": {"login": author}, "editor": null}));
+        }
+        nodes.push(
+            json!({"url": "https://github.com/cgwalters-forge/tracker/issues/446#issuecomment-9",
+            "body": format!("```{PLAN_FENCE}\n{plan}\n```"),
+            "createdAt": "2026-10-23T00:00:00Z", "lastEditedAt": edited,
+            "author": {"login": if case == "operator" {"cgwalters"} else {bot}}, "editor": editor}),
+        );
+        match case {
+            "open" => target_2822(&mut replay, "OPEN", Some("needs-human")),
+            "labelled" => target_2822(&mut replay, "CLOSED", Some("needs-human")),
+            "pull" | "unreadable" => {
+                let variables =
+                    json!({"owner": "cgwalters-forge", "name": "agentic-job", "number": 2822});
+                let error = match case {
+                    "pull" => {
+                        "GitHub GraphQL: NOT_FOUND: Could not resolve to an Issue with the number of 2822."
+                    }
+                    _ => "GitHub GraphQL: connection reset",
+                };
+                replay.requests.push(json!({
+                    "request": graphql_key(&format!("{ISSUE_QUERY}{FACTS}"), &variables),
+                    "answer": {"error": error},
+                }));
+                replay.requests.push(json!({
+                    "request": graphql_key(KIND_QUERY, &variables),
+                    "answer": {"data": {"repository": {"issueOrPullRequest": {"__typename": "PullRequest"}}}},
+                }));
+            }
+            _ => target_2822(&mut replay, "CLOSED", None),
+        }
+        // Another issue's run still works on the closed target.
+        if case == "in-flight" {
+            in_flight(
+                &mut replay,
+                vec![json!({"id": 7,
+                "display_title": "implement cgwalters-forge/agentic-job#2822 (claude)",
+                "html_url": "https://github.com/cgwalters-forge/tracker/actions/runs/7"})],
+            );
+        }
+        let mut forge = Forge::new(None, false);
+        forge.replay = replay;
+        let settings = outside_harness(config(json!({
+            "replanClosedTarget": case != "off", "triage": case != "triage-off",
+            "triageFollowUpDays": u64::from(case != "triage-off")})));
+        let limits = Limits {
+            dispatch: if case == "cap" { Some(0) } else { None },
+            ..Limits::default()
+        };
+        let report = apply_limited(&forge, &settings, limits);
+        assert_eq!(report.failures, 0, "{case}: {:#?}", report.lines);
+        let line = (report.lines.iter())
+            .find(|l| l.contains("tracker#446"))
+            .map_or("", String::as_str);
+        assert!(line.starts_with(expected), "{case}: {:#?}", report.lines);
+        let started = expected == start;
+        assert_eq!(forge.dispatches().len(), usize::from(started), "{case}");
+        // Nothing is ever written to the closed issue.
+        let closed = format!("{API_ROOT}repos/cgwalters-forge/agentic-job/");
+        assert!(
+            !forge
+                .writes
+                .borrow()
+                .iter()
+                .any(|(_, u, _)| u.starts_with(&closed)),
+            "{case}"
+        );
+        if !started {
+            assert!(
+                forge.comments_on("cgwalters-forge/tracker", 446).is_empty(),
+                "{case}"
+            );
+            continue;
+        }
+        let request = forge.comments_on("cgwalters-forge/tracker", 446)[0].clone();
+        assert!(request.starts_with(CLOSED_REPLAN), "{case}: {request}");
+        assert!(request.lines().any(|l| l == marker), "{case}: {request}");
+        let job = plan::JobPlan::from_comment(&request).unwrap().unwrap();
+        assert_eq!((job.kind.as_str(), job.item), ("triage", 446), "{case}");
+        for said in [
+            "https://github.com/cgwalters-forge/tracker/issues/446#issuecomment-9 names https://github.com/cgwalters-forge/agentic-job/issues/2822, which is closed.",
+            "Do not reopen or write to the closed issue",
+        ] {
+            assert!(job.brief.contains(said), "{case}: {}", job.brief);
+        }
+        if case != "bot" {
+            continue;
+        }
+        // Its triage answers partly with no plan: unchanged, it waits pass
+        // after pass, saying why, and asks nothing more.
+        let verdict =
+            format!("Only partly.\n\n```{TRIAGE_FENCE}\n{{\"verdict\": \"partly\"}}\n```\n");
+        // Answered past its follow-up wait, as the usage snapshot is not.
+        answered(&forge, (bot, None), &verdict, -2);
+        for _ in 0..2 {
+            let again = apply(&forge, &settings);
+            assert_eq!(again.failures, 0, "{:#?}", again.lines);
+            let line = (again.lines.iter()).find(|l| l.contains("tracker#446"));
+            let line = line.unwrap_or_else(|| panic!("{:#?}", again.lines));
+            assert!(
+                line.starts_with("hold cgwalters-forge/tracker#446: triage verdict partly, ")
+                    && line.contains("(the replacement triage of its plan for a closed issue); nothing changed since its triage"),
+                "{line}"
+            );
+            assert_eq!(forge.dispatches().len(), 1);
+        }
+        // Its own status line is no change; someone else's comment is.
+        answered(&forge, (bot, None), "Status: idle.", 0);
+        let again = apply(&forge, &settings);
+        assert_eq!(forge.dispatches().len(), 1, "{:#?}", again.lines);
+        answered(
+            &forge,
+            ("visitor", None),
+            "agentic-job#3000 landed part of it.",
+            0,
+        );
+        let again = apply(&forge, &settings);
+        assert_eq!(again.failures, 0, "{:#?}", again.lines);
+        assert!(
+            again.lines.iter().any(|l| l.starts_with(start)),
+            "{:#?}",
+            again.lines
+        );
+        assert_eq!(forge.dispatches().len(), 2);
+        let again = apply(&forge, &settings);
+        assert_eq!(forge.dispatches().len(), 2, "{:#?}", again.lines);
+        // That one opportunity answering partly again waits for the next
+        // change, as before.
+        answered(&forge, (bot, None), &verdict, -3);
+        for _ in 0..2 {
+            let again = apply(&forge, &settings);
+            assert_eq!(again.failures, 0, "{:#?}", again.lines);
+            assert!(
+                again.lines.iter().any(|l| l
+                    .starts_with("hold cgwalters-forge/tracker#446: triage verdict partly, ")
+                    && l.contains("; nothing changed since its triage")),
+                "{:#?}",
+                again.lines
+            );
+            assert_eq!(forge.dispatches().len(), 2);
+        }
+        assert!(
+            !forge
+                .writes
+                .borrow()
+                .iter()
+                .any(|(_, u, _)| u.contains("/agentic-job/")),
+            "{case}"
+        );
+    }
+    assert!(!config(json!({})).replan_closed_target);
+    assert!(forgejo::check_options(&json!({"replanClosedTarget": true})).is_err());
+}
+
 fn apply(forge: &Forge, config: &Config) -> Report {
     apply_limited(forge, config, Limits::default())
+}
+
+/// Each stage's charged operation counts add up to its requests: REST and
+/// GraphQL, reads, writes and downloads, less refunded 304s.
+fn assert_operations_reconcile(spent: &Spent) {
+    for (stage, requests) in Stage::ALL.iter().zip(spent.by_stage) {
+        let prefix = format!("{}/", stage.name());
+        let charged: usize = (spent.by_operation.iter())
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, row)| row.0)
+            .sum();
+        assert_eq!(
+            charged,
+            requests,
+            "{}: {:?}",
+            stage.name(),
+            spent.by_operation
+        );
+    }
 }
 
 /// [`apply`] within `limits`.
@@ -6500,6 +7415,7 @@ pub(super) fn apply_limited(forge: &Forge, config: &Config, limits: Limits) -> R
     ))
     .unwrap();
     assert_signed(config, forge.writes.borrow().iter().map(|(.., body)| body));
+    assert_operations_reconcile(&report.spent);
     report
 }
 
@@ -6517,6 +7433,7 @@ pub(super) fn apply_within(forge: &Forge, config: &Config, limit: usize) -> Repo
     ))
     .unwrap();
     assert_signed(config, forge.writes.borrow().iter().map(|(.., body)| body));
+    assert_operations_reconcile(&report.spent);
     report
 }
 
@@ -7277,6 +8194,11 @@ fn publication_share_bounds_reads_writes_and_refunds() {
         // Unspent pass capacity remains available to work, not earmarked for reports.
         bounds.enter(Stage::Schedule);
         assert!(client.spend(false, "work").is_ok());
+        // A refund takes its request off the charged count again.
+        let spent = bounds.spent();
+        assert_eq!(spent.by_operation["holds/conditional"].0, 0);
+        assert_eq!(spent.by_operation["holds/write"].0, WRITE_RESERVE);
+        assert_operations_reconcile(&spent);
     }
 }
 
@@ -7920,6 +8842,31 @@ fn apply_publishes_what_needs_you() {
         .collect();
     assert_eq!(reads.len(), reads.iter().collect::<BTreeSet<_>>().len());
     assert!(reads.contains(&"cgwalters-forge/agent-board#999".to_owned()));
+    // A successful ancestry batch can return a null item without losing the
+    // request or the alias sent for that item.
+    let mut missing_item = with_context(forge_with(None));
+    let request = graphql_key(
+        needs::epics::CONTEXT_QUERY,
+        &json!({"owner":"cgwalters-forge", "name":"tracker", "number":527}),
+    );
+    let response = missing_item
+        .replay
+        .requests
+        .iter_mut()
+        .find(|entry| entry["request"] == request)
+        .unwrap();
+    response["answer"]["data"]["repository"]["issueOrPullRequest"] = Value::Null;
+    let missing_item_report = apply(&missing_item, &config);
+    assert_eq!(
+        *missing_item.chain_reads.borrow(),
+        *context_forge.chain_reads.borrow()
+    );
+    let full = &context_report.spent.by_operation["holds/HoldsChains"];
+    let partial = &missing_item_report.spent.by_operation["holds/HoldsChains"];
+    assert_eq!(
+        (partial.0, partial.1, partial.2 + 1),
+        (full.0, reads.len(), full.2)
+    );
     let identities = context_list["identities"].as_array().unwrap();
     assert!(
         identities.iter().filter(|i| i["epic"] == "unknown").count() * 100 < identities.len() * 5,
@@ -7941,6 +8888,120 @@ fn apply_publishes_what_needs_you() {
         context_list["epics"]["cgwalters-forge/tracker#766"]["active"],
         true
     );
+    let memo_forge = || {
+        let mut forge = with_context(forge_with(None));
+        let mut comments = Vec::new();
+        for entry in &mut forge.replay.requests {
+            let vars = entry["request"]["variables"].clone();
+            if entry["request"]["graphql"] == fnv(plan::COMMENTS_QUERY) && vars["after"].is_null() {
+                let url = format!(
+                    "{API_ROOT}repos/{}/{}/issues/{}/comments?per_page=100&page=1",
+                    text(&vars, "/owner"),
+                    text(&vars, "/name"),
+                    vars["number"]
+                );
+                // A full first REST page leaves the GraphQL fixture in use.
+                comments.push(json!({"request":{"get":url}, "answer":{"status":200,"body":vec![json!({});100]}}));
+            }
+            if entry["request"]["graphql"] == fnv(needs::epics::CONTEXT_QUERY) {
+                let node = &mut entry["answer"]["data"]["repository"]["issueOrPullRequest"];
+                node["id"] = json!(format!("I_{}", vars["number"]));
+                node["number"] = vars["number"].clone();
+                node["repository"] = json!({"nameWithOwner":format!("{}/{}", text(&vars, "/owner"), text(&vars, "/name"))});
+                node["updatedAt"] = json!("2026-10-22T12:00:00Z");
+            }
+        }
+        forge.replay.requests.extend(comments);
+        forge
+    };
+    let mut memo_config = with_wip(8);
+    memo_config.state = Some("pass-state.json".into());
+    memo_config.holds.as_mut().unwrap().memo_epic_activity = true;
+    let memo_pass = |forge: Forge, state, now| {
+        let client = ConditionalRecording {
+            replay: forge,
+            reads: RefCell::default(),
+            traffic: RefCell::default(),
+            contextless: Cell::new(false),
+        };
+        let report = block(run_within(
+            &client,
+            &client,
+            &memo_config,
+            (state, Mode::Actions(&own()), Limits::default(), now),
+            &Bounds::new(PASS_REQUEST_LIMIT, Instant::now() + Duration::from_secs(60)),
+        ))
+        .unwrap();
+        let body = client
+            .replay
+            .holds_publication()
+            .unwrap_or_else(|| panic!("{:?}", report.lines));
+        let activity =
+            holds::parse(&body).unwrap()["needs_you"]["epics"]["cgwalters-forge/tracker#766"]
+                .clone();
+        (report, activity)
+    };
+    let cold = memo_forge();
+    let now = cold.replay.now;
+    let (cold, activity) = memo_pass(cold, State::default(), now);
+    assert_eq!(
+        activity, context_list["epics"]["cgwalters-forge/tracker#766"],
+        "{:?}",
+        cold.lines
+    );
+    let full_reads = cold.spent.by_operation["holds/HoldsContext"].0;
+    assert!(full_reads >= 4);
+    for (case, advance, reused) in [
+        ("same", time::Duration::minutes(1), 4),
+        ("moved", time::Duration::minutes(1), 3),
+        ("pr closed", time::Duration::minutes(1), 4),
+        ("expired", time::Duration::hours(4), 0),
+    ] {
+        let mut forge = memo_forge();
+        if matches!(case, "moved" | "pr closed") {
+            let child = forge
+                .replay
+                .requests
+                .iter_mut()
+                .find(|e| {
+                    e["request"]["graphql"] == fnv(needs::epics::CONTEXT_QUERY)
+                        && e["request"]["variables"]["number"] == 446
+                })
+                .unwrap();
+            let node = &mut child["answer"]["data"]["repository"]["issueOrPullRequest"];
+            if case == "moved" {
+                node["updatedAt"] = json!("2026-10-23T12:30:00Z");
+                node["comments"] = json!({"nodes":[],"totalCount":0});
+            } else {
+                node["closedByPullRequestsReferences"]["totalCount"] = 0.into();
+            }
+        }
+        if case == "expired" {
+            let mut snapshot = usage(&mut forge.replay);
+            snapshot["updated_at"] = (now + advance).format(&Rfc3339).unwrap().into();
+            set_usage(&mut forge.replay, &snapshot);
+        }
+        let (report, later) = memo_pass(forge, next_state(&cold), now + advance);
+        assert_eq!(report.failures, 0, "{case}: {:?}", report.lines);
+        let counts = report
+            .spent
+            .by_operation
+            .get("holds/HoldsContext")
+            .unwrap_or_else(|| panic!("{case}: {:?}", report.lines));
+        assert_eq!(counts.3, reused, "{case}");
+        assert_eq!(counts.0, full_reads - reused, "{case}");
+        if case == "same" {
+            let batch = &report.spent.by_operation["holds/HoldsActivityVersions"];
+            assert!(counts.0 + batch.0 < full_reads, "{batch:?}");
+            assert_eq!((batch.5, batch.6), (2 * batch.0 as u64, 0));
+        }
+        let reasons = match case {
+            "moved" => json!(["open-pr"]),
+            "pr closed" => json!(["operator-comment", "recent-run"]),
+            _ => activity["activeWhy"].clone(),
+        };
+        assert_eq!(later["activeWhy"], reasons, "{case}");
+    }
     let mut missing_history = with_context(forge_with(None));
     for entry in &mut missing_history.replay.requests {
         if entry["request"]["get"].as_str().is_some_and(|url| {
@@ -9187,7 +10248,26 @@ fn authored_read_at_its_share_is_deferred() {
     let forge = Forge::new(None, false);
     let without = apply_within(&forge, &config(settings.clone()), 10);
     settings["authored"] = json!(2);
-    let report = apply_within(&forge, &config(settings), 10);
+    // The early return skips the overlap census, so it must not carry the
+    // last census's ages over to the next one.
+    let mut saved = State::default().to_json();
+    saved["interval_seconds"] = json!(poll::MIN_INTERVAL_SECONDS);
+    saved["overlap_recovery"] = json!({"a".repeat(64): {"since": 0, "last": 1}});
+    let within = (
+        State::from_json(&saved).unwrap(),
+        Mode::Actions(&own()),
+        Limits::default(),
+        forge.replay.now,
+    );
+    let admit_by = Instant::now() + Duration::from_secs(PASS_SECONDS_LIMIT);
+    let report = block(run_within(
+        &forge,
+        &forge,
+        &config(settings),
+        within,
+        &Bounds::new(10, admit_by),
+    ))
+    .unwrap();
     let deferred = "budget: pull requests stopped at its share; authored pull requests wait for the next pass: pull requests keeps its last 8 requests for the stages after it";
     assert!(
         report.lines.iter().any(|l| l == deferred),
@@ -9200,12 +10280,191 @@ fn authored_read_at_its_share_is_deferred() {
         report.lines
     );
     assert_eq!(report.failures, without.failures, "{:#?}", report.lines);
-    assert!(report.state.is_some());
+    assert!(report.state.unwrap().overlap_recovery.is_empty());
     // Too small a pass for a start, which stage 4 says once.
     let starved = (report.lines.iter())
         .filter(|l| l.starts_with("budget: the pull request walk used ") && l.contains(" of 10 "))
         .count();
     assert_eq!(starved, 1, "{:#?}", report.lines);
+}
+
+#[test]
+fn overlap_recovery_uses_only_points_left_after_ordinary_work() {
+    const LATER_REPO: &str = "cgwalters-forge/later";
+    let mut cfg = config(
+        json!({"follow": [AUTHORED_REPO], "state": "state.json", "openPrCap": 1,
+        "workRepositories": ["cgwalters-forge/actions"],
+        "requestShare": 50, "pr": {"fixPools": ["claude"], "rebaseRounds": 2}}),
+    );
+    // GitHub refuses the `after`th request on; also returns what reached it.
+    let run = |cfg: &Config, points, after, previous: Option<State>| {
+        let mut forge = Forge::new(None, false);
+        let cut = previous.is_some();
+        if cut {
+            followed(&mut forge.replay, (LATER_REPO, 1), json!({}), json!([]));
+        }
+        let base = "a".repeat(40);
+        let mut listed = Vec::new();
+        for n in 1..=2 {
+            let head = format!("{n:040x}");
+            let committed = forge.replay.now.format(&Rfc3339).unwrap();
+            followed(
+                &mut forge.replay,
+                (AUTHORED_REPO, n),
+                json!({
+                    "headRefOid": head, "baseRefOid": base, "mergeable": "CONFLICTING",
+                    "headRefName": format!("dispatch/implement/agent-run-{n}"),
+                    "headRepository": {"nameWithOwner": "cgwalters-bot/agentic-job"},
+                    "files": {"nodes": [{"path": "README.md", "changeType": "MODIFIED"}], "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": [{"state": "APPROVED", "author": {"__typename": "User", "login": "cgwalters"},
+                        "commit": {"oid": head}, "submittedAt": committed, "body": "Approved"}], "pageInfo": {"hasPreviousPage": false}},
+                    "commits": {"nodes": [{"commit": {"oid": head, "committedDate": committed, "message": "Do the thing", "statusCheckRollup": null}}]},
+                }),
+                json!([]),
+            );
+            listed.push(
+                json!({"number": n, "draft": false, "user": {"login": "cgwalters-bot"},
+                "head": {"sha": head}, "base": {"sha": base}, "labels": []}),
+            );
+            let shared = graphql_key(
+                poll::SHARED_HEAD_QUERY,
+                &json!({"owner": "cgwalters-forge", "name": "agentic-job", "number": n, "pulls": poll::SHARED_HEAD_READS}),
+            );
+            forge
+                .replay
+                .requests
+                .iter_mut()
+                .find(|entry| entry["request"] == shared)
+                .unwrap()["answer"]["data"]["rateLimit"] = json!({"cost": 1});
+        }
+        for entry in &mut forge.replay.requests {
+            if entry["request"]["get"]
+                == format!("{API_ROOT}repos/{AUTHORED_REPO}/pulls?state=open&per_page=100")
+            {
+                entry["answer"]["body"] = json!(listed);
+            }
+        }
+        forge.replay.requests.extend([
+            json!({"request":{"get":format!("{API_ROOT}user")},
+                "answer":{"status":200,"link":null,"body":{"login":"cgwalters-bot"}}}),
+            json!({"request":{"get":format!("{API_ROOT}repos/{AUTHORED_REPO}/pulls/1/files?per_page=100")},
+                "answer":{"status":200,"link":null,"body":[{"filename":"README.md"}]}}),
+            json!({"request":{"get":format!("{API_ROOT}rate_limit")},
+                "answer":{"status":200,"link":null,"body":{"resources":{
+                    "core":{"remaining":1300,"reset":1700000000},
+                    "graphql":{"remaining":1300,"reset":1700000000}}}}}),
+        ]);
+        let bounds = std::rc::Rc::new(Bounds::new(
+            PASS_REQUEST_LIMIT,
+            Instant::now() + Duration::from_secs(PASS_SECONDS_LIMIT),
+        ));
+        let budget = bounds.clone();
+        // Keep the request headroom fixed; vary only the GraphQL point limit.
+        forge.on_get = Some(Box::new(move |url, _| {
+            if url == format!("{API_ROOT}repos/{AUTHORED_REPO}/pulls?state=open&per_page=100") {
+                budget.graphql_limit.set(Some(points));
+            }
+            if cut && url == format!("{API_ROOT}repos/{LATER_REPO}/pulls?state=open&per_page=100") {
+                // Stop after the listing, before deciding its first pull.
+                assert_eq!(budget.stage.get(), Stage::PullRequests);
+                assert!(budget.kept.get() > 0);
+                budget.left.set(budget.kept.get() + WRITE_RESERVE);
+            }
+        }));
+        let now = forge.replay.now + time::Duration::hours(i64::from(cut));
+        let forge = Throttled {
+            forge,
+            after,
+            sent: Cell::new(0),
+        };
+        let report = block(run_within(
+            &forge,
+            &forge,
+            cfg,
+            (
+                previous.unwrap_or_default(),
+                Mode::Actions(&own()),
+                Limits {
+                    dispatch: Some(0),
+                    ..Limits::default()
+                },
+                now,
+            ),
+            &bounds,
+        ))
+        .unwrap();
+        (report, forge.sent.get())
+    };
+    let (ordinary, sent) = run(&cfg, 650, usize::MAX, None);
+    assert_eq!(ordinary.failures, 0, "{:#?}", ordinary.lines);
+    assert!(ordinary.spent.by_stage[Stage::Schedule as usize] > 0);
+    assert!(
+        ordinary
+            .lines
+            .iter()
+            .any(|l| l.contains("wait: open-pr-cap: land")),
+        "{:#?}",
+        ordinary.lines
+    );
+    cfg.overlap_recovery_hours = Some(1);
+    for spare in [0, 1] {
+        let (report, _) = run(&cfg, ordinary.spent.points + spare, usize::MAX, None);
+        assert_eq!(report.failures, ordinary.failures, "{:#?}", report.lines);
+        assert_eq!(
+            report.spent.by_stage[Stage::Schedule as usize],
+            ordinary.spent.by_stage[Stage::Schedule as usize]
+        );
+        assert_eq!(
+            report.state.unwrap().overlap_recovery.len(),
+            spare as usize,
+            "{:#?}",
+            report.lines
+        );
+    }
+    // A throttle on the first scope read stops the rest and leaves the census
+    // incomplete, without failing the pass whose ordinary work it follows.
+    let (report, reached) = run(&cfg, ordinary.spent.points + 1, sent, None);
+    let lines = &report.lines;
+    assert_eq!(reached, sent + 1, "{lines:#?}");
+    assert_eq!(report.failures, ordinary.failures, "{lines:#?}");
+    assert!(report.failed_operations.is_empty(), "{lines:#?}");
+    assert!(report.state.as_ref().unwrap().overlap_recovery.is_empty());
+    let limited: Vec<_> = (lines.iter())
+        .filter(|l| l.starts_with("rate-limited: "))
+        .collect();
+    assert_eq!(limited.len(), 1, "{lines:#?}");
+    assert!(
+        limited[0].starts_with("rate-limited: GitHub rate limit: ")
+            && limited[0].contains("overlap recovery's census is incomplete"),
+        "{}",
+        limited[0]
+    );
+    assert!(report.spent.rate_limited, "{lines:#?}");
+    let line = report.summary_line();
+    assert!(line.contains(", rate-limited"), "{line}");
+
+    let (first, _) = run(&cfg, 650, usize::MAX, None);
+    let previous = State {
+        overlap_recovery: first.state.unwrap().overlap_recovery,
+        // Exercise a cut after the census, regardless of clock rotation.
+        share_cursor: Some(AUTHORED_REPO.into()),
+        ..State::default()
+    };
+    cfg.follow.push(LATER_REPO.into());
+    cfg.reserve_scheduling = true;
+    let (report, _) = run(&cfg, 650, usize::MAX, Some(previous));
+    assert_eq!(report.failures, 0, "{:#?}", report.lines);
+    for expected in [
+        format!("pull requests: the stage's request share is spent at {LATER_REPO}#1;"),
+        format!("{AUTHORED_REPO}: overlap recovery for #1, #2 held:"),
+    ] {
+        assert!(
+            report.lines.iter().any(|line| line.starts_with(&expected)),
+            "missing {expected}: {:#?}",
+            report.lines
+        );
+    }
+    assert_eq!(report.state.unwrap().overlap_recovery.len(), 1);
 }
 
 /// Derived headroom removes the default stage reservations without increasing
@@ -9672,6 +10931,17 @@ fn action_first_merges_two_approved_prs_in_repository_25_before_drafts_and_upstr
     let mut upstream_forge = Forge::new(None, false);
     upstream_forge.replay.requests = forge.replay.requests.clone();
     let upstream_report = apply(&upstream_forge, &upstream_cfg);
+    let clock_start = upstream_report
+        .lines
+        .iter()
+        .find_map(|l| l.strip_prefix("pull requests: clock rotation start point is "))
+        .expect("cache-only walk should log its start");
+    let upstream = &repositories[..10];
+    let start = upstream
+        .iter()
+        .position(|repo| repo == clock_start)
+        .unwrap();
+    let after = |reads: usize| Some(upstream[(start + reads) % upstream.len()].as_str());
     assert!(
         upstream_report
             .lines
@@ -9687,7 +10957,7 @@ fn action_first_merges_two_approved_prs_in_repository_25_before_drafts_and_upstr
             .unwrap()
             .share_cursor
             .as_deref(),
-        Some("aaa/upstream03")
+        after(2)
     );
     assert!(
         upstream_forge
@@ -9707,7 +10977,7 @@ fn action_first_merges_two_approved_prs_in_repository_25_before_drafts_and_upstr
     .unwrap();
     assert_eq!(
         next.state.as_ref().unwrap().share_cursor.as_deref(),
-        Some("aaa/upstream05")
+        after(4)
     );
 
     // Discovery approval is not authority. Fresh facts, noMerge and write
@@ -9854,6 +11124,8 @@ fn apply_stops_at_its_time_bound() {
     assert_eq!(report.lines.last().unwrap(), "status deferred: budget");
     assert_eq!(report.failures, 0);
     assert!(forge.writes.borrow().is_empty());
+    // Nor did the PR walk run, so `publicState` keeps its turn.
+    assert!(!report.followed);
 }
 
 /// An applying pass starts what the preview names, each with the triage
@@ -11257,7 +12529,9 @@ fn answered_verdict_release_rules() {
         ),
     ] {
         for board_triage in [true, false] {
-            let config = outside_harness(config(json!({"triageFollowUpDays": 3})));
+            let config = outside_harness(config(
+                json!({"triageFollowUpDays": 3, "scheduleRestReads": true}),
+            ));
             let mut forge = Forge::new(None, false);
             only(&mut forge.replay, &["cgwalters-forge/tracker#446"]);
             if board_triage {
@@ -11323,6 +12597,17 @@ fn answered_verdict_release_rules() {
             if let Some((label, at)) = removal {
                 verdict_removal(&mut forge, label, at);
             }
+            let timeline = format!(
+                "{API_ROOT}repos/cgwalters-forge/tracker/issues/446/timeline?per_page=100&page=1"
+            );
+            let body: Vec<_> = removal.into_iter().map(|(label, at)| {
+                json!({"event":"unlabeled", "label":{"name":label}, "created_at":at})
+            }).collect();
+            forge
+                .replay
+                .requests
+                .push(json!({"request": {"get": timeline},
+                "answer": {"status": 200, "link": null, "body": body}}));
             if plan {
                 let job = json!({"schema": JOB_PLAN_SCHEMA, "repo": "cgwalters-forge/tracker", "item": 446,
                 "kind": "implement", "runner": "hosted", "brief": "Implement the bounded fix."});
@@ -11346,6 +12631,25 @@ fn answered_verdict_release_rules() {
             .unwrap();
             assert_eq!(forge.writes.borrow().len(), before, "{name}");
             assert_eq!(preview.failures, 0, "{name}: {:?}", preview.lines);
+            if released {
+                assert!(
+                    preview
+                        .lines
+                        .iter()
+                        .any(|line| line.starts_with("schedule REST verdict-removals: 1 resolved")),
+                    "{name}: {:?}",
+                    preview.lines
+                );
+                // The applying path must not restore the hold if REST lags
+                // the label removal that live GraphQL can see.
+                let rest = forge
+                    .replay
+                    .requests
+                    .iter_mut()
+                    .find(|entry| entry["request"]["get"] == timeline)
+                    .unwrap();
+                rest["answer"]["body"] = json!([]);
+            }
             let report = apply(&forge, &config);
             assert_eq!(report.failures, 0, "{name}: {:?}", report.lines);
             let rule = if released {
@@ -11412,6 +12716,307 @@ fn assignments(replay: &mut Replay, number: u64, events: &[(&str, &str, i64)], a
             "assignments": {"pageInfo": {"hasPreviousPage": events.len() >= 100},
                 "nodes": nodes}}}}}
     }));
+}
+
+const REST_REPO: &str = "cgwalters-forge/tracker";
+
+/// A board with the bot's standing assignment of the operator on tracker#446
+/// and REST look-ahead answers that a close followed it, with its issue and
+/// timeline URLs. GraphQL sees no close.
+fn rest_assignment_forge() -> (Forge, String, String) {
+    let mut forge = Forge::new(None, false);
+    only(&mut forge.replay, &["cgwalters-forge/tracker#446"]);
+    assignments(
+        &mut forge.replay,
+        446,
+        &[("AssignedEvent", "cgwalters-bot", 1)],
+        &["cgwalters"],
+    );
+    let url = format!("{API_ROOT}repos/{REST_REPO}/issues/446");
+    let timeline = format!("{url}/timeline?per_page=100&page=1");
+    let comments = format!("{url}/comments?per_page=100&page=1");
+    let at = (forge.replay.now + time::Duration::hours(1))
+        .format(&Rfc3339)
+        .unwrap();
+    let closed = (forge.replay.now + time::Duration::hours(2))
+        .format(&Rfc3339)
+        .unwrap();
+    for (get, body) in [
+        (&comments, json!([])),
+        (
+            &url,
+            json!({"html_url": format!("https://github.com/{REST_REPO}/issues/446"),
+            "state": "open", "number": 446, "assignees": [{"login": "cgwalters"}]}),
+        ),
+        (
+            &timeline,
+            json!([
+                {"event": "assigned", "created_at": at, "actor": {"login": "cgwalters-bot"},
+                    "assignee": {"login": "cgwalters"}},
+                {"event": "closed", "created_at": closed, "actor": {"login": "cgwalters"}}
+            ]),
+        ),
+    ] {
+        forge.replay.requests.push(json!({"request": {"get": get},
+            "answer": {"status": 200, "link": null, "body": body}}));
+    }
+    (forge, url, timeline)
+}
+
+fn rest_assignment_config() -> Config {
+    outside_harness(config(json!({"assignHolds": true,
+        "scheduleRestReads": true, "state": "pass-state.json", "triageFollowUpDays": 3})))
+}
+
+#[test]
+fn schedule_rest_assignments_revalidate_and_keep_applying_waits_live() {
+    assert!(!config(json!({})).schedule_rest_reads);
+    assert!(forgejo::check_options(&json!({"scheduleRestReads": false})).is_err());
+    let config = rest_assignment_config();
+    let (forge, url, timeline) = rest_assignment_forge();
+    let mut fixture = ConditionalRecording {
+        replay: forge,
+        reads: RefCell::default(),
+        traffic: RefCell::default(),
+        contextless: Cell::default(),
+    };
+    let run_pass = |fixture: &ConditionalRecording<Forge>, mode, state| {
+        block(run(
+            fixture,
+            fixture,
+            &config,
+            state,
+            (mode, Limits::default()),
+            fixture.replay.replay.now,
+        ))
+        .unwrap()
+    };
+    let cold = run_pass(&fixture, Mode::Preview, State::default());
+    let warm = run_pass(&fixture, Mode::Preview, cold.state.clone().unwrap());
+    for (report, count) in [(&cold, 0), (&warm, 2)] {
+        assert_eq!(report.failures, 0, "{:?}", report.lines);
+        assert!(report.lines.iter().any(|line| line == &format!("schedule REST assignments: 1 resolved by REST, {} charged REST requests, {count} HTTP 304s, 0 GraphQL fallbacks needed", 2 - count)), "{:?}", report.lines);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|line| line.contains("it was closed (assigned")),
+            "{:?}",
+            report.lines
+        );
+    }
+    // An applying pass can act on any answer, so it reads its waits live:
+    // REST's close does not release the wait GraphQL shows standing.
+    let caller = own();
+    let applied = run_pass(
+        &fixture,
+        Mode::Actions(&caller),
+        cold.state.clone().unwrap(),
+    );
+    assert_eq!(applied.failures, 0, "{:?}", applied.lines);
+    for (want, line) in [
+        (true, "assigned to cgwalters since"),
+        (false, "schedule REST assignments:"),
+    ] {
+        assert_eq!(
+            applied.lines.iter().any(|l| l.contains(line)),
+            want,
+            "{line}: {:?}",
+            applied.lines
+        );
+    }
+    assert!(
+        !fixture
+            .replay
+            .writes
+            .borrow()
+            .iter()
+            .any(|(_, url, _)| url.ends_with("/assignees"))
+    );
+    assert!(fixture.replay.dispatches().is_empty());
+    assert!(
+        fixture
+            .reads
+            .borrow()
+            .contains_key(&format!("GraphQL {}", wait::WAIT_QUERY))
+    );
+    let requests = &fixture.replay.replay.requests;
+    let events = requests.iter().find(|e| e["request"]["get"] == timeline);
+    let assigned = events.unwrap()["answer"]["body"][0].clone();
+    for (name, assignees, events, fallback) in [
+        (
+            "assignees and timeline disagree",
+            json!([]),
+            json!([assigned]),
+            1,
+        ),
+        (
+            "timeline lags current membership",
+            json!([{"login": "cgwalters"}]),
+            json!([]),
+            1,
+        ),
+        (
+            "both REST reads precede the assignment",
+            json!([]),
+            json!([]),
+            0,
+        ),
+    ] {
+        for entry in &mut fixture.replay.replay.requests {
+            if entry["request"]["get"] == url {
+                entry["answer"]["body"]["assignees"] = assignees.clone();
+            }
+            if entry["request"]["get"] == timeline {
+                entry["answer"]["body"] = events.clone();
+            }
+        }
+        let preview = run_pass(&fixture, Mode::Preview, State::default());
+        assert_eq!(preview.failures, 0, "{name}: {:?}", preview.lines);
+        let counts = format!(
+            "{} resolved by REST, 2 charged REST requests, 0 HTTP 304s, {fallback} GraphQL fallbacks needed",
+            1 - fallback
+        );
+        assert!(
+            (preview.lines.iter())
+                .any(|line| line == &format!("schedule REST assignments: {counts}")),
+            "{name}: {:?}",
+            preview.lines
+        );
+        // GraphQL's fallback reads the standing wait.
+        assert_eq!(
+            (preview.lines.iter()).any(|line| line.contains("assigned to cgwalters since")),
+            fallback == 1,
+            "{name}: {:?}",
+            preview.lines
+        );
+    }
+}
+
+/// A [`Forge`] that refuses REST GETs of `url` under a rate limit, the
+/// REST primary one's or another.
+struct RestLimited {
+    forge: Forge,
+    url: String,
+    primary: bool,
+}
+
+impl Broker for RestLimited {
+    fn usage(&self, url: &str) -> Result<Value> {
+        self.forge.usage(url)
+    }
+
+    fn grant(&self, url: &str) -> Result<Value> {
+        self.forge.grant(url)
+    }
+}
+
+impl Rest for RestLimited {
+    fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
+        if url == self.url {
+            let error =
+                anyhow::anyhow!("GET {url}: GitHub HTTP status 403: API rate limit exceeded")
+                    .context(RateLimited(
+                        "GitHub rate limit: gave up after 3 retries".into(),
+                    ));
+            return Err(match self.primary {
+                true => error.context(crate::github::RestExhausted),
+                false => error,
+            });
+        }
+        self.forge.get(url, validator)
+    }
+
+    fn send(&self, method: &str, url: &str, body: &Value) -> Result<(u16, Value)> {
+        self.forge.send(method, url, body)
+    }
+}
+
+impl Transport for RestLimited {
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        Transport::graphql(&self.forge, query, variables)
+    }
+}
+
+impl crate::github::GraphQl for RestLimited {
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        Transport::graphql(self, query, variables)
+    }
+}
+
+/// An optional REST read refused under the REST primary limit falls back to
+/// GraphQL's separate pool and the pass goes on; any other rate limit still
+/// stops it.
+#[test]
+fn schedule_rest_primary_limit_falls_back_to_graphql() {
+    let config = rest_assignment_config();
+    for primary in [true, false] {
+        let (forge, _, timeline) = rest_assignment_forge();
+        let limited = RestLimited {
+            forge,
+            url: timeline,
+            primary,
+        };
+        let report = block(run(
+            &limited,
+            &limited,
+            &config,
+            State::default(),
+            (Mode::Preview, Limits::default()),
+            limited.forge.replay.now,
+        ))
+        .unwrap();
+        let lines = &report.lines;
+        let stopped = lines.iter().any(|l| l.starts_with("rate-limited: "));
+        assert_eq!(
+            (stopped, report.spent.rate_limited),
+            (!primary, !primary),
+            "{primary}: {lines:#?}"
+        );
+        if primary {
+            assert_eq!(report.failures, 0, "{lines:#?}");
+            for line in [
+                "schedule REST assignments: 0 resolved by REST, 2 charged REST requests, 0 HTTP 304s, 1 GraphQL fallbacks needed",
+                "assigned to cgwalters since",
+            ] {
+                assert!(lines.iter().any(|l| l.contains(line)), "{line}: {lines:#?}");
+            }
+        }
+    }
+}
+
+/// A REST read that falls back spends its own allowance, not the pass's
+/// budget: the reads after it have what they would without the option.
+#[test]
+fn schedule_rest_fallback_leaves_the_pass_budget() {
+    let [with, without] = [true, false].map(|on| {
+        let mut config = rest_assignment_config();
+        config.schedule_rest_reads = on;
+        let (forge, _, timeline) = rest_assignment_forge();
+        let limited = RestLimited {
+            forge,
+            url: timeline,
+            primary: true,
+        };
+        let bounds = Bounds::new(PASS_REQUEST_LIMIT, Instant::now() + Duration::from_secs(60));
+        let report = block(run_within(
+            &limited,
+            &limited,
+            &config,
+            (
+                State::default(),
+                Mode::Preview,
+                Limits::default(),
+                limited.forge.replay.now,
+            ),
+            &bounds,
+        ))
+        .unwrap();
+        assert_eq!(report.failures, 0, "{:?}", report.lines);
+        (bounds.left.get(), report.spent.requests)
+    });
+    // Both GETs were sent and are counted, beside the GraphQL fallback.
+    assert_eq!(with, (without.0, without.1 + 2));
 }
 
 /// Every issue on the board read in `replay` labelled `label` as well.
@@ -13867,6 +15472,26 @@ fn apply_reruns_a_failed_run_once() {
         )
     };
     let stacked: Edit = |r| replan_468(r, r#""item":468,"#, r#""item":468,"stacks_on":467,"#);
+    // Its record says its run was stacked, as `stackHeld` stacks a plan
+    // that names no `stacks_on`; nothing else would hold its rerun.
+    fn recorded_stacked(r: &mut Replay) {
+        independent(r);
+        let record = comments_468(r)
+            .iter_mut()
+            .find(|c| text(c, "/url").ends_with("#issuecomment-6332216967"))
+            .unwrap();
+        let body = format!(
+            "{}\n<!-- {}: 900 -->",
+            text(record, "/body"),
+            plan::STACKED_MARKER
+        );
+        record["body"] = body.into();
+    }
+    // As `starts` would re-run it: it failed before its agent started.
+    let never_started_stacked: Edit = |r| {
+        recorded_stacked(r);
+        failed_at(r, 39718949900, agent_failed(), NOT_STARTED);
+    };
     let profile: Edit = |r| replan_468(r, "\"hosted\"", "\"devspace-rhel10-64\"");
     // #468's plan names tracker#17, a pull request, whose issue read fails
     // as GitHub's does, `answer` its error; only a NOT_FOUND asks what it is.
@@ -13898,16 +15523,19 @@ fn apply_reruns_a_failed_run_once() {
     let triage: Edit = |r| replan_468(r, r#""kind":"implement","#, r#""kind":"triage","#);
     // The recording's open tracker#889 changes paths its plan names: the
     // rerun waits for it, as a start would. Without it, it is re-run.
-    let independent: Edit = |r| {
+    fn independent(r: &mut Replay) {
         let pulls = (r.requests.iter_mut())
             .filter_map(|e| e["answer"].pointer_mut("/data/repository/pullRequests/nodes"))
             .filter_map(Value::as_array_mut);
         for nodes in pulls {
             nodes.retain(|n| n["number"] != 889);
         }
-    };
+    }
     type Edit = fn(&mut Replay);
     let none: Edit = |_| {};
+    let released = format!(
+        "hold cgwalters-forge/tracker#468: its implement run {url} failed before the agent started again after a rerun ({NOT_STARTED}), so its record is released and its plan starts again"
+    );
     // Name, settings, the failed runs listed, an edit of the recording, the
     // line and the reruns.
     type Case<'a> = (&'a str, Value, Vec<Value>, Edit, &'a str, usize);
@@ -14047,6 +15675,32 @@ fn apply_reruns_a_failed_run_once() {
             vec![run(1)],
             stacked,
             "hold cgwalters-forge/tracker#468: its implement run",
+            0,
+        ),
+        (
+            "so is one its record says was stacked",
+            json!({"reruns": true}),
+            vec![run(1)],
+            recorded_stacked,
+            "hold cgwalters-forge/tracker#468: plan 6332112108@2026-10-22T03:40:56Z's stacked run failed; it is re-run by hand",
+            0,
+        ),
+        (
+            "even where it failed before its agent started",
+            json!({"starts": {}}),
+            vec![run(1)],
+            never_started_stacked,
+            "hold cgwalters-forge/tracker#468: plan 6332112108@2026-10-22T03:40:56Z's stacked run failed; it is re-run by hand",
+            0,
+        ),
+        // Its rerun failing so too releases its record, as anyone's: the
+        // next dispatch resolves its base again.
+        (
+            "but its rerun failing there too releases its record",
+            json!({"starts": {}}),
+            vec![run(2)],
+            never_started_stacked,
+            &released,
             0,
         ),
     ];
@@ -16417,6 +18071,238 @@ fn maintain_advances_through_more_than_a_digest() {
     assert!(lines[1].ends_with(&reviews), "{lines:#?}");
 }
 
+/// The repositories of [`over_cap`].
+const OVER_CAP: [&str; 3] = ["up/a", "up/b", "up/c"];
+
+/// The head commit of [`over_cap`]'s `repo`'s pull request `n`.
+fn over_cap_head(repo: &str, n: u64) -> String {
+    head(&format!("{}{n:03}", &repo[3..]))
+}
+
+/// The address of [`over_cap`]'s listing of `repo`'s pull requests.
+fn over_cap_listing(repo: &str) -> String {
+    format!("{API_ROOT}repos/{repo}/pulls?state=open&per_page=100")
+}
+
+/// `repo`'s incoming pull requests `numbers`, as GitHub lists them.
+fn over_cap_pulls(repo: &str, numbers: std::ops::RangeInclusive<u64>) -> Value {
+    let pulls: Vec<Value> = numbers
+        .map(|n| json!({"number": n, "user": {"login": "visitor"}, "head": {"sha": over_cap_head(repo, n)}}))
+        .collect();
+    pulls.into()
+}
+
+/// The pass's record of the day before, comment `id` on the digest issue,
+/// acknowledging the first `acknowledged` of each of [`OVER_CAP`]'s pull
+/// requests at the heads [`over_cap`] lists.
+fn over_cap_record(id: u64, acknowledged: [u64; 3]) -> Value {
+    let heads: serde_json::Map<String, Value> = (OVER_CAP.into_iter().zip(acknowledged))
+        .flat_map(|(repo, k)| {
+            (1..=k).map(move |n| (format!("{repo}#{n}"), over_cap_head(repo, n)[..12].into()))
+        })
+        .collect();
+    let mut record = on_digest(id, Some("2026-10-22T09:00:00Z"), heads.into());
+    record["id"] = id.into();
+    record
+}
+
+/// [`maintained_with`] [`OVER_CAP`] included, the digest issue holding
+/// `comments`, listing `counts` incoming pull requests of each, numbered
+/// from 1.
+fn over_cap(counts: [u64; 3], comments: Vec<Value>) -> (Config, Replay) {
+    let repos = json!({"sinceDays": 90, "min": 3, "max": 3, "include": OVER_CAP});
+    let (config, mut replay) = maintained_with(9, comments, 40.0, repos);
+    for (repo, count) in OVER_CAP.into_iter().zip(counts) {
+        answer(&mut replay, &over_cap_listing(repo))["body"] = over_cap_pulls(repo, 1..=count);
+    }
+    (config, replay)
+}
+
+/// `OWNER/REPO#N, …` of `repo`'s `numbers`.
+fn pull_keys(repo: &str, numbers: impl IntoIterator<Item = u64>) -> Vec<String> {
+    (numbers.into_iter())
+        .map(|n| format!("{repo}#{n}"))
+        .collect()
+}
+
+/// Individually complete listings that jointly hold more than 200 incoming
+/// pull requests no longer fail the stage. The record keeps every
+/// acknowledged head still listed, so the digest reviews the first due in
+/// listed order, as below 200, but only as many as fit beside them in the
+/// record's 200; with no room, none.
+#[test]
+fn maintain_reviews_due_incoming_past_200() {
+    let full = |kept: u64| {
+        format!("the 200 heads a record keeps hold {kept} acknowledged and still listed")
+    };
+    let first = [pull_keys("up/a", [1]), pull_keys("up/b", 1..=19)].concat();
+    let cases = [
+        (
+            "below",
+            [0, 100, 99],
+            [0; 3],
+            pull_keys("up/b", 1..=20),
+            None,
+        ),
+        ("above", [1, 100, 100], [0; 3], first, None),
+        (
+            "acknowledged at",
+            [2, 100, 98],
+            [1, 100, 98],
+            pull_keys("up/a", [2]),
+            None,
+        ),
+        (
+            "partly full",
+            [1, 100, 100],
+            [0, 100, 90],
+            [pull_keys("up/a", [1]), pull_keys("up/c", 91..=99)].concat(),
+            Some(format!("maintain: reviews only 10: {}", full(190))),
+        ),
+        (
+            "full",
+            [2, 100, 100],
+            [1, 100, 99],
+            vec![],
+            Some(format!(
+                "maintain: 2 of 202 incoming pull request(s) changed since \
+                 {DIGEST}#issuecomment-1; none reviewed: {}",
+                full(200)
+            )),
+        ),
+    ];
+    for (name, counts, acknowledged, reviews, waits) in cases {
+        let (config, replay) = over_cap(counts, vec![over_cap_record(1, acknowledged)]);
+        let report = preview(&config, &replay);
+        assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
+        let n: u64 = counts.iter().sum();
+        let c = n - acknowledged.iter().sum::<u64>();
+        let mut expected = vec!["maintain: repositories: up/a, up/b, up/c".to_owned()];
+        if !reviews.is_empty() {
+            expected.push(format!(
+                "maintain: digest due: {c} of {n} incoming pull request(s) changed since \
+                 {DIGEST}#issuecomment-1; reviews {}",
+                reviews.join(", ")
+            ));
+        }
+        expected.extend(waits);
+        let lines = maintain_lines(&report);
+        assert_eq!(lines[..expected.len()], expected, "{name}: {lines:#?}");
+        let more = lines[expected.len()..]
+            .iter()
+            .filter(|l| l.contains("heads a record keeps") || l.contains("digest due"));
+        assert_eq!(more.count(), 0, "{name}: {lines:#?}");
+    }
+}
+
+/// A digest past 200 incoming pull requests keeps every acknowledged head
+/// still listed in its record. Once the pull requests that pushed the count
+/// past 200 close, the next digest reviews the genuinely new ones, none
+/// acknowledged before among them.
+#[test]
+fn maintain_keeps_acknowledged_heads_past_200() {
+    // up/a's and up/b's 185 were acknowledged; up/c's 100 are new.
+    let counts = [100, 85, 100];
+    let (config, mut forge) = two_days(over_cap(counts, vec![]));
+    forge.ids.set(forge.ids.get() + 1);
+    let key = ("cgwalters-forge/bot-ops".to_owned(), 9);
+    let id = forge.ids.get();
+    let seeded = over_cap_record(id, [counts[0], counts[1], 0]);
+    forge
+        .added
+        .borrow_mut()
+        .entry(key)
+        .or_default()
+        .push(seeded);
+    let report = apply(&forge, &config);
+    assert_eq!(report.failures, 0, "{:#?}", report.lines);
+    let lines = maintain_lines(&report);
+    let due = format!(
+        "maintain: digest due: 100 of 285 incoming pull request(s) changed since \
+         {DIGEST}#issuecomment-{id}; reviews {}",
+        pull_keys("up/c", 1..=15).join(", ")
+    );
+    let only = "maintain: reviews only 15: the 200 heads a record keeps hold 185 acknowledged \
+                and still listed";
+    let at = (lines.iter().position(|l| *l == due)).unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(lines[at + 1], only, "{lines:#?}");
+    let comments = forge.comments_on("cgwalters-forge/bot-ops", 9);
+    let record = (comments.iter())
+        .find(|c| c.starts_with(maintain::PLAN_MARKER))
+        .and_then(|c| plan::fenced_json(c, maintain::PLAN_BLOCK).unwrap())
+        .unwrap();
+    assert_eq!(record["from"], "2026-10-23T09:00:00Z");
+    let heads = record["heads"].as_object().unwrap();
+    assert_eq!(heads.len(), 185);
+    for (repo, n) in [("up/a", 1), ("up/b", 85)] {
+        assert_eq!(
+            heads[&format!("{repo}#{n}")],
+            json!(over_cap_head(repo, n)[..12])
+        );
+    }
+    let pending = record["pending"]["heads"].as_object().unwrap();
+    assert_eq!(
+        pending.keys().cloned().collect::<Vec<_>>(),
+        pull_keys("up/c", [1, 10, 11, 12, 13, 14, 15, 2, 3, 4, 5, 6, 7, 8, 9])
+    );
+    let assessed: Vec<(&str, String)> = (pending.iter())
+        .map(|(pr, head)| (pr.as_str(), head.as_str().unwrap().to_owned()))
+        .collect();
+    post_on_digest(&forge, "cgwalters-bot", digest_of(&assessed, &[]));
+    // up/c's close, and ten new ones open there.
+    answer(&mut forge.replay, &over_cap_listing("up/c"))["body"] =
+        over_cap_pulls("up/c", 101..=110);
+    let next = block(run(
+        &forge,
+        &forge,
+        &config,
+        report.state.unwrap(),
+        (Mode::Preview, Limits::default()),
+        forge.replay.now + time::Duration::days(1),
+    ))
+    .unwrap();
+    assert_eq!(next.failures, 0, "{:#?}", next.lines);
+    let lines = maintain_lines(&next);
+    assert!(
+        lines[1].contains("assessed 15 of 15 planned pull request(s)"),
+        "{lines:#?}"
+    );
+    let due = "maintain: digest due: 10 of 195 incoming pull request(s) changed since";
+    let reviews = format!("; reviews {}", pull_keys("up/c", 101..=110).join(", "));
+    assert!(lines[2].starts_with(due), "{lines:#?}");
+    assert!(lines[2].ends_with(&reviews), "{lines:#?}");
+    let more = lines.iter().filter(|l| l.contains("heads a record keeps"));
+    assert_eq!(more.count(), 0, "{lines:#?}");
+}
+
+/// Genuine read errors past 200 incoming pull requests still fail the
+/// stage: a failed listing and one not read whole.
+#[test]
+fn maintain_fails_unreadable_incoming() {
+    let listing = over_cap_listing("up/c");
+    let cases = [
+        (
+            "/status",
+            json!(500),
+            "maintain error: listing up/c's pull requests: GitHub HTTP status 500",
+        ),
+        (
+            "/link",
+            json!("<https://api.github.com/next>; rel=\"next\""),
+            "maintain error: up/c has more than 100 open pull requests, not read whole",
+        ),
+    ];
+    for (name, value, expected) in cases {
+        let (config, mut replay) = over_cap([1, 100, 100], vec![]);
+        *answer(&mut replay, &listing).pointer_mut(name).unwrap() = value;
+        let report = preview(&config, &replay);
+        assert_eq!(report.failures, 1, "{name}: {:#?}", report.lines);
+        let lines = maintain_lines(&report);
+        assert_eq!(lines.len(), 2, "{name}: {lines:#?}");
+        assert!(lines[1].starts_with(expected), "{name}: {lines:#?}");
+    }
+}
+
 /// A marker the bot never edited, as a run can post one, supplies no day or
 /// heads, at bootstrap, after the pass's comment was deleted or lost its
 /// marker, or named by an older state's creation receipt: the pass adds a
@@ -17729,6 +19615,124 @@ fn lean_reads_carry_unchanged_cooldowns_without_reading_them() {
     assert!(next_state(&without).carried_holds.is_empty());
 }
 
+#[test]
+fn publication_memo_preserves_legacy_hold_scope() {
+    let mut settings = json!({"state": "pass-state.json", "leanReads": true});
+    // These scopes were produced before the memo was added, with and without
+    // holds configured. Changing scheduling policy may intentionally rekey them.
+    assert_eq!(
+        hold_scope(&config(settings.clone()), "response-scope"),
+        "69af4673b43156d69ed74a586da35dfab1318147bb8cdc9d58562dd54bba95fc"
+    );
+    // generatedBy only signs what the pass writes, so it rekeys nothing.
+    let mut signed = settings.clone();
+    signed["generatedBy"] = json!("Generated-by: \", generated_by: Footer(\"x\")");
+    assert_eq!(
+        hold_scope(&config(signed), "response-scope"),
+        "69af4673b43156d69ed74a586da35dfab1318147bb8cdc9d58562dd54bba95fc"
+    );
+    settings["holds"] =
+        json!({"repository": "cgwalters-forge/tracker", "issue": 1, "needsYou": true});
+    for memo in [None, Some(false), Some(true)] {
+        if let Some(value) = memo {
+            settings["holds"]["memoEpicActivity"] = json!(value);
+        }
+        let config = config(settings.clone());
+        assert_eq!(
+            hold_scope(&config, "response-scope"),
+            "e17943bc5f3c39e2c07959d9b72bf68fceb40340e7aa6183147fcf65f29f224a",
+            "memoEpicActivity: {memo:?}"
+        );
+        assert_eq!(
+            config
+                .off_feature_summary()
+                .contains("holds.memoEpicActivity"),
+            memo != Some(true)
+        );
+    }
+}
+
+#[test]
+fn lean_reads_preview_rereads_when_the_hold_scope_changes_or_is_unverified() {
+    let (mut forge, mut cfg) = capped_forge(
+        (Some(2), Some(2), "implement"),
+        (false, |_: &mut _, _: &mut _| {}),
+    );
+    silent(&mut forge.replay, &[], &[]);
+    rest_comment_pages(&mut forge.replay);
+    cfg.lean_reads = true;
+    cfg.state = Some("pass-state.json".into());
+    let now = forge.replay.now;
+    let forge = ConditionalRecording {
+        replay: forge,
+        reads: RefCell::default(),
+        traffic: RefCell::default(),
+        contextless: Cell::default(),
+    };
+    let preview = |cfg: &Config, state| {
+        block(decision::preview(
+            &forge,
+            &forge,
+            cfg,
+            state,
+            Limits::default(),
+            now,
+        ))
+        .unwrap()
+    };
+    let issue = "cgwalters-forge/tracker#446";
+    let cap_reuse = |preview: &decision::Preview| {
+        preview
+            .snapshot
+            .holds
+            .iter()
+            .find(|h| h.decision.kind == HoldKind::OpenPrCap)
+            .unwrap()
+            .reused
+    };
+    let first = preview(&cfg, State::default());
+    assert!(first.state.response_scope.is_some());
+    assert!(first.state.carried_holds.contains_key(issue));
+    let saved = first.state.to_json();
+    assert_ne!(
+        saved["response_scope"].as_str(),
+        first.state.response_scope.as_deref()
+    );
+    let decoded = State::from_json(&saved).unwrap();
+    assert_eq!(decoded, first.state);
+    let warm = preview(&cfg, decoded);
+    assert_eq!(cap_reuse(&warm), Some(lean::Reused::Plan));
+
+    cfg.wip += 1;
+    let reconfigured = preview(&cfg, first.state.clone());
+    assert_eq!(cap_reuse(&reconfigured), None);
+    assert_eq!(
+        reconfigured.state.response_scope,
+        first.state.response_scope
+    );
+    assert_ne!(reconfigured.state.hold_scope, first.state.hold_scope);
+    assert!(reconfigured.spent.revalidated > 0);
+    cfg.wip -= 1;
+
+    forge.contextless.set(true);
+    let cold = preview(&cfg, first.state.clone());
+    assert_eq!(cap_reuse(&cold), None);
+    assert!(cold.state.response_scope.is_none());
+    assert!(cold.state.carried_holds.is_empty());
+
+    // An older unscoped state might already contain hold evidence.
+    let mut unscoped = first.state;
+    unscoped.response_scope = None;
+    let cold = preview(&cfg, unscoped.clone());
+    assert_eq!(cap_reuse(&cold), None);
+    assert!(cold.state.carried_holds.is_empty());
+
+    cfg.state = None;
+    let without_path = preview(&cfg, unscoped);
+    assert_eq!(cap_reuse(&without_path), None);
+    assert!(without_path.state.carried_holds.contains_key(issue));
+}
+
 /// A carried open-pr-cap hold asks its repository's count again: it holds
 /// while the count is at the cap, and a pull request landing releases it at
 /// once, read whole and started.
@@ -18094,7 +20098,7 @@ fn capped_forge(
     prioritize_446(fixture, "P1");
     edit(fixture, &mut settings);
     let mut pulls: Vec<Value> = (0..count.unwrap_or(0))
-        .map(|n| json!({"number":1000+n,"user":{"login":"cgwalters-bot"}}))
+        .map(|n| json!({"number":1000+n,"draft":true,"user":{"login":"cgwalters-bot"}}))
         .collect();
     pulls.push(json!({"number":2000,"user":{"login":"visitor"}}));
     let status = if count.is_some() { 200 } else { 502 };
@@ -18102,6 +20106,222 @@ fn capped_forge(
     let mut cfg = config(settings);
     cfg.open_pr_cap = cap;
     (forge, cfg)
+}
+
+/// `ciRepair` (agent-board#1173): a start of a `ci_repair` implement plan
+/// waits while another repair holds its repository's claim, which a preview
+/// reads but never writes; off, or with the claim free, it starts.
+#[test]
+fn ci_repair_start_waits_on_its_repositorys_claim() {
+    use crate::pass::ci_repair::{CLAIM_SECONDS, Claim, ref_name};
+    let repo = "cgwalters-forge/tracker";
+    let name = "hold cgwalters-forge/tracker#446: ";
+    // Whether ciRepair is on, the claim's issue, pull request and run (none:
+    // no claim), the open pull requests' authors, and the hold it gives.
+    type Case<'a> = (
+        bool,
+        Option<(u64, Option<u64>, Option<u64>)>,
+        &'a [&'a str],
+        Option<&'a str>,
+    );
+    #[rustfmt::skip]
+    let cases: [Case; 7] = [
+        (false, Some((445, None, None)), &[], None),
+        (true, None, &[], None),
+        (true, Some((446, None, None)), &[], None),
+        (true, Some((445, None, None)), &[], Some("the CI repair of cgwalters-forge/tracker#445, claimed")),
+        (true, Some((445, None, Some(42))), &[], Some("the CI repair of cgwalters-forge/tracker#445, claimed")),
+        (true, Some((445, None, None)), &["cgwalters-bot"], Some("CI repair cgwalters-forge/tracker#999 of cgwalters-forge/tracker#445 is open; later causes belong there; a preview does not bind its claim")),
+        (true, Some((445, Some(999), None)), &[], Some("CI repair cgwalters-forge/tracker#999 of cgwalters-forge/tracker#445 is open; later causes belong there")),
+    ];
+    for (enabled, claim, authors, held) in cases {
+        let case = format!("{enabled}/{claim:?}/{authors:?}");
+        let mut forge = Forge::new(None, false);
+        ci_repair_plan(&mut forge.replay);
+        let replay = &mut forge.replay;
+        let git = format!("{API_ROOT}repos/{repo}/git");
+        let mut get = |url: String, status: u16, body: Value| {
+            let answer = json!({"status": status, "link": null, "body": body});
+            replay
+                .requests
+                .push(json!({"request": {"get": url}, "answer": answer}));
+        };
+        let at = format!("{git}/ref/{}", ref_name(repo));
+        match claim {
+            None => get(at, 404, json!({"message": "Not Found"})),
+            Some((item, pull, run)) => {
+                let taken = forge.replay.now - time::Duration::seconds(60);
+                let claim = Claim {
+                    repo: repo.into(),
+                    item,
+                    pull,
+                    taken_at: taken.format(&Rfc3339).unwrap(),
+                    expires_at: (taken + time::Duration::seconds(CLAIM_SECONDS))
+                        .format(&Rfc3339)
+                        .unwrap(),
+                };
+                let message = serde_json::to_string(&claim).unwrap();
+                let mut get = |url: String, body: Value| {
+                    let answer = json!({"status": 200, "link": null, "body": body});
+                    forge
+                        .replay
+                        .requests
+                        .push(json!({"request": {"get": url}, "answer": answer}));
+                };
+                get(at, json!({"object": {"sha": "c0"}}));
+                get(
+                    format!("{git}/commits/c0"),
+                    json!({"message": message, "tree": {"sha": run.map(|_| "t0")}}),
+                );
+                if let Some(run) = run {
+                    get(
+                        format!("{git}/trees/t0"),
+                        json!({"truncated": false, "tree": [
+                            {"path": format!("{}{run}", ci_repair::RUN_MARKER), "type": "blob", "mode": "100644"}
+                        ]}),
+                    );
+                }
+                let pulls: Vec<Value> = (authors.iter())
+                    .map(|login| {
+                        json!({"number": 999, "user": {"login": login},
+                        "head": {"ref": "dispatch/445"}, "body": "Closes #445"})
+                    })
+                    .collect();
+                get(
+                    format!("{API_ROOT}repos/{repo}/pulls?state=open&per_page=100"),
+                    pulls.into(),
+                );
+                get(
+                    format!("{API_ROOT}repos/{repo}/pulls/999"),
+                    json!({"state": "open"}),
+                );
+            }
+        }
+        let config = config(json!({"wip": 3, "ciRepair": enabled}));
+        let report = preview(&config, &forge.replay);
+        assert_eq!(report.failures, 0, "{case}: {:#?}", report.lines);
+        let started = (report.lines.iter())
+            .any(|l| l.starts_with("start implement cgwalters-forge/tracker#446 "));
+        assert_eq!(started, held.is_none(), "{case}: {:#?}", report.lines);
+        if let Some(held) = held {
+            let line = (report.lines.iter()).find(|l| l.starts_with(name));
+            let reason = line.map(|l| &l[name.len()..]);
+            assert!(
+                reason.is_some_and(|r| r.starts_with(held)),
+                "{case}: {:#?}",
+                report.lines
+            );
+        }
+    }
+}
+
+fn ci_repair_plan(replay: &mut Replay) {
+    only(replay, &["cgwalters-forge/tracker#446"]);
+    job_plan(replay, ("implement", 446), "cgwalters", None);
+    unpathed(replay);
+    let comments = &mut answer(replay, r#""name":"tracker","number":446"#)["data"]["repository"]["issue"]
+        ["comments"]["nodes"];
+    let comment = comments.as_array_mut().unwrap().last_mut().unwrap();
+    let body = comment["body"].as_str().unwrap().replace(
+        r#""kind":"implement""#,
+        r#""ci_repair":true,"kind":"implement""#,
+    );
+    comment["body"] = body.into();
+}
+
+#[test]
+fn ci_repair_binds_edited_pull_on_next_pass_when_lease_binding_fails() {
+    let repo = "cgwalters-forge/tracker";
+    let mut forge = Forge::new(None, false);
+    ci_repair_plan(&mut forge.replay);
+    forge.git = Some(ci_repair::tests::Forge::new());
+    let binding = "git/refs/agent-board/leases/0";
+    *forge.refuse.borrow_mut() = Some(format!("PATCH {API_ROOT}repos/{repo}/{binding}"));
+    let mut config = config(json!({"wip": 3, "ciRepair": true, "leases": true}));
+
+    let report = apply(&forge, &config);
+    assert_eq!(
+        forge.dispatches(),
+        [format!("{repo}#446")],
+        "{:?}",
+        report.lines
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.contains("connection refused") && line.contains(binding)),
+        "{:?}",
+        report.lines
+    );
+    let git = forge.git.take().unwrap();
+    let run = git.recorded_run(&config, repo).unwrap();
+    let mut next = Forge::new(None, false);
+    ci_repair_plan(&mut next.replay);
+    next.git = Some(git);
+    next.replay.requests.insert(
+        0,
+        json!({
+            "request": {"get": format!("{API_ROOT}repos/{repo}/pulls?state=open&per_page=100")},
+            "answer": {"status": 200, "link": null, "body": [{
+                "number": 999, "user": {"login": "cgwalters-bot"},
+                "head": {"ref": format!("{IMPLEMENT_BRANCH_PREFIX}{run}")},
+                "body": "Edited description without an issue link"
+            }]}
+        }),
+    );
+
+    // Isolate the repository claim: the first pass's unbound lease would
+    // otherwise hold this same issue before the scheduler checks the claim.
+    config.leases = false;
+    let report = apply(&next, &config);
+    assert_eq!(report.failures, 0, "{:#?}", report.lines);
+    assert!(next.dispatches().is_empty());
+    assert!(report.lines.iter().any(|line| line.contains(&format!(
+        "CI repair {repo}#999 of {repo}#446 is open; later causes belong there; its claim is bound to it"
+    ))), "{:#?}", report.lines);
+    let claim = ci_repair::read(&next, &config, repo)
+        .unwrap()
+        .claim
+        .unwrap();
+    assert_eq!((claim.item, claim.pull), (446, Some(999)));
+}
+
+/// A multi-item implement plan (agent-board#1082) is held for the operator,
+/// never started as a one-item run that would drop its members.
+#[test]
+fn members_plan_is_held_not_started() {
+    for members in [None, Some(r#"[{"pull":3817},{"issue":12}]"#)] {
+        let mut forge = Forge::new(None, false);
+        let replay = &mut forge.replay;
+        only(replay, &["cgwalters-forge/tracker#446"]);
+        job_plan(replay, ("implement", 446), "cgwalters", None);
+        unpathed(replay);
+        if let Some(members) = members {
+            let comments = &mut answer(replay, r#""name":"tracker","number":446"#)["data"]["repository"]
+                ["issue"]["comments"]["nodes"];
+            let comment = comments.as_array_mut().unwrap().last_mut().unwrap();
+            let body = comment["body"].as_str().unwrap().replace(
+                r#""kind":"implement""#,
+                &format!(r#""members":{members},"kind":"implement""#),
+            );
+            comment["body"] = body.into();
+        }
+        let report = preview(&config(json!({"wip": 3})), &forge.replay);
+        assert_eq!(report.failures, 0, "{members:?}: {:#?}", report.lines);
+        let started = (report.lines.iter())
+            .any(|l| l.starts_with("start implement cgwalters-forge/tracker#446 "));
+        let held = (report.lines.iter()).any(|l| {
+            l.starts_with("hold cgwalters-forge/tracker#446: plan ")
+                && l.contains(plan::MEMBERS_UNSUPPORTED)
+        });
+        assert_eq!(
+            (started, held),
+            (members.is_none(), members.is_some()),
+            "{members:?}: {:#?}",
+            report.lines
+        );
+    }
 }
 
 #[test]
@@ -18152,16 +20372,104 @@ fn open_pr_cap_candidate_matrix() {
     }
 }
 
-/// The cap is advice: the coordinator's `past_cap`, the board's top
-/// Priority or the epic focus starts an implementation at the cap, or with
+#[test]
+fn open_pr_cap_exempts_only_discovered_midstream_forks() {
+    const REPO: &str = "cgwalters-forge/tracker";
+    let listing = format!("{API_ROOT}repos/{REPO}/pulls?state=open&per_page=100");
+    for (cap, fork, tagged, exempt) in [
+        (Some(1), json!(true), true, true),
+        (Some(1), json!(false), true, false),
+        (Some(1), Value::Null, true, false),
+        (Some(1), json!(true), false, false),
+        (None, json!(true), true, false),
+    ] {
+        let report = capped_pass(
+            (cap, Some(1), "implement"),
+            (false, |replay: &mut Replay, settings: &mut Value| {
+                settings["midstream"] = json!({"owner":"cgwalters-forge","topic":"bot-midstream"});
+                settings["follow"] = json!([REPO]);
+                settings["pr"] = json!({"fixPools":["claude"]});
+                followed(replay, (REPO, 1000), json!({"isDraft":true}), json!([]));
+                // capped_forge supplies the listing with a bot draft and a visitor.
+                replay.requests.retain(|e| e["request"]["get"] != listing);
+                replay.requests.push(json!({
+                    "request":{"get":format!("{API_ROOT}orgs/cgwalters-forge/repos?per_page=100")},
+                    "answer":{"status":200,"body":[{"full_name":"Cgwalters-Forge/Tracker",
+                        "fork":fork,"topics":if tagged { json!(["bot-midstream"]) } else { json!([]) }}]}
+                }));
+                if tagged {
+                    for (suffix, body) in [
+                        (
+                            "",
+                            json!({"number":446,"repository_url":format!("{API_ROOT}repos/{REPO}"),"body":"No link"}),
+                        ),
+                        ("/timeline?per_page=100&page=1", json!([])),
+                    ] {
+                        replay.requests.push(json!({
+                            "request":{"get":format!("{API_ROOT}repos/{REPO}/issues/446{suffix}")},
+                            "answer":{"status":200,"body":body}
+                        }));
+                    }
+                }
+            }),
+        );
+        let held = cap.is_some() && !exempt;
+        assert_eq!(report.failures, 0, "{:?}", report.lines);
+        if tagged {
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|line| line.ends_with("a midstream draft, waiting for promotion"))
+            );
+        }
+        assert_eq!(
+            report.open_pr_counts.borrow().get(REPO),
+            held.then_some(&Some(1))
+        );
+        assert_eq!(
+            report
+                .holds
+                .iter()
+                .any(|e| e.hold.kind == HoldKind::OpenPrCap),
+            held,
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&format!("start implement {REPO}#446"))),
+            !held,
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            report
+                .summary_line()
+                .contains(&format!(", open-pr-cap exempt [\"{REPO}\"]")),
+            exempt
+        );
+    }
+}
+
+/// The cap is advice: the coordinator's `past_cap`, a harness repair, the
+/// board's top Priority or the epic focus starts an implementation at the cap, or with
 /// its count unread, anyway, and its start line says why. Anything else is
 /// held, another epic's child under a focus too.
 #[test]
 fn open_pr_cap_is_passed_with_a_logged_reason() {
     const ISSUE: &str = "cgwalters-forge/tracker#446";
     type Edit = fn(&mut Replay, &mut Value);
-    let cases: [(&str, bool, Edit, Option<&str>); 5] = [
+    let cases: [(&str, bool, Edit, Option<&str>); 6] = [
         ("no reason", false, |_, _| {}, None),
+        (
+            "a harness repair",
+            false,
+            |r, _| label_446(r, "Harness-Repair"),
+            Some("it is labelled harness-repair"),
+        ),
         (
             "another epic's child under the focus",
             true,
@@ -18252,6 +20560,22 @@ fn prioritize_446(replay: &mut Replay, priority: &str) {
         for node in nodes.into_iter().flatten() {
             if node["content"]["number"] == 446 {
                 node["priority"]["name"] = priority.into();
+            }
+        }
+    }
+}
+
+/// Adds `label` to tracker#446 on the board.
+fn label_446(replay: &mut Replay, label: &str) {
+    for entry in &mut replay.requests {
+        let nodes = (entry["answer"].pointer_mut("/data/repositoryOwner/projectV2/items/nodes"))
+            .and_then(Value::as_array_mut);
+        for node in nodes.into_iter().flatten() {
+            let content = &mut node["content"];
+            if content["number"] == 446 {
+                let labels = content["labels"]["nodes"].as_array_mut().unwrap();
+                labels.push(json!({"name": label}));
+                content["labels"]["totalCount"] = labels.len().into();
             }
         }
     }
@@ -18387,6 +20711,265 @@ fn stacked_plan_waits_for_the_lower_issues_next_run() {
             assert!(forge.dispatches().is_empty());
             assert!(forge.writes.borrow().is_empty());
         }
+    }
+}
+
+/// `stackHeld` (agent-board#1144): a start held only by the issue's own open
+/// pull request of the bot from a `dispatch/` branch of the repository
+/// itself stacks on it; a fork's or the operator's pull request, two of
+/// them, a run in flight on the issue or the base, another overlap, or the
+/// option off keep a hold, as do an overlap and an open blocker issue,
+/// whose bounded reads cannot show the base is all that holds the work.
+#[test]
+fn stack_held_stacks_on_one_in_repo_bot_pull_request() {
+    const BOT: &str = "cgwalters-bot";
+    const OPERATOR: &str = "cgwalters";
+    let pull = |number: u64, author: &str, closes: u64| {
+        json!({"number": number, "author": {"login": author}, "isCrossRepository": false,
+            "headRefName": format!("dispatch/implement/agent-run-{number}"),
+            "body": format!("Work.\n\nCloses #{closes}")})
+    };
+    let edit = |mut pull: Value, field: &str, value: Value| {
+        pull[field] = value;
+        pull
+    };
+    let fork = |p| edit(p, "isCrossRepository", json!(true));
+    let closing = |number: u64, author: &str| {
+        json!({"number": number, "state": "OPEN", "author": {"login": author},
+            "repository": {"nameWithOwner": "cgwalters-forge/tracker"}})
+    };
+    let (none, own) = (Vec::new(), vec![closing(999, BOT)]);
+    let (quiet, readme) = ("No paths named.", "Changes README.md.");
+    // A path no open pull request of the recording changes.
+    let elsewhere = "Changes docs/elsewhere.md.";
+    // The hold (`pr-open/` and a change: `pages`, the overlap read has a
+    // next page; `files`, an open pull request as many files as are read;
+    // `promote`, its repository a promotion fork), whether stackHeld is on, the closing pull requests on the
+    // board of an issue's own (`pr-open`), the lower issue's open pull
+    // requests, #446's text, the item of a run in flight, and the pull
+    // request stacked on.
+    type Case<'a> = (
+        &'a str,
+        bool,
+        Vec<Value>,
+        Vec<Value>,
+        &'a str,
+        Option<&'a str>,
+        Option<u64>,
+    );
+    #[rustfmt::skip]
+    let cases: Vec<Case> = vec![
+        ("pr-open", false, own.clone(), vec![pull(999, BOT, 446)], quiet, None, None),
+        ("pr-open", true, own.clone(), vec![pull(999, BOT, 446)], quiet, None, Some(999)),
+        ("pr-open", true, own.clone(), vec![fork(pull(999, BOT, 446))], quiet, None, None),
+        ("pr-open", true, own.clone(), vec![edit(pull(999, BOT, 446), "headRefName", json!("main"))], quiet, None, None),
+        ("pr-open", true, vec![closing(999, OPERATOR)], vec![pull(999, OPERATOR, 446)], quiet, None, None),
+        ("pr-open", true, vec![closing(999, BOT), closing(998, BOT)], vec![pull(999, BOT, 446)], quiet, None, None),
+        // The issue's only pull request on the board is not the base resolve finds.
+        ("pr-open", true, own.clone(), vec![pull(998, BOT, 446)], quiet, None, None),
+        ("pr-open", true, own.clone(), vec![pull(999, BOT, 446)], quiet, Some("implement cgwalters-forge/tracker#446"), None),
+        ("pr-open", true, own.clone(), vec![pull(999, BOT, 446)], quiet, Some("fix cgwalters-forge/tracker#999"), None),
+        // Its base #999 shares its files by design; #832 does not.
+        ("pr-open", true, own.clone(), vec![pull(999, BOT, 446)], readme, None, None),
+        // A complete read shows nothing overlaps; one its bounds cut short
+        // does not.
+        ("pr-open", true, own.clone(), vec![pull(999, BOT, 446)], elsewhere, None, Some(999)),
+        ("pr-open/pages", true, own.clone(), vec![pull(999, BOT, 446)], elsewhere, None, None),
+        ("pr-open/files", true, own.clone(), vec![pull(999, BOT, 446)], elsewhere, None, None),
+        // Promotion would publish it by a plan that stacks on nothing.
+        ("pr-open/promote", true, own.clone(), vec![pull(999, BOT, 446)], quiet, None, None),
+        // Its pull request no longer closes it when the start reads it again:
+        // the preview stacks it, the start holds.
+        ("pr-open/raced", true, own.clone(), vec![pull(999, BOT, 446)], quiet, None, Some(999)),
+        // Its comments cannot be read: it keeps the hold, saying why.
+        ("pr-open/comments", true, own.clone(), vec![pull(999, BOT, 446)], quiet, None, None),
+        // Neither an overlap nor an open blocker is stacked past.
+        ("overlap", true, none.clone(), vec![pull(832, BOT, 800)], quiet, None, None),
+        ("blocked", true, none.clone(), vec![pull(700, BOT, 445)], quiet, None, None),
+    ];
+    for (case_hold, enabled, own, pulls, text, busy, stacked) in cases {
+        let case = format!("{case_hold}/{enabled}/{own:?}/{pulls:?}/{text}/{busy:?}");
+        let (hold, change) = case_hold.split_once('/').unwrap_or((case_hold, ""));
+        let mut forge = Forge::new(None, false);
+        let replay = &mut forge.replay;
+        let (issue, lower) = match hold {
+            "overlap" => (527, 800),
+            "pr-open" => (446, 446),
+            _ => (446, 445),
+        };
+        let name = format!("cgwalters-forge/tracker#{issue}");
+        only(replay, &[name.as_str()]);
+        if issue == 446 {
+            implement_plan(replay);
+        }
+        for entry in &mut replay.requests {
+            let nodes = entry["answer"].pointer_mut("/data/repositoryOwner/projectV2/items/nodes");
+            for node in nodes.and_then(Value::as_array_mut).into_iter().flatten() {
+                if node["content"]["number"] != issue {
+                    continue;
+                }
+                if !own.is_empty() {
+                    node["content"]["closedByPullRequestsReferences"] =
+                        json!({"nodes": own.clone(), "totalCount": own.len()});
+                }
+                if hold == "blocked" {
+                    node["content"]["issueDependenciesSummary"] = json!({"blockedBy": 1});
+                }
+            }
+        }
+        let variables = json!({"owner": "cgwalters-forge", "name": "tracker",
+            "number": lower, "pulls": crate::stack::STACK_PULL_READS});
+        replay.requests.push(json!({
+            "request": graphql_key(crate::stack::LOWER_QUERY, &variables),
+            "answer": {"data": {"repository": {"issue": {"state": "OPEN"},
+                "pullRequests": {"nodes": pulls}, "defaultBranchRef": {"name": "main"},
+                "merged": {"nodes": []}}}},
+        }));
+        let variables = json!({"owner": "cgwalters-forge", "name": "tracker", "number": 446});
+        replay.requests.push(json!({
+            "request": graphql_key(overlap::TEXT_QUERY, &variables),
+            "answer": {"data": {"repository": {"issue": {"title": "Design", "body": text}}}},
+        }));
+        if let Some(item) = busy {
+            let run = json!({"id": STUCK_RUN, "status": "queued",
+                "display_title": format!("{item} (claude)"),
+                "html_url": "https://github.com/cgwalters-forge/tracker/actions/runs/7",
+                "run_started_at": "2026-10-23T13:00:00Z"});
+            let body = &mut answer(replay, "status=queued")["body"];
+            body["total_count"] = 1.into();
+            body["workflow_runs"] = json!([run]);
+        }
+        // The overlap check's page of open pull requests, with their files.
+        let overlap_pulls = (replay.requests.iter_mut())
+            .filter_map(|e| e["answer"].pointer_mut("/data/repository/pullRequests"))
+            .filter(|p| p.pointer("/nodes/0/files").is_some());
+        for connection in overlap_pulls {
+            match change {
+                "pages" => {
+                    connection["pageInfo"] = json!({"hasNextPage": true, "endCursor": "next"});
+                }
+                "files" => {
+                    let files: Vec<Value> = (0..overlap::FILE_READS)
+                        .map(|n| json!({"path": format!("src/file{n}.rs")}))
+                        .collect();
+                    let nodes = connection["nodes"].as_array_mut().unwrap();
+                    nodes.push(json!({"author": {"login": BOT}, "number": 950,
+                        "files": {"nodes": files}}));
+                }
+                _ => {}
+            }
+        }
+        let mut settings = json!({"wip": 8, "stackHeld": enabled});
+        if change == "promote" {
+            settings["promote"] = json!({"forks": {"cgwalters-forge/tracker":
+                    {"upstream": "other-org/project", "base": "main"}},
+                "signoff": {"name": "Operator", "email": "operator@example.invalid"},
+                "policyRepository": "cgwalters-forge/tracker"});
+        }
+        let config = config(settings);
+        if change == "promote" {
+            upstream_fork(replay, &config);
+            // Every issue on the board has its handoff read, whatever query read it.
+            let numbers: BTreeSet<u64> = (replay.requests.iter())
+                .filter_map(|e| e["answer"].pointer("/data/repositoryOwner/projectV2/items/nodes"))
+                .flat_map(|nodes| nodes.as_array().into_iter().flatten())
+                .filter_map(|node| node["content"]["number"].as_u64())
+                .collect();
+            for number in numbers {
+                let path = format!("repos/cgwalters-forge/tracker/issues/{number}");
+                let issue = json!({"number": number, "body": "No link",
+                    "repository_url": format!("{API_ROOT}repos/cgwalters-forge/tracker")});
+                for (path, body) in [
+                    (format!("{path}/timeline?per_page=100&page=1"), json!([])),
+                    (path, issue),
+                ] {
+                    replay
+                        .requests
+                        .push(json!({"request": {"get": format!("{API_ROOT}{path}")},
+                        "answer": {"status": 200, "link": null, "body": body}}));
+                }
+            }
+        }
+        let report = preview(&config, replay);
+        assert_eq!(report.failures, 0, "{case}: {:#?}", report.lines);
+        let held = match hold {
+            _ if hold == "overlap" || text == readme => format!(
+                "hold {name}: Waiting: open pull request cgwalters-forge/tracker#832 changes `README.md`."
+            ),
+            _ if change == "pages" || change == "files" => format!(
+                "hold {name}: Waiting: the overlap check reads only {} paths of each issue's text, the newest {} open pull requests, {} files of each and {} runs, and there were more.",
+                overlap::PATH_LIMIT,
+                overlap::PULL_READS,
+                overlap::FILE_READS,
+                overlap::RUN_READS
+            ),
+            "pr-open" => format!("hold {name}: pull request cgwalters-forge/tracker#999 is open"),
+            _ => format!("hold {name}: 1 open dependencies"),
+        };
+        match change {
+            "comments" => {
+                *forge.fail.borrow_mut() = Some(plan::COMMENTS_QUERY.into());
+                let report = apply(&forge, &config);
+                let prefix = format!("{held}; stackHeld could not read its comments: ");
+                assert!(
+                    report.lines.iter().any(|l| l.starts_with(&prefix)),
+                    "{case}: {:#?}",
+                    report.lines
+                );
+                assert!(forge.dispatches().is_empty(), "{case}");
+                continue;
+            }
+            "raced" => {
+                forge.racing = Some(Box::new(|query, data| {
+                    let issue = &mut data["repository"]["issue"];
+                    if query.starts_with(FRESH_QUERY) && issue["number"] == 446 {
+                        issue["closedByPullRequestsReferences"] =
+                            json!({"nodes": [], "totalCount": 0});
+                    }
+                }));
+            }
+            _ => {}
+        }
+        let Some(base) = stacked else {
+            assert!(report.lines.contains(&held), "{case}: {:#?}", report.lines);
+            continue;
+        };
+        let start = format!("start implement {name} plan=");
+        let suffix = format!(" stacked=cgwalters-forge/tracker#{base}");
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&start) && l.ends_with(&suffix)),
+            "{case}: {:#?}",
+            report.lines
+        );
+        let report = apply(&forge, &config);
+        assert_eq!(report.failures, 0, "{case}: {:#?}", report.lines);
+        if change == "raced" {
+            assert!(report.lines.contains(&held), "{case}: {:#?}", report.lines);
+            assert!(forge.dispatches().is_empty(), "{case}");
+            continue;
+        }
+        let writes = forge.writes.borrow();
+        let (_, _, sent) = writes
+            .iter()
+            .find(|(_, url, _)| url.ends_with("/dispatches"))
+            .unwrap_or_else(|| panic!("{case}: {:#?}", report.lines));
+        let branch = format!("dispatch/implement/agent-run-{base}");
+        assert_eq!(sent["inputs"]["base"], branch.as_str(), "{case}");
+        assert_eq!(sent["inputs"]["item"], issue.to_string(), "{case}");
+        let record = forge.comments_on("cgwalters-forge/tracker", issue);
+        let url = format!("https://github.com/cgwalters-forge/tracker/pull/{base}");
+        // Its recovery reads that it was stacked from its record alone.
+        let marker = format!("\n<!-- {}: {base} -->\n", plan::STACKED_MARKER);
+        assert!(
+            record
+                .iter()
+                .any(|c| c.contains(&marker)
+                    && c.contains(&format!("Stacked on {url} (`{branch}`)."))),
+            "{case}: {record:#?}"
+        );
     }
 }
 
@@ -18700,6 +21283,10 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
         "headRepository": {"nameWithOwner": CONTROL},
         "labels": {"nodes": [{"name": "rebase"}], "pageInfo": {"hasNextPage": false}}});
     let labelled = |name: &str| json!({"labels": {"nodes": [{"name": "rebase"}, {"name": name}], "pageInfo": {"hasNextPage": false}}});
+    let stack_change = json!({"nodes": [{"__typename": "BaseRefChangedEvent",
+        "previousRefName": "dispatch/lower", "createdAt": "2026-10-22T00:00:00Z"}],
+        "pageInfo": {"hasPreviousPage": false}});
+    let stack_reason = "retargeted from stack branch dispatch/lower; verify the inherited work, then review the head";
     // The bot's comment `id` on the pull request: a poll marker, or a claim.
     let poll_comment = |id: u64, tag: &str, state: Value| {
         json!({"id": id, "node_id": format!("IC_{id}"), "user": {"login": "cgwalters-bot"},
@@ -18744,6 +21331,12 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
         ("held", true, Some(UPSTREAM), &brief, edit(labelled("Hold")), (vec![], 0), held("it is labelled hold")),
         ("dependency held", true, Some(UPSTREAM), &brief,
             edit(json!({"body": "Depends on other/repo#12"})), (vec![], 0), held("blocked by other/repo#12")),
+        ("stack target", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 0), held(stack_reason)),
+        ("stack ledger at charge", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 0), held(stack_reason)),
+        ("stack promoted ledger", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 1), start.clone()),
+        ("stack target at charge", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 0), held(stack_reason)),
+        ("stack target held at charge", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 0),
+            held("planned fix PR acquired a hold or its labels are unread")),
         ("needs-human", true, Some(UPSTREAM), &brief, edit(labelled("needs-human")), (vec![], 0), held("it is labelled needs-human")),
         // Admitted, then labelled before the start's first write.
         ("held at the recheck", true, Some(UPSTREAM), &brief, Some(pull.clone()), (vec![], 0), held("it is labelled hold")),
@@ -18800,6 +21393,7 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
         let mut config = config(json!({"wip": 5, "pr": {"headOwners": ["cgwalters-forge"]}}));
         config.fix_plans = on;
         config.pr.poll.hold_dependencies = name == "dependency held";
+        config.pr.poll.stack_recovery = name.starts_with("stack ");
         config.follow = vec![UPSTREAM.into(), CONTROL.into()];
         config.pr.poll.owner_branches = name == "ownerBranches missing";
         config.pr.poll.own_space_only = name.starts_with("ownSpaceOnly");
@@ -18865,6 +21459,32 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
         if name == "frozen midstream ledger" {
             control_pull["labels"]["nodes"] = json!([{"name": "hold"}]);
         }
+        if config.pr.poll.stack_recovery {
+            for (repo, number, p) in [(UPSTREAM, 429, &pull), (CONTROL, 70, &control_pull)] {
+                let (owner, repo_name) = repo.split_once('/').unwrap();
+                let mut p = p.clone();
+                p["baseRefName"] = "main".into();
+                p["baseRepository"]["defaultBranchRef"]["name"] = "main".into();
+                // Only an open ledger is held for its own retarget; a
+                // promoted midstream PR, closed, keeps only its rounds.
+                if name == "stack ledger at charge" && repo == CONTROL {
+                    p["state"] = "OPEN".into();
+                }
+                p["stackChange"] = if (name == "stack target" && repo == UPSTREAM)
+                    || (name == "stack promoted ledger" && repo == CONTROL)
+                {
+                    stack_change.clone()
+                } else {
+                    json!({"nodes": [], "pageInfo": {"hasPreviousPage": false}})
+                };
+                p["stackRewrite"] = json!({"nodes": [], "pageInfo": {"hasPreviousPage": false}});
+                forge.replay.requests.push(json!({
+                    "request": graphql_key(poll::STACK_PULL_QUERY,
+                        &json!({"owner": owner, "name": repo_name, "number": number})),
+                    "answer": {"data": {"repository": {"pullRequest": p}}}
+                }));
+            }
+        }
         forge
             .replay
             .requests
@@ -18914,6 +21534,28 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
                     if reads.get() > 1 {
                         data["repository"]["pullRequest"]["labels"]["nodes"] =
                             json!([{"name": "hold"}]);
+                    }
+                }
+            }));
+        }
+        if name.starts_with("stack ") && name.ends_with(" at charge") {
+            let reads = Cell::new(0);
+            let stack_change = stack_change.clone();
+            let target = name != "stack ledger at charge";
+            let label = name == "stack target held at charge";
+            forge.racing = Some(Box::new(move |query, data| {
+                if query != poll::STACK_PULL_QUERY {
+                    return;
+                }
+                let p = &mut data["repository"]["pullRequest"];
+                if p["isCrossRepository"] == target {
+                    reads.set(reads.get() + 1);
+                    if reads.get() > 2 {
+                        if label {
+                            p["labels"]["nodes"] = json!([{"name": "hold"}]);
+                        } else {
+                            p["stackChange"] = stack_change.clone();
+                        }
                     }
                 }
             }));
@@ -18988,6 +21630,7 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
                     &leased.pass,
                     &config.poll(None),
                     (CONTROL, 70, HEAD, "claude"),
+                    (UPSTREAM, 429),
                     leased.pass.replay.now
                 )
                 .unwrap()
@@ -19076,10 +21719,10 @@ fn accepted_fix_plans_start_on_the_bots_pull_request() {
         );
         if !expected.starts_with("start ") {
             assert!(forge.dispatches().is_empty(), "{name}");
-            if name == "dependency held" {
+            if name == "dependency held" || config.pr.poll.stack_recovery {
                 assert!(
                     forge.comments_on(CONTROL, 70).is_empty(),
-                    "charged a held dependency"
+                    "charged a held PR: {name}"
                 );
             }
             assert!(
@@ -19994,6 +22637,121 @@ fn body_plans_refuse_a_plan_changed_while_read() {
     }
 }
 
+/// With `reuseGraphqlItems`, a body reused from an unchanged listing that
+/// shows no plan is read again live: a plan a writer added after the
+/// listing starts the issue rather than being outranked by triage's plan
+/// comment.
+#[test]
+fn body_plans_read_a_reused_body_without_a_plan_live() {
+    let listed = "2026-10-22T00:00:00Z";
+    let observed =
+        board_query(true, false).replacen("createdAt updatedAt", "createdAt id updatedAt", 1);
+    let versioned = cache::ItemQuery::Body.versioned();
+    let triage = "start triage cgwalters-forge/tracker#446 pool=claude record=";
+    let implement = "start implement cgwalters-forge/tracker#446 plan=body pool=claude record=";
+    for (name, added, expected) in [
+        ("unchanged", false, triage),
+        ("a plan added", true, implement),
+    ] {
+        let mut forge = body_plan_forge(
+            "P0",
+            "Write the staging design down.",
+            "cgwalters-bot",
+            None,
+        );
+        on_446(&mut forge, |node| {
+            node["content"]["id"] = json!("I_446");
+            node["content"]["updatedAt"] = json!(listed);
+        });
+        // The listing that observes versions, and the versioned body read.
+        let mut copies = Vec::new();
+        for entry in &forge.replay.requests {
+            let mut entry = entry.clone();
+            if entry["answer"]
+                .pointer("/data/repositoryOwner/projectV2")
+                .is_some()
+            {
+                entry["request"]["graphql"] = fnv(&observed).into();
+            } else if entry["request"]["graphql"] == fnv(BODY_QUERY) {
+                entry["request"]["graphql"] = fnv(&versioned).into();
+                let issue = &mut entry["answer"]["data"]["repository"]["issue"];
+                issue["id"] = json!("I_446");
+                issue["updatedAt"] = json!(listed);
+            } else {
+                continue;
+            }
+            copies.push(entry);
+        }
+        forge.replay.requests.extend(copies);
+        rest_comment_pages(&mut forge.replay);
+        if added {
+            // Only a live read of the original query sees the new plan.
+            let block = body_plan_block();
+            forge.racing = Some(Box::new(move |request, data| {
+                if request.contains(BODY_QUERY) {
+                    data["repository"]["issue"]["body"] = block.clone().into();
+                }
+            }));
+        }
+        let now = forge.replay.now;
+        let forge = ConditionalRecording {
+            replay: forge,
+            reads: RefCell::default(),
+            traffic: RefCell::default(),
+            contextless: Cell::default(),
+        };
+        let cfg = config(
+            json!({"bodyPlans": true, "reuseGraphqlItems": true, "state": "pass-state.json"}),
+        );
+        let own = own();
+        let pass = |cfg: &Config, state, mode| {
+            let report = block(run(
+                &forge,
+                &forge,
+                cfg,
+                state,
+                (mode, Limits::default()),
+                now,
+            ));
+            let report = report.unwrap();
+            assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
+            report
+        };
+        let cold = pass(&cfg, State::default(), Mode::Preview);
+        let without_projection = config(
+            json!({"bodyPlans": true, "reuseGraphqlItems": false, "state": "pass-state.json"}),
+        );
+        let unprojected = pass(&without_projection, next_state(&cold), Mode::Preview);
+        let baseline = pass(&without_projection, State::default(), Mode::Preview);
+        assert_ne!(
+            next_state(&unprojected).response_scope,
+            next_state(&cold).response_scope
+        );
+        assert_eq!(unprojected.spent.revalidated, baseline.spent.revalidated);
+        assert_eq!(unprojected.spent.requests, baseline.spent.requests);
+        let warm = pass(&cfg, next_state(&cold), Mode::Actions(&own));
+        assert!(
+            warm.lines.iter().any(|l| l.contains("GraphQL reuses 1,")),
+            "{name}: {:#?}",
+            warm.lines
+        );
+        let line = warm.lines.iter().find(|l| l.contains("tracker#446"));
+        assert!(
+            line.is_some_and(|l| l.starts_with(expected)),
+            "{name}: no line {expected:?} in {:#?}",
+            warm.lines
+        );
+        let comments = forge.replay.comments_on("cgwalters-forge/tracker", 446);
+        assert_eq!(comments.len(), 2, "{name}: {comments:#?}");
+        assert_eq!(comments[0].starts_with(BODY_PLAN), added, "{name}");
+        assert!(
+            warm.lines
+                .iter()
+                .any(|l| l.contains("listed 1/1 item reads"))
+        );
+    }
+}
+
 // ---- Pure logic ----
 
 /// The keys a `revisit` section needs beside it: triage, on pool `a`.
@@ -20121,6 +22879,7 @@ fn pr_block_is_one_policy_for_pass_and_poll() {
             p.maintainers,
             p.operator_paths,
             p.stale_days,
+            p.review_turn.is_some(),
         ])
     };
     let repo = "cgwalters-forge/bootc";
@@ -20131,7 +22890,7 @@ fn pr_block_is_one_policy_for_pass_and_poll() {
         "draftReviewRepositories": [repo], "headOwners": ["cgwalters-forge"],
         "noMerge": [repo], "operatorPaths": [".github/pass.json", ".github/agentic-job/"],
         "maintainers": ["CGWALTERS-FORGE/BOOTC"],
-        "staleDays": 7, "mergeAuthors": ["updater[bot]"], "toilFixPool": "openai",
+        "staleDays": 7, "reviewTurn": {}, "mergeAuthors": ["updater[bot]"], "toilFixPool": "openai",
         "conflictFixPool": "claude", "mergeQueue": {"tries": 2}, "rebaseRounds": 1,
     });
     let unset = shared(&PollPolicy::default());
@@ -20157,6 +22916,11 @@ fn pr_block_is_one_policy_for_pass_and_poll() {
         (json!({"mergeQueue": {}, "staleDays": 0}), true),
         (json!({"unstall": "true"}), false),
         (json!({"quietWaits": "true"}), false),
+        (json!({"reviewTurn": {}}), true),
+        (json!({"reviewTurn": {"limit": 1}}), false),
+        (json!({"reviewTurn": true}), false),
+        (json!({"reviewTurn": []}), false),
+        (json!({"reviewTurn": null}), false),
         (json!({"noMerge": [null]}), false),
         (json!({"noMerge": ["o/*"]}), false),
         (json!({"maintainers": ["o/*"]}), false),
@@ -20198,6 +22962,75 @@ fn pr_block_is_one_policy_for_pass_and_poll() {
     );
     // A key that is neither the pass's nor the poll's is still refused.
     assert!(poll(&json!({"stalledDays": 3})).is_err());
+}
+
+/// `trackingRepo` is where the poll files and finds tracking issues, and
+/// `dispatchRepo` unless set; the runs' repository is `dispatchRepo` either
+/// way (agent-board#1157).
+#[test]
+fn tracking_repo_defaults_to_dispatch_repo() {
+    let minimal = json!({"operator": "op", "bot": "bot", "dispatchRepo": "o/caller", "dispatchWorkflow": "dispatch.yml"});
+    for (edit, tracking) in [
+        (json!({}), "o/caller"),
+        (json!({"trackingRepo": "o/tracker"}), "o/tracker"),
+        (json!({"trackingRepo": "o/caller"}), "o/caller"),
+    ] {
+        let mut value = minimal.clone();
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(edit.as_object().unwrap().clone());
+        let config = Config::parse(&value.to_string()).unwrap();
+        assert_eq!(config.tracking_repo(), tracking, "{edit}");
+        let poll = config.poll(None);
+        assert_eq!(
+            (poll.dispatch_repo.as_str(), poll.tracking_repo.as_str()),
+            ("o/caller", tracking),
+            "{edit}"
+        );
+    }
+}
+
+/// The pass's top-level `assignHolds` and `openPrCap` give a standalone poll
+/// the same PR follow-up policy, refused alike, and default off when omitted.
+#[test]
+fn assign_holds_and_open_pr_cap_are_one_policy_for_pass_and_poll() {
+    let minimal = json!({"operator": "op", "bot": "bot", "dispatchRepo": "o/caller", "dispatchWorkflow": "dispatch.yml"});
+    let pass = |edit: &Value| {
+        let mut value = minimal.clone();
+        let keys = value.as_object_mut().unwrap();
+        keys.extend(edit.as_object().unwrap().clone());
+        Config::parse(&value.to_string()).map(|c| c.poll(None).policy)
+    };
+    let shared = |p: &PollPolicy| (p.assign_holds, p.open_pr_cap);
+    for (edit, want) in [
+        (json!({}), Some((false, None))),
+        (json!({"assignHolds": false}), Some((false, None))),
+        (json!({"assignHolds": true}), Some((true, None))),
+        (json!({"openPrCap": 1}), Some((false, Some(1)))),
+        (
+            json!({"openPrCap": 100, "assignHolds": true}),
+            Some((true, Some(100))),
+        ),
+        (json!({"openPrCap": 0}), None),
+        (json!({"openPrCap": 101}), None),
+        (json!({"openPrCap": -1}), None),
+        (json!({"openPrCap": 1.5}), None),
+        (json!({"openPrCap": "6"}), None),
+        (json!({"openPrCap": null}), None),
+        (json!({"assignHolds": "true"}), None),
+        (json!({"assignHolds": 1}), None),
+        (json!({"assignHolds": null}), None),
+    ] {
+        match (pass(&edit), PollPolicy::from_json(&edit), want) {
+            (Ok(pass), Ok(poll), Some(want)) => {
+                assert_eq!(shared(&pass), want, "{edit}");
+                assert_eq!(shared(&poll), want, "{edit}");
+            }
+            (Err(_), Err(_), None) => {}
+            (pass, poll, _) => panic!("{edit}: pass {:?}, poll {:?}", pass.err(), poll.err()),
+        }
+    }
 }
 
 #[test]
@@ -20242,7 +23075,14 @@ fn config_table() {
     let parsed = Config::parse(&minimal.to_string()).unwrap();
     for (edit, feature, state) in [
         (json!({}), "openPrCap", "unconfigured"),
+        (json!({"publicState": false}), "publicState", "disabled"),
         (json!({"openPrCap": 6}), "openPrCap", "enabled"),
+        (json!({}), "overlapRecoveryHours", "unconfigured"),
+        (
+            json!({"openPrCap": 6, "state": "state.json", "overlapRecoveryHours": 72}),
+            "overlapRecoveryHours",
+            "enabled",
+        ),
         (json!({}), "pr.agentRecovery", "unconfigured"),
         (
             json!({"pr": {"agentRecovery": false}}),
@@ -20296,6 +23136,11 @@ fn config_table() {
     for edit in [
         json!({"openPrCap": null}),
         json!({"openPrCap": 0}),
+        json!({"overlapRecoveryHours": 72}),
+        json!({"openPrCap": 6, "overlapRecoveryHours": 72}),
+        json!({"openPrCap": 6, "state": "state.json", "overlapRecoveryHours": 0}),
+        json!({"openPrCap": 6, "state": "state.json", "overlapRecoveryHours": 721}),
+        json!({"openPrCap": 6, "state": "state.json", "overlapRecoveryHours": 72, "changeSweepHours": 6}),
         json!({"authored": 0}),
         json!({"pr": {"agentRecovery": null}}),
         json!({"pr": {"agentRecovery": 0}}),
@@ -20534,6 +23379,15 @@ fn config_table() {
             .draft_review_repositories,
         ["O/R"]
     );
+    assert!(!parsed.poll(None).policy.ready_first_party_drafts);
+    routed["pr"]["readyFirstPartyDrafts"] = true.into();
+    assert!(
+        Config::parse(&routed.to_string())
+            .unwrap()
+            .poll(None)
+            .policy
+            .ready_first_party_drafts
+    );
     for bad in [
         json!(["o/elsewhere"]),
         json!(["o/*"]),
@@ -20568,6 +23422,18 @@ fn config_table() {
         (
             json!({"pr": {"reviewWorkflow": "review.yml", "reviewPools": ["tier-1"]}}),
             "pr pool \"tier-1\" is not a pool name",
+        ),
+        (
+            json!({"pr": {"reviewFailureReruns": true}}),
+            "pr reviewFailureReruns needs pr reviewWorkflow, the workflow whose runs it re-runs",
+        ),
+        (
+            json!({"pr": {"reviewWorkflow": "review.yml", "reviewPools": ["a"], "reviewFailureReruns": true}}),
+            "pr reviewFailureReruns is not supported with pr reviewPools",
+        ),
+        (
+            json!({"pr": {"reviewFailureReruns": null}}),
+            "config.pr.reviewFailureReruns is null",
         ),
         (json!({"wip": 101}), "wip is not 0 to 100"),
         (
@@ -20652,6 +23518,20 @@ fn config_table() {
             json!({"direction": {"repository": "O/Caller", "issue": 3}}),
             "direction repository O/Caller is one the pass starts runs on",
         ),
+        // Runs on tracking issues are in the tracker (agent-board#1157).
+        (
+            json!({"trackingRepo": "o/tracker", "direction": {"repository": "O/Tracker", "issue": 3}}),
+            "direction repository O/Tracker is one the pass starts runs on",
+        ),
+        (
+            json!({"trackingRepo": "not a repo"}),
+            "trackingRepo: invalid repository",
+        ),
+        (
+            json!({"trackingRepo": "elsewhere/tracker"}),
+            "trackingRepo elsewhere/tracker is outside our own space, o/caller's owner and bot",
+        ),
+        (json!({"trackingRepo": null}), "config.trackingRepo is null"),
         (
             json!({"planPools": ["a"]}),
             "planPools names a, which is not in pools",
@@ -20931,6 +23811,14 @@ fn config_table() {
             json!({"pr": {"rebaseRounds": 4}}),
             "rebaseRounds is not 0 to 3",
         ),
+        (
+            json!({"pr": {"stalledHeadDiagnoses": 1}}),
+            "stalledHeadDiagnoses is not 0 to stalledHeadReports (0)",
+        ),
+        (
+            json!({"pr": {"stalledHeadReports": 1, "stalledHeadDiagnoses": 2}}),
+            "stalledHeadDiagnoses is not 0 to stalledHeadReports (1)",
+        ),
         (json!({"pr": {"staleDays": 31}}), "staleDays is not 0 to 30"),
         (
             json!({"pr": {"fixRounds": 0}}),
@@ -21117,6 +24005,10 @@ fn config_table() {
             "unknown variant `ledger`",
         ),
         (promote(json!({"draft": true})), "unknown field `draft`"),
+        (
+            promote(json!({"followUpstream": true})),
+            "promote followUpstream needs promote publish",
+        ),
         (
             promote(
                 json!({"forks": {"o/fork": {"upstream": "up/project", "base": "main",
@@ -21326,6 +24218,51 @@ fn config_table() {
         (pace.repository.as_str(), pace.issue, pace.bot.as_str()),
         ("cgwalters-forge/bot-ops", 1, "cgwalters-bot")
     );
+}
+
+#[test]
+fn public_state_needs_a_fixed_follow_walk_and_no_private_store() {
+    let valid = json!({"operator": "op", "bot": "bot", "dispatchRepo": "o/caller",
+        "dispatchWorkflow": "dispatch.yml", "follow": ["o/r"], "state": "state.json",
+        "publicState": true});
+    assert!(Config::parse(&valid.to_string()).unwrap().public_state);
+    for (key, value, message) in [
+        ("state", json!(""), "publicState needs state"),
+        (
+            "store",
+            json!("store.db"),
+            "publicState cannot be used with store",
+        ),
+        ("follow", json!([]), "publicState needs a fixed follow list"),
+        ("follow", json!(["o/R"]), "lowercase repository names"),
+        (
+            "follow",
+            json!(["o/a", "o/a", "o/b"]),
+            "unique follow repositories",
+        ),
+        (
+            "authored",
+            json!(1),
+            "publicState needs a fixed follow list",
+        ),
+        ("notifications", json!(true), "which need private state"),
+        ("issueIntake", json!(true), "which need private state"),
+        (
+            "holds",
+            json!({"repository": "o/caller", "issue": 1, "needsYou": true}),
+            "which need private state",
+        ),
+        (
+            "pr",
+            json!({"actionFirst": true}),
+            "which has its own discovery cursor",
+        ),
+    ] {
+        let mut settings = valid.clone();
+        settings[key] = value;
+        let error = Config::parse(&settings.to_string()).unwrap_err();
+        assert!(error.to_string().contains(message), "{key}: {error:#}");
+    }
 }
 
 #[test]
@@ -21819,6 +24756,26 @@ fn budget_refuses_past_its_limit() {
     assert_eq!(error.to_string(), spent);
 }
 
+#[test]
+fn prepending_pass_diagnostics_keeps_stalled_head_on_its_decision() {
+    let stop = "o/r#7 abc needs-human: fix limit reached";
+    let receipt = json!({"pull": 7});
+    for prefix in [
+        vec![],
+        vec!["budget: requestShare", "repositories: resolved"],
+    ] {
+        let mut report = Report {
+            lines: vec!["follow: o/r".into(), stop.into(), "status: off".into()],
+            stalled_heads: [(1, receipt.clone())].into(),
+            ..Report::default()
+        };
+        let index = prefix.len() + 1;
+        report.prepend_lines(prefix.into_iter().map(String::from).collect());
+        assert_eq!(report.lines[index], stop);
+        assert_eq!(report.stalled_heads, [(index, receipt.clone())].into());
+    }
+}
+
 /// With `requestShare`, the pass's request ceiling is sized from the smaller
 /// rate-limit pool's remaining, read free before any request is spent, and
 /// says so; where the read fails, the fixed limit holds and it says that.
@@ -21866,7 +24823,13 @@ fn request_share_sizes_the_budget_from_the_headroom() {
         if let Some((core, graphql)) = recorded {
             replay.requests.push(rate_limit(core, graphql));
         }
-        let config = config(json!({"requestShare": share}));
+        let mut settings = json!({"requestShare": share});
+        if limit == 0 {
+            settings["follow"] = json!([{"org":"cgwalters-forge","forks":false}]);
+            settings["state"] = json!("state.json");
+        }
+        let mut config = Config::parse_sources(&config_text(settings)).unwrap();
+        assert_eq!(config.has_repository_sources(), limit == 0);
         let report = preview_within(&config, &replay, PASS_REQUEST_LIMIT);
         let said = match recorded {
             Some((core, graphql)) => format!(
@@ -21889,14 +24852,39 @@ fn request_share_sizes_the_budget_from_the_headroom() {
             "{name}: {} within {limit}",
             report.spent
         );
-        // A derived limit is the pass's: its shares and its refusals name it.
-        let names_limit = report
-            .lines
-            .iter()
-            .any(|line| line.contains(&format!("the pass's request budget ({limit}) is spent")));
-        assert_eq!(names_limit, limit == 0, "{name}: {:#?}", report.lines);
-        if limit > 0 {
-            assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
+        assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
+        if limit == 0 {
+            assert_eq!(
+                report.lines[1..],
+                ["pass deferred: zero request budget; work waits for the next pass"]
+            );
+            assert!(
+                report.state.is_none(),
+                "a deferred pass must not advance state"
+            );
+            assert!(report.promote_holds.is_none());
+            let (_, promotion) = crate::promote::tests::awaiting_scenario();
+            config.promote = promotion.promote;
+            let report = preview_within(&config, &replay, PASS_REQUEST_LIMIT);
+            assert_eq!(
+                report.promote_holds.unwrap().summary(),
+                ", promote held 0 (publication prep 0, refused 0; evaluation incomplete)"
+            );
+            let deferred = block(decision::preview(
+                &replay,
+                &replay,
+                &config,
+                State::default(),
+                Limits::default(),
+                replay.now,
+            ))
+            .err()
+            .unwrap();
+            assert!(deferred.is::<decision::PreviewDeferred>());
+            assert_eq!(
+                deferred.to_string(),
+                "decision preview deferred: zero request budget"
+            );
         }
     }
     // A refused read holds the fixed limit as an unrecorded one does.
@@ -22075,15 +25063,20 @@ fn request_share_covers_the_due_cost_stage_even_with_no_read_capacity() {
         let report = preview_within(&config, &replay, PASS_REQUEST_LIMIT);
         let limit = remaining * 90 / 100;
         assert!(report.spent.requests <= limit, "{}", report.spent);
-        assert!(
-            report
-                .lines
-                .iter()
-                .any(|line| line.starts_with("cost error:")
-                    && line.contains(&format!("the pass's request budget ({limit}) is spent"))),
-            "{:?}",
-            report.lines
-        );
+        if limit == 0 {
+            assert_eq!(report.lines.len(), 2, "{:?}", report.lines);
+            assert_eq!(report.failures, 0);
+        } else {
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("cost error:")
+                        && line.contains(&format!("the pass's request budget ({limit}) is spent"))),
+                "{:?}",
+                report.lines
+            );
+        }
     }
 }
 
@@ -23116,7 +26109,12 @@ fn ready_pull_with_a_failed_continuation_replay() {
 /// open pull request there, as stage 2 reads it once `repo` is followed:
 /// mergeable, unreviewed, with no checks, committed when the recording was
 /// made and with its fields replaced by `change`, and `comments` on it.
-fn followed(replay: &mut Replay, (repo, number): (&str, u64), change: Value, comments: Value) {
+pub(super) fn followed(
+    replay: &mut Replay,
+    (repo, number): (&str, u64),
+    change: Value,
+    comments: Value,
+) {
     let committed = replay.now.format(&Rfc3339).unwrap();
     let mut pull = json!({
         "id": format!("PR_{number}"), "number": number,
@@ -23659,7 +26657,9 @@ fn live_epics_name_the_authored_priority() {
 /// hypothetical edits; `view` has no mutation authority, even with publish set.
 #[test]
 fn promotion_view_is_read_only_and_budgeted() {
-    use crate::promote::tests::{awaiting_scenario, discovery};
+    use crate::promote::tests::{awaiting_pull, awaiting_scenario, discovery};
+    const INCOMPLETE: &str =
+        ", promote held 0 (publication prep 0, refused 0; evaluation incomplete)";
     for case in [
         "behind",
         "needs-human",
@@ -23674,6 +26674,17 @@ fn promotion_view_is_read_only_and_budgeted() {
         "malformed detail",
         "canceled command",
         "stale permission",
+        "behind, another author",
+        "DCO, another signed author",
+        "no DCO, another unsigned author",
+        "no DCO, merge parent outside range",
+        "ready command held",
+        "approved draft with newer command held",
+        "approved draft with canceled command",
+        "refused before approval check",
+        "held and unread",
+        "rewritten publication receipt",
+        "receipt with visible publication",
     ] {
         let (mut replay, cfg) = awaiting_scenario();
         let mut expected = "DCO sign-off rewrite required";
@@ -23683,18 +26694,92 @@ fn promotion_view_is_read_only_and_budgeted() {
                 answer(&mut replay, "/compare/")["body"]["behind_by"] = json!(31);
                 expected = "needs publication rebase (behind_by=31)";
             }
-            "needs-human" => {
-                let e = replay
-                    .requests
-                    .iter_mut()
-                    .find(|e| {
-                        e["request"]["get"]
-                            .as_str()
-                            .is_some_and(|s| s.ends_with("/pulls/34"))
-                    })
-                    .unwrap();
-                e["answer"]["body"]["labels"] = json!([{"name":"needs-human"}]);
+            "behind, another author" => {
+                // A replay refusal outranks the rebase publication would do.
+                answer(&mut replay, "/compare/")["body"]["behind_by"] = json!(31);
+                // The PR's own commits, from the fork-side comparison.
+                answer(&mut replay, "cgwalters-forge/composefs-rs/compare/")["body"]["commits"]
+                    [0]["author"]["login"] = json!("visitor");
+                expected = "promotion refuses another author's commit";
+            }
+            "DCO, another signed author" => {
+                let identity = cfg.promote.as_ref().unwrap().signoff.as_ref().unwrap();
+                for path in ["/compare/", "cgwalters-forge/composefs-rs/compare/"] {
+                    let compare = &mut answer(&mut replay, path)["body"];
+                    let mut signed = compare["commits"][0].clone();
+                    let sha = "e".repeat(40);
+                    signed["sha"] = json!(sha);
+                    signed["author"]["login"] = json!("visitor");
+                    signed["commit"]["message"] = json!(format!(
+                        "Implement\n\nSigned-off-by: {} <{}>",
+                        identity.name, identity.email
+                    ));
+                    compare["commits"][0]["parents"] = json!([{"sha":sha}]);
+                    compare["commits"].as_array_mut().unwrap().insert(0, signed);
+                    compare["ahead_by"] = json!(2);
+                    compare["total_commits"] = json!(2);
+                }
+            }
+            "no DCO, another unsigned author" => {
+                answer(&mut replay, "/check-runs?")["body"] =
+                    json!({"check_runs": [], "total_count": 0});
+                answer(&mut replay, "cgwalters-forge/composefs-rs/compare/")["body"]["commits"]
+                    [0]["author"]["login"] = json!("visitor");
+                expected = "bot-fork staging unverified";
+            }
+            "no DCO, merge parent outside range" => {
+                answer(&mut replay, "/check-runs?")["body"] =
+                    json!({"check_runs": [], "total_count": 0});
+                for path in ["/compare/", "cgwalters-forge/composefs-rs/compare/"] {
+                    answer(&mut replay, path)["body"]["commits"][0]["parents"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"sha":"e".repeat(40)}));
+                }
+                expected = "bot-fork staging unverified";
+            }
+            "needs-human" | "ready command held" | "approved draft with newer command held" => {
+                let pull = awaiting_pull(&mut replay);
+                pull["labels"] = json!([{"name":"needs-human"}]);
+                if case == "ready command held" {
+                    pull["draft"] = json!(false);
+                }
+                if case != "needs-human" {
+                    crate::promote::tests::command_awaiting(&mut replay, "2026-10-24T00:00:00Z");
+                    discovery(&mut replay, &cfg, |d| {
+                        let p = &mut d["repository"]["pullRequests"]["nodes"][0];
+                        p["isDraft"] = json!(case != "ready command held");
+                        p["comments"]["nodes"] =
+                            json!([{"author":{"login":"cgwalters"},"body":"/promote"}]);
+                    });
+                }
                 expected = "needs-human";
+            }
+            "held and unread" => {
+                discovery(&mut replay, &cfg, |d| {
+                    let pulls = d["repository"]["pullRequests"]["nodes"]
+                        .as_array_mut()
+                        .unwrap();
+                    let mut unread = pulls[0].clone();
+                    unread["number"] = json!(35);
+                    pulls.push(unread);
+                });
+                failures = 1;
+            }
+            "rewritten publication receipt" => {
+                crate::promote::tests::awaiting_rewritten_receipt(&mut replay);
+            }
+            "receipt with visible publication" => {
+                crate::promote::tests::awaiting_rewritten_receipt(&mut replay);
+                let head = awaiting_pull(&mut replay)["head"].clone();
+                answer(&mut replay, "/pulls?state=all&head=")["body"] =
+                    json!([{"number":70,"state":"open","head":head}]);
+                expected =
+                    "already promoted cgwalters-forge/composefs-rs#34 -> composefs/composefs-rs#70";
+            }
+            "refused before approval check" => {
+                awaiting_pull(&mut replay)["head"]["ref"] = json!("other/main");
+                expected = "not a bot-owned branch";
             }
             "policy missing" => {
                 answer(
@@ -23745,6 +26830,18 @@ fn promotion_view_is_read_only_and_budgeted() {
                 });
                 crate::promote::tests::cancel_awaiting(&mut replay);
             }
+            "approved draft with canceled command" => {
+                crate::promote::tests::cancel_awaiting(&mut replay);
+                let reviews = answer(&mut replay, "/pulls/34/reviews?")["body"]
+                    .as_array_mut()
+                    .unwrap();
+                let mut approval = reviews[0].clone();
+                approval["id"] = json!(2);
+                approval["state"] = json!("APPROVED");
+                approval["submitted_at"] = json!("2026-10-25T00:00:00Z");
+                reviews.push(approval);
+                expected = "operator change request cancels command";
+            }
             "stale permission" => {
                 answer(&mut replay, "/pulls/34/reviews?")["body"][0]["submitted_at"] =
                     json!("2026-10-22T00:00:00Z");
@@ -23767,25 +26864,61 @@ fn promotion_view_is_read_only_and_budgeted() {
                 inner: &replay,
                 bounds: &expired,
             };
+            let (lines, errors, holds) = promote::view(&budget, &cfg, replay.now);
             assert_eq!(
-                promote::view(&budget, &cfg, replay.now),
+                (lines, errors),
                 (vec!["promote: discovery incomplete (budget)".into()], 0)
             );
+            assert_eq!(holds.unwrap().summary(), INCOMPLETE);
             continue;
         }
         let budget = Budget {
             inner: &replay,
             bounds: &bounds,
         };
-        let (lines, errors) = promote::view(&budget, &cfg, replay.now);
+        let (lines, errors, holds) = promote::view(&budget, &cfg, replay.now);
         assert_eq!(errors, failures, "{case}: {lines:?}");
         assert_eq!(bounds.writes.get(), 0, "{case}");
+        // The summary tells publication prep from refusal, and an unfinished
+        // or failed evaluation from no holds.
+        let oldest = ", oldest cgwalters-forge/composefs-rs#34 approved 12d05h ago";
+        let summary = match case {
+            "DCO"
+            | "behind"
+            | "DCO, another signed author"
+            | "no DCO, another unsigned author"
+            | "no DCO, merge parent outside range" => {
+                format!(", promote held 1 (publication prep 1, refused 0){oldest}")
+            }
+            "needs-human" | "policy missing" | "behind, another author" => {
+                format!(", promote held 1 (publication prep 0, refused 1){oldest}")
+            }
+            "held and unread" => format!(
+                ", promote held 1 (publication prep 1, refused 0; evaluation incomplete){oldest}"
+            ),
+            "silent"
+            | "stale permission"
+            | "ready command held"
+            | "receipt with visible publication" => String::new(),
+            "budget"
+            | "read error"
+            | "unreadable compare"
+            | "missing behind"
+            | "refused before approval check"
+            | "rewritten publication receipt"
+            | "malformed detail"
+            | "canceled command"
+            | "approved draft with canceled command"
+            | "approved draft with newer command held" => INCOMPLETE.into(),
+            _ => unreachable!("{case}"),
+        };
+        assert_eq!(holds.unwrap().summary(), summary, "{case}");
         match case {
             "silent" => {
                 assert!(lines.is_empty());
                 assert_eq!(bounds.spent().requests, 2);
             }
-            "canceled command" | "stale permission" => {
+            "canceled command" | "approved draft with canceled command" | "stale permission" => {
                 assert!(lines.is_empty(), "{case}: {lines:?}")
             }
             "budget" => assert_eq!(
@@ -23798,6 +26931,11 @@ fn promotion_view_is_read_only_and_budgeted() {
                 lines[0].starts_with("promote error: cgwalters-forge/composefs-rs#34:"),
                 "{lines:?}"
             ),
+            "held and unread" => {
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                assert!(lines[0].ends_with(expected), "{lines:?}");
+                assert!(lines[1].starts_with("promote error: cgwalters-forge/composefs-rs#35:"));
+            }
             _ => assert_eq!(
                 lines,
                 [format!(
@@ -23805,6 +26943,98 @@ fn promotion_view_is_read_only_and_budgeted() {
                 )],
                 "{case}"
             ),
+        }
+    }
+}
+
+/// Several holds: the earliest proved approval is the oldest, ties go to
+/// repository then number. Without a verified approval a hold does not count.
+#[test]
+fn promotion_holds_summary_names_the_oldest_approval() {
+    use crate::promote::awaiting::Facts;
+    let now = at("2026-10-25T00:00:00Z");
+    let facts = |hours: Option<i64>, preparing| Facts {
+        approved_at: hours.map(|h| now - time::Duration::hours(h)),
+        incomplete: false,
+        preparing,
+    };
+    for (holds, incomplete, expected) in [
+        (vec![], false, ""),
+        (
+            vec![],
+            true,
+            ", promote held 0 (publication prep 0, refused 0; evaluation incomplete)",
+        ),
+        (vec![("o/b", 2, facts(None, false))], false, ""),
+        (
+            vec![("o/b", 2, facts(Some(5), true))],
+            false,
+            ", promote held 1 (publication prep 1, refused 0), oldest o/b#2 approved 5h00m ago",
+        ),
+        (
+            vec![
+                ("o/b", 9, facts(Some(30), true)),
+                ("o/b", 3, facts(Some(80), false)),
+                ("o/a", 7, facts(Some(80), false)),
+                ("o/a", 1, facts(None, false)),
+                ("o/a", 4, facts(Some(2), true)),
+            ],
+            true,
+            ", promote held 4 (publication prep 2, refused 2; evaluation incomplete), oldest o/a#7 approved 3d08h ago",
+        ),
+    ] {
+        let mut summary = promote::Holds {
+            incomplete,
+            ..Default::default()
+        };
+        for (repo, number, facts) in &holds {
+            summary.note((repo, *number), facts, now);
+        }
+        assert_eq!(summary.summary(), expected, "{holds:?}");
+    }
+}
+
+#[test]
+fn promotion_command_keeps_its_gate_budget() {
+    use crate::promote::tests::{
+        awaiting_pull, awaiting_ready, awaiting_scenario, command_awaiting,
+    };
+    let (mut replay, cfg) = awaiting_scenario();
+    command_awaiting(&mut replay, "2026-10-24T00:00:00Z");
+    awaiting_ready(&mut replay);
+    let run = |replay: &Replay, limit| {
+        let bounds = Bounds::new(limit, Instant::now() + Duration::from_secs(60));
+        let budget = Budget {
+            inner: replay,
+            bounds: &bounds,
+        };
+        (
+            promote::view(&budget, &cfg, replay.now),
+            bounds.spent().requests,
+        )
+    };
+    // The same gates run for a command on a ready PR, without a draft timeline.
+    awaiting_pull(&mut replay)["draft"] = json!(false);
+    let ((expected, errors, holds), requests) = run(&replay, PASS_REQUEST_LIMIT);
+    assert_eq!(errors, 0, "{expected:?}");
+    assert_eq!(
+        expected,
+        ["promote awaiting cgwalters-forge/composefs-rs#34: ready to publish"]
+    );
+    assert!(!holds.unwrap().incomplete);
+
+    awaiting_pull(&mut replay)["draft"] = json!(true);
+    for timeline in [json!([]), json!({"malformed":true})] {
+        answer(&mut replay, "/issues/34/timeline")["body"] = timeline;
+        // Budget exactly the existing gates, then leave ample room to prove
+        // an optional read is not attempted even when it would fit.
+        for limit in [requests + WRITE_RESERVE, PASS_REQUEST_LIMIT] {
+            let ((lines, errors, holds), spent) = run(&replay, limit);
+            assert_eq!((lines, errors, spent), (expected.clone(), 0, requests));
+            assert_eq!(
+                holds.unwrap().summary(),
+                ", promote held 0 (publication prep 0, refused 0; evaluation incomplete)"
+            );
         }
     }
 }
@@ -23902,7 +27132,7 @@ fn promotion_provenance_distinguishes_missing_authorship_from_unreadable_evidenc
             inner: &replay,
             bounds: &bounds,
         };
-        let (lines, failures) = promote::view(&budget, &cfg, replay.now);
+        let (lines, failures, _) = promote::view(&budget, &cfg, replay.now);
         let unreadable = matches!(case, "malformed" | "truncated");
         assert_eq!(failures, usize::from(unreadable), "{case}: {lines:?}");
         assert!(
@@ -23931,6 +27161,15 @@ fn applying_pass_never_publishes_promotion_candidates() {
         forge.replay.requests.extend(promotion.requests);
         let report = apply(&forge, &settings);
         assert_eq!(report.failures, usize::from(bad_read), "{:?}", report.lines);
+        assert!(
+            report.summary_line().contains(if bad_read {
+                ", promote held 0 (publication prep 0, refused 0; evaluation incomplete)"
+            } else {
+                ", promote held 1 (publication prep 1, refused 0), oldest cgwalters-forge/composefs-rs#34 approved "
+            }),
+            "{}",
+            report.summary_line()
+        );
         assert!(
             report.lines.iter().any(|l| l.starts_with(if bad_read {
                 "promote error:"
@@ -24397,6 +27636,58 @@ fn notifications_run_without_followed_repositories_and_report_denied_reads() {
     }
 }
 
+/// A midstream fork with issues disabled stages its upstream's direction in
+/// the tracker: `trackingRepo` where set, else `dispatchRepo`
+/// (agent-board#1157); the pass says so, and the poll's intake routes name
+/// the same repository.
+#[test]
+fn stage_direction_uses_fork_issue_availability_not_destination() {
+    const FORK: &str = "cgwalters-forge/fork";
+    for (setting, tracker, has_issues) in [
+        (json!({}), "cgwalters-forge/tracker", false),
+        (
+            json!({"trackingRepo": "cgwalters-forge/issues"}),
+            "cgwalters-forge/issues",
+            false,
+        ),
+        (json!({"trackingRepo": FORK}), FORK, true),
+    ] {
+        let mut recorded = replay();
+        let since = (recorded.now - time::Duration::days(2) - time::Duration::minutes(10))
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        for query in intake_queries(&since) {
+            recorded.requests.push(json!({"request": {"get": format!("{API_ROOT}search/issues?q={query}&sort=updated&order=asc&per_page=20&page=1")},
+                "answer": {"status": 200, "link": null, "body": {"items": [], "total_count": 0, "incomplete_results": false}}}));
+        }
+        recorded.requests.push(json!({"request": {"get": format!("{API_ROOT}orgs/cgwalters-forge/repos?per_page=100")},
+            "answer": {"status": 200, "link": null, "body": [{"full_name": FORK, "topics": ["bot-midstream"]}]}}));
+        recorded.requests.push(
+            json!({"request": {"get": format!("{API_ROOT}repos/{FORK}")},
+            "answer": {"status": 200, "link": null, "body": {"full_name": FORK, "fork": true,
+                "has_issues": has_issues, "parent": {"full_name": "upstream/project"}}}}),
+        );
+        followed(&mut recorded, (FORK, 1), json!({}), json!([]));
+        let mut settings = json!({"wip": 0, "notifications": true, "pr": {"fixPools": ["claude"]},
+            "midstream": {"owner": "cgwalters-forge", "topic": "bot-midstream"}});
+        (settings.as_object_mut().unwrap()).extend(setting.as_object().unwrap().clone());
+        let config = config(settings);
+        let report = preview(&config, &recorded);
+        assert_eq!(report.failures, 0, "{setting}: {:?}", report.lines);
+        assert_eq!(
+            report.lines.contains(&format!(
+                "notifications: the midstream fork of upstream/project has issues disabled; its direction is staged in {tracker}"
+            )),
+            !has_issues,
+            "{setting}, has_issues={has_issues}: {:?}",
+            report.lines
+        );
+        assert_eq!(config.poll(None).tracking_repo, tracker, "{setting}");
+    }
+}
+
 /// An operator answer must be read before PR activity even when scheduling's
 /// reservation is larger than the pass's entire remaining budget (#876).
 #[test]
@@ -24653,7 +27944,7 @@ fn notification_routes_require_verified_unambiguous_fork_parents() {
             false,
         ),
         (200, json!({"full_name": "o/fork", "fork": true}), false),
-        // Issues disabled: staged in the dispatch repository instead.
+        // Issues disabled: staged in the tracking repository instead.
         (
             200,
             json!({"full_name": "o/fork", "fork": true, "has_issues": false, "parent": {"full_name": "upstream/project"}}),
@@ -24665,12 +27956,15 @@ fn notification_routes_require_verified_unambiguous_fork_parents() {
             json!({"request": {"get": format!("{API_ROOT}repos/o/fork")},
             "answer": {"status": status, "body": body}}),
         );
-        let routes = midstream::routes(&recorded, &["o/fork".into()], "o/tracker");
+        let routes = midstream::routes(&recorded, &["o/fork".into()], &["O/Fork".into()]);
         assert_eq!(routes.is_ok(), valid, "{status} {body}: {routes:?}");
         if valid && body["fork"] == true {
             let staging = match body["has_issues"] == false {
-                true => "o/tracker",
-                false => "o/fork",
+                true => poll::IntakeRoute::Fallback {
+                    fork: "o/fork".into(),
+                    work: true,
+                },
+                false => poll::IntakeRoute::Direct("o/fork".into()),
             };
             let routes = routes.unwrap();
             assert_eq!(routes.staging["upstream/project"], staging);
@@ -24704,19 +27998,12 @@ fn notification_routes_require_verified_unambiguous_fork_parents() {
         recorded.requests.push(json!({"request": {"get": format!("{API_ROOT}repos/{repo}")},
             "answer": {"status": 200, "body": {"full_name": repo, "fork": true, "parent": {"full_name": "upstream/project"}}}}));
     }
-    assert!(
-        midstream::routes(
-            &recorded,
-            &["o/fork".into(), "o/another".into()],
-            "o/tracker"
-        )
-        .is_err()
-    );
+    assert!(midstream::routes(&recorded, &["o/fork".into(), "o/another".into()], &[]).is_err());
     assert!(
         midstream::routes(
             &recorded,
             &vec!["o/fork".into(); POLL_REPOSITORY_LIMIT + 1],
-            "o/tracker"
+            &[]
         )
         .is_err()
     );
@@ -24734,8 +28021,14 @@ fn authored_priority_maps_forks_not_staging() {
         "answer": {"status": 200, "body": {"full_name": "o/fork", "fork": true,
             "has_issues": false, "parent": {"full_name": "Upstream/Project"}}}}),
     );
-    let routes = midstream::routes(&recorded, &["o/fork".into()], "o/tracker").unwrap();
-    assert_eq!(routes.staging["upstream/project"], "o/tracker");
+    let routes = midstream::routes(&recorded, &["o/fork".into()], &[]).unwrap();
+    assert_eq!(
+        routes.staging["upstream/project"],
+        poll::IntakeRoute::Fallback {
+            fork: "o/fork".into(),
+            work: false
+        }
+    );
     for (named, expected) in [
         ("o/fork", &["o/fork", "upstream/project"][..]),
         ("o/tracker", &["o/tracker"]),
@@ -25054,7 +28347,10 @@ fn labelled_drafts_publish_one_group_on_successive_passes() {
         let snapshot = holds::parse(&published).unwrap();
         let asks = snapshot["needs_you"]["items"].as_array().unwrap();
         let group = asks.iter().find(|a| a["source"] == "reviews").unwrap();
-        assert_eq!(group["ask"], "agentic-job: 2 drafts to inspect and promote");
+        assert_eq!(
+            group["ask"],
+            "agentic-job: inspect 2 drafts; mark ready only if complete"
+        );
         assert_eq!(group["group"]["numbers"], json!([9, 10]));
         if let Some(previous) = &previous {
             assert_eq!(group, previous);
@@ -25086,7 +28382,7 @@ fn labelled_drafts_publish_one_group_on_successive_passes() {
     let drafts = reviews.iter().find(|a| a["action"]["number"] == 9).unwrap();
     assert_eq!(
         drafts["ask"],
-        "agentic-job: 1 drafts to inspect and promote"
+        "agentic-job: inspect 1 draft; mark ready only if complete"
     );
     assert_eq!(drafts["group"]["numbers"], json!([9]));
     let ready = reviews
@@ -28781,7 +32077,11 @@ fn apply_starts_reviews_by_priority_within_wip() {
         };
         let mode = (Mode::Actions(&own()), limits);
         let now = forge.replay.now;
-        let report = block(run(&forge, &forge, &config, State::default(), mode, now)).unwrap();
+        let state = State {
+            share_cursor: Some("cgwalters-forge/agentic-job".into()),
+            ..State::default()
+        };
+        let report = block(run(&forge, &forge, &config, state, mode, now)).unwrap();
         assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
         let (said, wrote) = review_steps(&forge, &report);
         assert_eq!(said, lines, "{name}: {:#?}", report.lines);
@@ -28958,8 +32258,8 @@ fn apply_sends_a_review_start_once() {
             8,
             2,
             vec![
-                start("cgwalters-forge/agentic-job#9", "started on claude"),
                 wait.clone(),
+                start("cgwalters-forge/agentic-job#9", "started on claude"),
             ],
             vec!["start cgwalters-forge/agentic-job#9"],
         ),
@@ -28967,7 +32267,7 @@ fn apply_sends_a_review_start_once() {
             "and it holds a slot of wip",
             WIP_BASE + 1,
             2,
-            vec![start("cgwalters-forge/agentic-job#9", &full), wait],
+            vec![wait, start("cgwalters-forge/agentic-job#9", &full)],
             vec![],
         ),
         (
@@ -28975,8 +32275,8 @@ fn apply_sends_a_review_start_once() {
             8,
             15,
             vec![
-                start("cgwalters-forge/agentic-job#9", "started on claude"),
                 person,
+                start("cgwalters-forge/agentic-job#9", "started on claude"),
             ],
             vec!["start cgwalters-forge/agentic-job#9"],
         ),
@@ -29014,8 +32314,8 @@ fn apply_sends_a_review_start_once() {
         assert_eq!(report.failures, 0, "{name}: {:#?}", report.lines);
         let (said, wrote) = review_steps(&forge, &report);
         let lines = [
-            start("cgwalters-forge/agentic-job#9", &done),
             start(tracker, &done),
+            start("cgwalters-forge/agentic-job#9", &done),
         ];
         assert_eq!(said, lines, "{name}: {:#?}", report.lines);
         assert!(wrote.is_empty(), "{name}: {wrote:?}");
@@ -29473,6 +32773,27 @@ fn focus_epic_goes_first_and_the_rest_spill_over() {
             );
         }
         assert_eq!(report.failures, failures, "{name}: {:#?}", report.lines);
+    }
+}
+
+#[test]
+fn issue_fact_reads_have_distinct_operations() {
+    let mut forge = Forge::new(None, false);
+    sub_issue(&mut forge.replay, "cgwalters-forge/review", "cgwalters");
+    focus_read(&mut forge.replay, "OPEN");
+    let config = config(
+        json!({"epics": {"repository": TRACKER, "inWorkRepositories": true,
+        "focus": "cgwalters-forge/review#135"}}),
+    );
+
+    let report = apply(&forge, &config);
+    assert_eq!(report.failures, 0, "{:#?}", report.lines);
+    let operations = &report.spent.by_operation;
+    for key in ["epics/IssueFacts", "schedule/FreshIssueFacts"] {
+        let row = operations
+            .get(key)
+            .unwrap_or_else(|| panic!("missing {key}: {operations:?}"));
+        assert_eq!((row.0, row.5), (1, 1), "{key}");
     }
 }
 

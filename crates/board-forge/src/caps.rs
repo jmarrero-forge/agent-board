@@ -1,5 +1,5 @@
 //! Per-pass caps on what `agent-board pass` starts and writes
-//! (docs/pass.md#order-and-effects): `--max-dispatch` and `--max-writes`.
+//! (docs/pass/order.md#order-and-effects): `--max-dispatch` and `--max-writes`.
 //!
 //! The unit is a step, not a request: a fix round's claim, marker and
 //! dispatch are one dispatch, and a stop's label and marker are one write.
@@ -57,6 +57,8 @@ impl Limits {
 pub struct Caps {
     limits: Limits,
     dispatched: Cell<usize>,
+    // Display only; shared by the approved search and ordinary PR walk.
+    pub(crate) stalled_head_reports: Cell<usize>,
     written: Cell<usize>,
     held: Cell<usize>,
 }

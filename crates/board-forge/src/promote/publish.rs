@@ -8,7 +8,8 @@
 //! upstream commit they were validated or replayed on, and a publication is
 //! resumed, confirmed or skipped only while it records exactly the approved
 //! commits and upstream still contains that commit; an older receipt without
-//! that record only for a direct publication the current comparison proves.
+//! that record only for a direct publication the current comparison proves,
+//! or, once confirmed, one whose trees match a replay of the approved commits.
 //! A candidate that holds never stops the candidates after it.
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,67 @@ fn recorded_onto(
     Ok((onto, tip))
 }
 
+/// Bound the Git replay used to validate a confirmed receipt without a cut.
+const MIGRATION_COMMITS: usize = 10;
+
+/// A confirmed receipt written before receipts recorded a cut: rebuild it from
+/// upstream's comparison of the published head. The publication's commits must
+/// form one chain on an upstream commit. Return its base and immutable commit
+/// IDs for Git to check against a replay.
+fn migration_range(
+    client: &impl Rest,
+    target: &pass::promote::Fork,
+    record: &handoff::Record,
+    range: &Range,
+) -> Result<(String, Vec<String>)> {
+    const HOLD: &str = "confirmed publication does not record the approved commits";
+    let own = range.commits.shas();
+    hold!(
+        own.len() <= MIGRATION_COMMITS,
+        "{HOLD}, and its {} commits exceed the {MIGRATION_COMMITS} a migration compares; inspect and migrate it manually",
+        own.len()
+    );
+    let published = &record.published_oid;
+    let compare = comparison(
+        client,
+        &format!(
+            "repos/{}/compare/{}...{published}",
+            target.upstream, range.base
+        ),
+        published,
+    )?;
+    ensure!(
+        compare["base_commit"]["sha"] == range.base.as_str(),
+        "publication comparison base mismatch"
+    );
+    let onto = compare["merge_base_commit"]["sha"]
+        .as_str()
+        .context("missing publication merge base")?;
+    let rows = compare["commits"]
+        .as_array()
+        .context("missing publication commits")?;
+    hold!(
+        rows.len() == own.len(),
+        "{HOLD}: it carries {} commits beyond upstream, not the PR's {}; inspect and migrate it manually",
+        rows.len(),
+        own.len()
+    );
+    let mut parent = onto;
+    let mut shas = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sha = row["sha"].as_str().context("invalid publication commit")?;
+        hold!(
+            row["parents"]
+                .as_array()
+                .is_some_and(|p| p.len() == 1 && p[0]["sha"] == parent),
+            "{HOLD}, and its commits are not one chain on upstream; inspect and migrate it manually"
+        );
+        shas.push(sha.to_owned());
+        parent = sha;
+    }
+    Ok((onto.to_owned(), shas))
+}
+
 /// What the candidate's receipt records, once the bot is known to have
 /// written it and nobody else to have edited it.
 enum Receipt {
@@ -72,6 +134,8 @@ enum Step {
     Line(String),
     /// The cap cannot cover this candidate's step; the invocation ends.
     Held(String),
+    /// A legacy check is optional; try it after all regular candidates.
+    Legacy,
     Publish(Box<Prepared>),
 }
 
@@ -109,6 +173,8 @@ struct Prepared {
     fresh: Value,
     /// The head the operator approved; approval and the receipt name it.
     head: String,
+    /// The operator's deciding reviews that authorized `head`.
+    reviews: Vec<Decision>,
     /// When `head` was first pushed: the fork base must not move after it.
     introduced: OffsetDateTime,
     /// What the receipts record of the publication.
@@ -167,7 +233,9 @@ pub(super) fn apply_with<C: Rest + Transport>(
                 .is_some_and(|s| s.eq_ignore_ascii_case(&config.bot)),
             "publication credential must authenticate as configured bot"
         );
-        for (repo, target) in &targets(client, config)? {
+        let targets = targets(client, config)?;
+        let mut legacy = Vec::new();
+        for (repo, target) in &targets {
             // Reuse the pass's bounded hint query: ordinary waiting drafts
             // spend no per-PR reads. Hints never replace fresh authorization.
             let candidates = awaiting::candidates(client, config, repo).with_context(|| {
@@ -200,7 +268,7 @@ pub(super) fn apply_with<C: Rest + Transport>(
                         .is_some_and(|n| candidates.contains(&n))
                 })
                 .collect();
-            for (index, pull) in pulls.iter().enumerate() {
+            for (index, pull) in pulls.into_iter().enumerate() {
                 let number = pull["number"].as_u64().context("invalid pull number")?;
                 let pending = || {
                     format!(
@@ -210,30 +278,78 @@ pub(super) fn apply_with<C: Rest + Transport>(
                 };
                 // A candidate that cannot be published holds alone, before any
                 // write; the candidates after it are still read this invocation.
-                let prepared =
-                    match prepare(client, config, (repo, target), pull, now, max_writes, git) {
-                        Ok(Step::Publish(prepared)) => prepared,
-                        Ok(Step::Line(line)) => {
-                            lines.push(line);
-                            continue;
+                let prepared = match prepare(
+                    client,
+                    config,
+                    (repo, target),
+                    (&pull, false),
+                    now,
+                    max_writes,
+                    git,
+                ) {
+                    Ok(Step::Publish(prepared)) => prepared,
+                    Ok(Step::Legacy) => {
+                        legacy.push((repo, target, pull));
+                        continue;
+                    }
+                    Ok(Step::Line(line)) => {
+                        lines.push(line);
+                        continue;
+                    }
+                    Ok(Step::Held(line)) => {
+                        lines.push(line);
+                        return Ok(());
+                    }
+                    Err(error) if pass::budget_spent(&error) => {
+                        return Err(error.context(pending()));
+                    }
+                    Err(error) => {
+                        if error.is::<ScopeFailure>() {
+                            return Err(error);
                         }
-                        Ok(Step::Held(line)) => {
-                            lines.push(line);
-                            return Ok(());
-                        }
-                        Err(error) if pass::budget_spent(&error) => {
-                            return Err(error.context(pending()));
-                        }
-                        Err(error) => {
-                            if error.is::<ScopeFailure>() {
-                                return Err(error);
-                            }
-                            lines.push(format!("hold promote {repo}#{number}: {error:#}"));
-                            continue;
-                        }
-                    };
-                lines.push(publish(client, (repo, target), git, *prepared).with_context(pending)?);
+                        lines.push(format!("hold promote {repo}#{number}: {error:#}"));
+                        continue;
+                    }
+                };
+                lines.push(
+                    publish(client, config, (repo, target), git, *prepared)
+                        .with_context(pending)?,
+                );
                 return Ok(());
+            }
+        }
+        // Only use budget left over after normal publications, across all
+        // forks. Revalidate the legacy candidate rather than reusing evidence
+        // gathered before the rest of the scan.
+        for (repo, target, pull) in legacy {
+            let number = pull["number"].as_u64().context("invalid pull number")?;
+            let context = || format!("legacy receipt for {repo}#{number}");
+            match prepare(
+                client,
+                config,
+                (repo, target),
+                (&pull, true),
+                now,
+                max_writes,
+                git,
+            ) {
+                Ok(Step::Publish(prepared)) => {
+                    lines.push(
+                        publish(client, config, (repo, target), git, *prepared)
+                            .with_context(context)?,
+                    );
+                    return Ok(());
+                }
+                Ok(Step::Line(line)) => lines.push(line),
+                Ok(Step::Held(line)) => {
+                    lines.push(line);
+                    return Ok(());
+                }
+                Ok(Step::Legacy) => anyhow::bail!("legacy candidate deferred twice"),
+                Err(error) if pass::budget_spent(&error) || error.is::<ScopeFailure>() => {
+                    return Err(error.context(context()));
+                }
+                Err(error) => lines.push(format!("hold promote {repo}#{number}: {error:#}")),
             }
         }
         Ok(())
@@ -246,13 +362,13 @@ fn prepare<C: Rest + Transport>(
     client: &C,
     config: &Config,
     (repo, target): (&str, &pass::promote::Fork),
-    pull: &Value,
+    (pull, legacy_only): (&Value, bool),
     now: OffsetDateTime,
     max_writes: usize,
     git: &mut impl rewrite::Rewrite,
 ) -> Result<Step> {
     let number = pull["number"].as_u64().context("invalid pull number")?;
-    let (command, first) = validate(client, config, repo, target, pull, now, None)?;
+    let (command, first, _) = validate(client, config, repo, target, pull, now, None)?;
     // No mutation until the *entire* evidence chain has been read again,
     // including uncached policy and PR-specific provenance.
     let fresh = get(client, &format!("repos/{repo}/pulls/{number}"))?;
@@ -275,7 +391,7 @@ fn prepare<C: Rest + Transport>(
     }
     // Do not reread the fork range. Check the unchanged fork base and head,
     // then select the suffix against the fresh upstream comparison.
-    let (current, range) = validate(
+    let (current, range, reviews) = validate(
         client,
         config,
         repo,
@@ -325,6 +441,12 @@ fn prepare<C: Rest + Transport>(
         Some(r) => read_receipt(client, config, repo, number, r, comments.len())?,
         None => Receipt::Opaque,
     };
+    // Its upstream PR's own rounds own the branch now; publishing to it
+    // again would overwrite their work.
+    hold!(
+        !matches!(&recorded, Receipt::Confirmed(record) if record.handed_over),
+        "handed over to its upstream PR; nothing to publish"
+    );
     let branch_of = |branch: &str| {
         ensure!(
             branch == original_branch || publication_branch(branch),
@@ -333,22 +455,32 @@ fn prepare<C: Rest + Transport>(
         Ok(())
     };
     let mut confirmed = false;
+    let legacy = matches!(&recorded, Receipt::Confirmed(record)
+        if record.approved_oid == head && record.cut.is_none()
+            && !(range.direct && record.published_oid == head));
+    if legacy && !legacy_only {
+        return Ok(Step::Legacy);
+    }
+    hold!(
+        !legacy_only || legacy,
+        "legacy publication evidence changed; retry"
+    );
     let what = match recorded {
         Receipt::Confirmed(record) if record.approved_oid == head => {
             handoff::verify_record(repo, target, &fresh, &record)?;
             branch_of(&record.published_branch)?;
             // The same head may carry other commits under another fork base,
             // and an upstream rewind adds old upstream commits to a published
-            // range. An older receipt records neither; only a direct
-            // publication that the current comparison proves is reused.
+            // range. An older receipt records neither; prove a direct cut by
+            // comparison or verify the rewritten trees in the deferred scan.
             let onto = if record.cut.is_some() {
                 recorded_onto(client, target, record.cut.as_ref(), &range.commits)?.0
-            } else {
-                hold!(
-                    range.direct && record.published_oid == head,
-                    "confirmed publication does not record the approved commits; inspect and migrate it manually"
-                );
+            } else if range.direct && record.published_oid == head {
                 range.base.clone()
+            } else {
+                let (onto, published) = migration_range(client, target, &record, &range)?;
+                git.verify_replay(config, target, &fresh, &range.commits, &onto, &published)?;
+                onto
             };
             let existing =
                 upstream_pulls(client, &target.upstream, owner, &record.published_branch)?;
@@ -361,7 +493,18 @@ fn prepare<C: Rest + Transport>(
             Publication {
                 published: record.published_oid,
                 branch: record.published_branch,
-                base: None,
+                base: if legacy {
+                    let tip = tip_containing(client, target, &onto)?;
+                    // Containment alone is not enough: even a fast-forward
+                    // can integrate an approved commit and change the suffix.
+                    hold!(
+                        tip == range.base,
+                        "upstream base moved during legacy verification; retry"
+                    );
+                    Some(tip)
+                } else {
+                    None
+                },
                 onto,
                 rewrite: None,
                 existing: Some(pr),
@@ -566,9 +709,17 @@ fn prepare<C: Rest + Transport>(
     if max_writes < needed {
         return Ok(Step::Held(held(repo, number, needed)));
     }
+    // Keep the evaluated approval and cancellation evidence bound to the
+    // writes, across receipt handling and local Git preparation. Check it
+    // here, before the first write, so a spent request share defers the
+    // candidate before any receipt; `publish` checks again at its push and
+    // upstream PR boundaries.
+    let reviews = deciding(config, &reviews);
+    recheck_reviews(client, config, repo, number, &reviews)?;
     Ok(Step::Publish(Box::new(Prepared {
         fresh,
         head,
+        reviews,
         introduced: command.introduced,
         cut: range.commits.cut(&what.onto),
         publication,
@@ -576,6 +727,39 @@ fn prepare<C: Rest + Transport>(
         confirmed,
         receipt,
     })))
+}
+
+/// A review's identity, state, order and commit.
+type Decision = [Value; 4];
+
+/// Only the operator's non-`COMMENTED` reviews decide promotion; an edited
+/// body, a comment-only review or another author's review does not.
+fn deciding(config: &Config, reviews: &[Value]) -> Vec<Decision> {
+    reviews
+        .iter()
+        .filter(|r| {
+            r["user"]["login"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&config.operator))
+                && r["state"] != "COMMENTED"
+        })
+        .map(|r| ["id", "state", "submitted_at", "commit_id"].map(|key| r[key].clone()))
+        .collect()
+}
+
+fn recheck_reviews(
+    client: &impl Rest,
+    config: &Config,
+    repo: &str,
+    number: u64,
+    reviews: &[Decision],
+) -> Result<()> {
+    let current = pages(client, &format!("repos/{repo}/pulls/{number}/reviews"))?;
+    hold!(
+        deciding(config, &current) == reviews,
+        "review evidence changed before publication"
+    );
+    Ok(())
 }
 
 fn held(repo: &str, number: u64, needed: usize) -> String {
@@ -797,6 +981,12 @@ pub(super) fn pending(body: &str) -> Result<bool> {
     Ok(decode_pending(body)?.is_some())
 }
 
+/// A pending publication's confirmed record of the PR it updates, if any:
+/// none when `body` is no pending receipt, `Some(None)` for a first one.
+pub(super) fn pending_previous(body: &str) -> Result<Option<Option<handoff::Record>>> {
+    Ok(decode_pending(body)?.map(|record| record.previous))
+}
+
 /// A branch's head in `repo`, or none when the branch does not exist.
 fn ref_head(client: &impl Rest, repo: &str, branch: &str) -> Result<Option<String>> {
     validate_branch(branch)?;
@@ -821,6 +1011,7 @@ fn ref_head(client: &impl Rest, repo: &str, branch: &str) -> Result<Option<Strin
 /// so a failure here ends the invocation with the receipt saying why.
 fn publish<C: Rest + Transport>(
     client: &C,
+    config: &Config,
     (repo, target): (&str, &pass::promote::Fork),
     git: &mut impl rewrite::Rewrite,
     prepared: Prepared,
@@ -828,6 +1019,7 @@ fn publish<C: Rest + Transport>(
     let Prepared {
         fresh,
         head,
+        reviews,
         introduced,
         cut,
         publication,
@@ -918,10 +1110,14 @@ fn publish<C: Rest + Transport>(
             }
             Ok(())
         };
+        // A revoked approval must not move or open an upstream PR. Failing
+        // here leaves the receipt retryable, like the other boundary reads.
+        let check_reviews = || recheck_reviews(client, config, repo, number, &reviews);
         check_fork()?;
         let push = what.rewrite.as_ref().is_some_and(|r| r.push);
         if push {
             check_upstream()?;
+            check_reviews()?;
             git.publish(
                 head_repo,
                 &what.branch,
@@ -939,6 +1135,7 @@ fn publish<C: Rest + Transport>(
             "publication branch moved"
         );
         check_upstream()?;
+        check_reviews()?;
         let text = json!({"title":publication["title"], "body":publication["body"]});
         let published = if let Some(pr) = &what.existing {
             let n = pr["number"]
@@ -1061,7 +1258,7 @@ fn validate(
     pull: &Value,
     now: OffsetDateTime,
     prior: Option<rewrite::Commits>,
-) -> Result<(Command, Range)> {
+) -> Result<(Command, Range, Vec<Value>)> {
     let metadata = get(client, &format!("repos/{repo}"))?;
     let legacy = config.promote.as_ref().and_then(|settings| {
         settings
@@ -1077,7 +1274,7 @@ fn validate(
         "promotion target changed"
     );
     let number = pull["number"].as_u64().context("invalid pull number")?;
-    let command = evaluate(
+    let (command, reviews) = evaluate(
         client,
         config,
         (repo, number),
@@ -1087,7 +1284,6 @@ fn validate(
     )?;
     // An authenticated command alone must not ready a head the operator never
     // approved. A later COMMENTED review does not cancel a deciding review.
-    let reviews = pages(client, &format!("repos/{repo}/pulls/{number}/reviews"))?;
     reviews
         .iter()
         .rev()
@@ -1129,7 +1325,7 @@ fn validate(
         direct,
         base: tip.context("unpinned publication base")?,
     };
-    Ok((command, range))
+    Ok((command, range, reviews))
 }
 
 /// The upstream PR is open at the published head, from the fork's head

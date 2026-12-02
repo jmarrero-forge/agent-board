@@ -105,6 +105,19 @@ No generic update_issue, create_project, dispatch_workflow, PR mutation, reposit
 
 Until these bounds exist in agentic-job, run the board caller in preview: publish artifacts or a separately authorized review comment, not board mutations. Land the narrow bounds/handler integration as an explicit prerequisite. Never work around it with agent-side gh credentials or a generic custom output that executes arbitrary APIs.
 
+### Stalled-item diagnosis
+
+This section is the proposed contract for agent-board#1139's diagnosis slice. The pass's side for PR-head subjects with a closing-reference target is implemented as the off-by-default [stalled-head diagnosis](pass/stall-alarms.md#stalled-head-diagnosis). The Output bound below is still a prerequisite: it lives in a caller profile that does not exist yet. The rest is not implemented. The contract has to stop three things that the first attempt (agent-board#1140) ran into: review text from someone other than the operator steering a bot write, diagnosis taking a dispatch slot from primary fixes and reviews, and repeated diagnoses of the same stall using up the budget.
+
+* **Subject and deduplication.** A diagnosis covers exactly one observed subject. That is either a PR head (repository, PR number, head SHA from a receipt) or a hold class on one item (the pass's hold kind, repository, item number). The pass gives each subject key at most one diagnosis and records the key in a marker on the target issue. A new head or a different hold class is a new key. A recurrence on the same key is not.
+* **Target.** Ordinary research refuses PR targets (tracker run 44999243511). A PR diagnosis therefore targets the PR's linked issue, through a closing reference or a `Part of` line, and names the PR in the brief. If the PR has no linked issue, the pass keeps the receipt and dispatches nothing. Creating a tracking issue needs a separately reviewed path.
+* **Admission.** The diagnosis has its own per-pass cap, default 0. Its starts count against `--max-dispatch` and are admitted only after the primary fix, review and merge starts. It never takes a slot those starts could have used.
+* **Dossier.** It contains authenticated facts only: verdicts and fix-round outcomes from the operator, the bot or the configured review app, check names and conclusions, and the PR title and body, quoted as data. It contains no text from other authors and no fetched check URLs.
+* **Output.** The diagnosis runs on a dedicated tracker profile whose only outputs are one comment on the dispatched issue (a fixed destination that agentic-job checks) and noop. The comment is advisory. It names one option from a fixed menu: narrow the PR text, split the PR, close it as superseded, rebase, report a harness gap in a named repository, or ask the operator one question. The pass applies none of these. Acting on a PR, creating an issue or changing authority each needs its own reviewed path.
+* **Re-observation.** After a fix for a diagnosed class merges, later receipts and hold counts for that class are the metric. A recurrence after the fix is a new subject and gets a new diagnosis.
+
+Prerequisites, in order: verify the receipts on the reviewed caller once it enables `pr.stalledHeadReports`; add the tracker diagnosis profile; for the recurring PR-metadata class, land agent-board#1191; and coordinate the typed fix outcomes that the dossier would cite with agent-board#1119 and #1189. Other detectors, such as unchanged items and shared hold classes, need their own coverage and budgets.
+
 ## 4. Pure rules, judgment and drift repair
 
 `reconcile(snapshot, policy, now) -> plan` is pure. Plans contain stable action keys, prerequisites, reason codes, evidence references and expected relevant values; the same input yields byte-stable sorted output. A pass applies these deterministic plans itself ([architecture](architecture.md#writes)); agentic-job's independent check/apply is for agent output, and a model cannot obtain controller-only permissions merely by naming a deterministic rule.
@@ -128,7 +141,7 @@ complete inventory. A partial or redacted response blocks actions depending on
 missing facts; 404 is unknown, not proof of completion. Honor rate limits and expose
 stale coverage. No cursor can permanently exempt an invariant.
 
-The five tracker#405 drift cases become explicit construction/repair contracts. Their Status targets predate derived Status ([architecture](architecture.md#status)); where they differ, the pass's [stage 5](pass.md#order-and-effects) is what runs.
+The five tracker#405 drift cases become explicit construction/repair contracts. Their Status targets predate derived Status ([architecture](architecture.md#status)); where they differ, the pass's [stage 5](pass/order.md#order-and-effects) is what runs.
 
 1. **Missing status and never-triaged work.** Every enrollment plan includes Triage and Turn=Coordinator. Adding a project item and setting fields are separate API steps, so null is temporarily possible; the null rule repairs it on every pass. Triage older than 24 hours generates a health alert, never automatic execution. Agent failure does not turn Triage into Todo.
 2. **Done with an open issue.** Accepted completion produces closure and terminal status as resumable actions. Done alone is not permission to close: require designated accepted results or an authenticated completion/cancellation decision. Unsupported Done is returned to an evidence-derived nonterminal state with an alert. Failed closure remains visible; archiving does not hide it.
@@ -214,7 +227,7 @@ only for `COMPLETED`, Cancelled for `NOT_PLANNED`; an unknown reason blocks repa
 Every target status must exist unambiguously in the snapshot schema; a snapshot
 marked `status_field_absent` (a Forgejo label board) gets no Status repairs. Both
 the observed status and issue state, plus the closure reason, are captured as
-preconditions. The pass's Status stage ([pass](pass.md#order-and-effects))
+preconditions. The pass's Status stage ([pass](pass/order.md#order-and-effects))
 replaces these plans as the board's Status writer. Incomplete
 snapshot coverage blocks all repairs; incomplete item fields block that item's
 repairs. Closed issues are classified before the missing-status rule, avoiding
@@ -270,7 +283,7 @@ This is a design, not implemented or live-tested behavior. Research used public 
 - **A, distribution:** decide later. Build the binary as `agent-board`, usable as a gh extension locally; pick how it is distributed when there is something to install.
 - **B, authority:** the strict four mutation types: project field edits, creating issues, closing issues, and typed requests to other jobs. Whose turn it is lives in a project field. No comments, assignees or sub-issue links from the agent yet.
 - **C, test credential:** a fine-grained token for the bot account that reaches only the staging organization, https://github.com/cgwalters-forge-stage, stored by cgwalters as an Actions environment secret. That organization exists and the bot is an owner; creating and deleting a Project v2 there with the bot's token was verified by hand. Tests never touch cgwalters-forge.
-- **D, autonomy:** one worker slot, finite per-run and per-period ceilings, missing usage data blocks new work, and his approval before each run starts and before any destructive downstream request. Changed 2026-10-11 ([agent-board#27](https://github.com/cgwalters-forge/agent-board/issues/27)): runs started by the [tracker polling job](https://github.com/cgwalters-forge/tracker#the-pull-request-poll) within its fixed bounds (our repositories, at most 2 fix rounds per pull request, auto-merge only on review success and green required checks) need no per-run approval.
+- **D, autonomy:** one worker slot, finite per-run and per-period ceilings, missing usage data blocks new work, and his approval before each run starts and before any destructive downstream request. Changed 2026-10-11 ([agent-board#27](https://github.com/cgwalters-forge/agent-board/issues/27)): runs started by the [tracker polling job](https://github.com/cgwalters-forge/tracker#the-pull-request-poll) within its fixed bounds (our repositories, at most 2 fix rounds per pull request, auto-merge only on review success and green required checks) need no per-run approval. Changed 2026-11-22 ([agent-board#1141](https://github.com/cgwalters-forge/agent-board/issues/1141)): the fix-round bound is the caller's configured `fixRounds`, at most 5, each round with the same checks.
 
 The [architecture](architecture.md) records the operator's decisions of 23 October 2026, which replace these where they differ.
 

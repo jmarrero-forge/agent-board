@@ -35,6 +35,13 @@ pub(crate) fn plan_epic_marker() -> String {
 /// The tag of the hidden line after it in the record of a plan the pass
 /// wrote with the operator's direction: `<!-- agent-board-direction: HASH -->`.
 pub const DIRECTION_MARKER: &str = "agent-board-direction";
+
+/// The tag of the hidden line in the record of a run started from another
+/// pull request's head: `<!-- agent-board-stacked: N -->`, N that pull
+/// request. Its run's inputs name that base, so the pass never re-runs it
+/// on its own; a plan the pass stacked (`stackHeld`) says so nowhere else.
+pub const STACKED_MARKER: &str = "agent-board-stacked";
+
 /// The info string of the fence a triage run's answer puts its verdict in:
 /// ```` ```schedule-triage ```` around `{"verdict": "done"}`, as tracker's
 /// scheduler asked for it and the supervisor reads it.
@@ -106,7 +113,18 @@ const FIELDS: &[&str] = &[
     "brief",
     "stacks_on",
     "past_cap",
+    "ci_repair",
+    "members",
 ];
+
+/// Items a multi-item implement plan names besides its own `item`: six in
+/// all, as agentic-job#4312's six superseded pull requests were.
+pub const MEMBER_LIMIT: usize = 5;
+
+/// Why a plan with `members` never starts: no caller takes such a run, and
+/// starting it as an ordinary one-item run would drop its members.
+pub const MEMBERS_UNSUPPORTED: &str = "its members need a caller that takes a multi-item \
+     implement run (agent-board#1082), and none does yet; it is not started as a one-item run";
 
 /// A plan's pool: lowercase letters, digits, `-` and `_`, led by a letter or digit.
 pub(crate) fn valid_pool(pool: &str) -> bool {
@@ -161,6 +179,53 @@ pub struct JobPlan {
     /// pass's `openPrCap`: the coordinator's override, logged by the pass
     /// ([`PAST_CAP_LIMIT`] characters, one line).
     pub past_cap: Option<String>,
+    /// This implement run repairs its repository's red CI: with the pass's
+    /// `ciRepair`, it starts only under that repository's one CI repair
+    /// claim ([`crate::pass::ci_repair`]). Only `true` is accepted.
+    pub ci_repair: bool,
+    /// The other items of a multi-item implement run, in order, in `repo`
+    /// (agent-board#1082): issues it also does and pull requests it
+    /// supersedes. Empty for an ordinary plan; a plan with any is held
+    /// ([`MEMBERS_UNSUPPORTED`]).
+    pub members: Vec<Member>,
+}
+
+/// One more item of a multi-item implement plan, written
+/// `{"issue": N}` or `{"pull": N}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    /// An issue this run also does.
+    Issue(u64),
+    /// A pull request this run supersedes. Naming it authorizes nothing:
+    /// closing it and waiving its overlap are left to agent-board#1081.
+    Pull(u64),
+}
+
+impl Member {
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Issue(n) | Self::Pull(n) => n,
+        }
+    }
+
+    fn from_json(value: &Value) -> Result<Self> {
+        let only = value
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.iter().next());
+        let Some((key, number)) = only else {
+            bail!("plan member must be one {{\"issue\": N}} or {{\"pull\": N}}");
+        };
+        let number = number
+            .as_u64()
+            .filter(|n| (1..1 << 53).contains(n))
+            .with_context(|| format!("plan member {key:?} is not a positive number"))?;
+        match key.as_str() {
+            "issue" => Ok(Self::Issue(number)),
+            "pull" => Ok(Self::Pull(number)),
+            _ => bail!("plan member {key:?} is not issue or pull"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +365,51 @@ impl JobPlan {
                 Some(why.trim().to_owned())
             }
         };
+        let ci_repair = match object.get("ci_repair") {
+            None => false,
+            Some(value) => {
+                ensure!(value == true, "plan ci_repair must be true or omitted");
+                ensure!(kind == "implement", "plan ci_repair needs kind implement");
+                // The claim is the work repository's, and its pull request
+                // is the issue's own: a staged or stacked run has neither.
+                ensure!(
+                    target_repo.is_none() && stacks_on.is_none(),
+                    "plan ci_repair does not support target_repo or stacks_on"
+                );
+                true
+            }
+        };
+        let members = match object.get("members") {
+            None => Vec::new(),
+            Some(value) => {
+                let list = value.as_array().context("plan members is not a list")?;
+                ensure!(
+                    (1..=MEMBER_LIMIT).contains(&list.len()),
+                    "plan members must list 1 to {MEMBER_LIMIT} items"
+                );
+                ensure!(kind == "implement", "plan members needs kind implement");
+                // One run in one repository, on main: a staged, stacked or
+                // CI repair run has its own single-item protocol.
+                ensure!(
+                    target_repo.is_none() && stacks_on.is_none() && !ci_repair,
+                    "plan members does not support target_repo, stacks_on or ci_repair"
+                );
+                let members = list
+                    .iter()
+                    .map(Member::from_json)
+                    .collect::<Result<Vec<_>>>()?;
+                // Issues and pull requests share one number space.
+                let mut seen = std::collections::BTreeSet::from([item]);
+                for member in &members {
+                    ensure!(
+                        seen.insert(member.number()),
+                        "plan members names #{} twice or as the plan's item",
+                        member.number()
+                    );
+                }
+                members
+            }
+        };
         Ok(Self {
             repo: repo.into(),
             target_repo,
@@ -311,7 +421,19 @@ impl JobPlan {
             brief: brief.into(),
             stacks_on,
             past_cap,
+            ci_repair,
+            members,
         })
+    }
+
+    /// Refuses a plan with `members`, which nothing may start yet
+    /// ([`MEMBERS_UNSUPPORTED`]).
+    fn check_members(&self) -> Result<()> {
+        ensure!(
+            self.members.is_empty(),
+            "plan names members: {MEMBERS_UNSUPPORTED}"
+        );
+        Ok(())
     }
 
     pub fn work_repository(&self) -> &str {
@@ -365,6 +487,7 @@ impl JobPlan {
     /// Refuses a route or base [`Self::dispatch_request`] would not send.
     fn check_start(&self, target: &Target, base: Option<&str>) -> Result<()> {
         target.validate()?;
+        self.check_members()?;
         ensure!(
             base.is_some() == self.stacks_on.is_some(),
             "a base branch is sent for a stacked plan only, and always for one"
@@ -421,15 +544,55 @@ pub struct Comment {
 /// back to an older plan its writer meant to replace. That includes a writer's
 /// comment edited by someone else to no longer hold a plan: it is weighed
 /// before fences are, so removing a plan's fence cannot revive the one before.
+///
+/// A plan with `members` is an error here too, as an unknown field was before
+/// them, so no reader that predates them takes it for a one-item plan; only
+/// [`newest_plan_with_members`] admits one.
 pub fn newest_plan<'a>(
     comments: &'a [Comment],
     writers: &[&str],
 ) -> Result<(JobPlan, &'a Comment)> {
-    let newest = newest_fenced(comments, writers, PLAN_FENCE)?;
-    let plan = JobPlan::from_comment(&newest.body)
-        .with_context(|| format!("newest plan {}", newest.url))?
-        .context("plan fence vanished")?;
+    let (plan, newest) = newest_plan_with_members(comments, writers)?;
+    plan.check_members()
+        .with_context(|| format!("newest plan {}", newest.url))?;
     Ok((plan, newest))
+}
+
+/// [`newest_plan`], but a plan with `members` too, for the pass to record
+/// and hold it ([`MEMBERS_UNSUPPORTED`]).
+pub(crate) fn newest_plan_with_members<'a>(
+    comments: &'a [Comment],
+    writers: &[&str],
+) -> Result<(JobPlan, &'a Comment)> {
+    let newest = newest_fenced(comments, writers, PLAN_FENCE)?;
+    Ok((parse_plan(newest)?, newest))
+}
+
+/// Only implement plans can carry a stack. Skip valid plans of other kinds,
+/// but do not fall back past a malformed or foreign-edited plan: it could
+/// have replaced an implement plan, including by removing its fence. A plan
+/// with `members` is an error, as for [`newest_plan`].
+pub(crate) fn newest_implement_plan(
+    comments: &[Comment],
+    writers: &[&str],
+) -> Result<Option<JobPlan>> {
+    let Some(newest) = newest_fenced_matching(comments, writers, PLAN_FENCE, |comment| {
+        !JobPlan::from_comment(&comment.body)
+            .is_ok_and(|p| p.is_some_and(|p| p.kind != "implement"))
+    })?
+    else {
+        return Ok(None);
+    };
+    let plan = parse_plan(newest)?;
+    plan.check_members()
+        .with_context(|| format!("newest plan {}", newest.url))?;
+    Ok(Some(plan))
+}
+
+fn parse_plan(newest: &Comment) -> Result<JobPlan> {
+    JobPlan::from_comment(&newest.body)
+        .with_context(|| format!("newest plan {}", newest.url))?
+        .context("plan fence vanished")
 }
 
 /// Durable introduction on the pass's single invalid-plan repair request.
@@ -482,15 +645,27 @@ pub(crate) fn newest_fenced<'a>(
     writers: &[&str],
     fence: &str,
 ) -> Result<&'a Comment> {
+    newest_fenced_matching(comments, writers, fence, |_| true)?
+        .with_context(|| format!("no plan on this issue from an accepted writer ({fence})"))
+}
+
+fn newest_fenced_matching<'a>(
+    comments: &'a [Comment],
+    writers: &[&str],
+    fence: &str,
+    relevant: impl Fn(&Comment) -> bool,
+) -> Result<Option<&'a Comment>> {
     for writer in writers {
         ensure!(is_github_login(writer), "invalid login {writer:?}");
     }
-    let newest = comments
+    let Some(newest) = comments
         .iter()
-        .filter(|c| weighed(c, writers, fence))
+        .filter(|c| weighed(c, writers, fence) && (foreign_edit(c, writers) || relevant(c)))
         // max_by_key keeps the last of equals: the later comment wins a tie.
         .max_by_key(|c| c.changed)
-        .with_context(|| format!("no plan on this issue from an accepted writer ({fence})"))?;
+    else {
+        return Ok(None);
+    };
     ensure!(
         !foreign_edit(newest, writers),
         "newest plan {} was last edited by {}, who may not write plans",
@@ -500,7 +675,7 @@ pub(crate) fn newest_fenced<'a>(
             .as_deref()
             .unwrap_or("an unidentified account")
     );
-    Ok(newest)
+    Ok(Some(newest))
 }
 
 fn trusted(writers: &[&str], login: &Option<String>) -> bool {
@@ -866,6 +1041,14 @@ pub(crate) fn recorded_direction(record: &str) -> Option<&str> {
         .find_map(|l| l.strip_prefix(prefix.as_str())?.strip_suffix(" -->"))
 }
 
+/// The pull request a dispatch record's run was stacked on ([`STACKED_MARKER`]).
+pub(crate) fn recorded_stack(record: &str) -> Option<&str> {
+    let prefix = format!("<!-- {STACKED_MARKER}: ");
+    record
+        .lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str())?.strip_suffix(" -->"))
+}
+
 /// The comments by `logins` that record dispatching `plan`, oldest first.
 /// Only the writers' count, so a visitor cannot block a plan with a copied
 /// marker, while an operator's dispatch with their own token still holds off
@@ -1075,6 +1258,10 @@ pub struct Scheduled<'a> {
     /// The topic-admitted midstream forks stage 2 read: an implement or fix
     /// plan that works in one gets [`crate::promote::midstream_brief`].
     pub midstreams: Option<&'a [String]>,
+    /// The pass's `stackHeld`: the lower issue a plan that stacks on nothing
+    /// stacks on instead of waiting, and the pull request its base must be;
+    /// another base, none, or an overlap with anything else waits.
+    pub stack: Option<(u64, u64)>,
 }
 
 /// A dispatcher's refusal before it sent anything, as a lease admission
@@ -1124,6 +1311,9 @@ pub fn dispatch_with<C: Transport + Rest, D: Rest>(
                     .is_some_and(|a| writers.iter().any(|w| w.eq_ignore_ascii_case(a)))),
         "this issue uses a living status ledger; dispatch through its configured pass"
     );
+    if let Some((lower, _)) = scheduled.stack.filter(|_| plan.stacks_on.is_none()) {
+        plan.stacks_on = Some(lower);
+    }
     let legacy = target;
     let routing = scheduled
         .routing
@@ -1180,7 +1370,15 @@ pub fn dispatch_with<C: Transport + Rest, D: Rest>(
         number: plan.item,
         ..issue.clone()
     };
-    let (plan, base, stacked) = match stack(client, &dest, plan, bot)? {
+    let chosen = scheduled.stack.map(|(_, pull)| pull);
+    let stacked = stack(client, &dest, plan, bot)?.and_then(|stack| match (chosen, &stack.1) {
+        (Some(pull), base) if base.as_ref().is_none_or(|b| b.pull != pull) => {
+            let why = format!("its base is no longer pull request {pull}");
+            Err(Decision::Wait(why, Vec::new()))
+        }
+        _ => Ok(stack),
+    });
+    let (plan, base, stacked) = match stacked {
         Ok(stack) => stack,
         Err(wait) => {
             return Ok(Dispatched {
@@ -1193,15 +1391,32 @@ pub fn dispatch_with<C: Transport + Rest, D: Rest>(
         }
     };
     // A stacked run shares the files of the stack below it by design: its
-    // plan, not a guess from paths, decided how it runs.
+    // plan, not a guess from paths, decided how it runs. One the pass
+    // stacked still waits on any other overlap, unwaived, on any active run,
+    // or on a read too short to show there is none.
     let none = std::collections::BTreeSet::new();
     let ended = scheduled.ended.unwrap_or(&none);
     let strict = (ended, &scheduled.waiver);
-    let check = |bot| match scheduled.strict {
-        true => overlap::decide_strict(client, (issue, &dest), &plan.brief, bot, target, strict),
-        false => overlap::decide(client, issue, &dest, &plan.brief, bot, target),
+    let check = |bot| match (chosen, scheduled.strict) {
+        (Some(pull), _) => overlap::decide_stacked(
+            client,
+            (issue, &dest),
+            &plan.brief,
+            bot,
+            target,
+            ended,
+            pull,
+        ),
+        (None, true) => {
+            overlap::decide_strict(client, (issue, &dest), &plan.brief, bot, target, strict)
+        }
+        (None, false) => overlap::decide(client, issue, &dest, &plan.brief, bot, target),
     };
-    let overlap = bot.filter(|_| base.is_none()).map(check);
+    // Its record, as any stacked run's, carries no overlap unless it waits.
+    let overlap = match chosen {
+        Some(_) => bot.map(check).filter(|d| matches!(d, Decision::Wait(..))),
+        None => bot.filter(|_| base.is_none()).map(check),
+    };
     if let Some(Decision::Wait(..)) = overlap {
         // Unrecorded, so the next pass decides again on fresh state.
         return Ok(Dispatched {
@@ -1249,6 +1464,10 @@ pub fn dispatch_with<C: Transport + Rest, D: Rest>(
         };
         check_inputs(client, issue, &source, &chosen.extras, rule)?;
     }
+    let on_base = base
+        .as_ref()
+        .map(|b| format!("\n<!-- {STACKED_MARKER}: {} -->", b.pull))
+        .unwrap_or_default();
     let base = base.as_ref().map(|b| b.branch.as_str());
     let request = |extras: &[&crate::batch::Extra]| {
         let job = JobPlan {
@@ -1318,7 +1537,7 @@ pub fn dispatch_with<C: Transport + Rest, D: Rest>(
     let header = match scheduled.direction {
         Some(hash) => format!("{}\n<!-- {DIRECTION_MARKER}: {hash} -->", marker_line(&id)),
         None => marker_line(&id),
-    };
+    } + &on_base;
     let mut records = vec![post(
         issue,
         &id,
@@ -1838,6 +2057,54 @@ mod tests {
                 json!("a run=https://x/9"),
                 "past_cap must be one line",
             ),
+            (
+                "ci_repair",
+                Value::Null,
+                "ci_repair must be true or omitted",
+            ),
+            (
+                "ci_repair",
+                json!(false),
+                "ci_repair must be true or omitted",
+            ),
+            (
+                "ci_repair",
+                json!("true"),
+                "ci_repair must be true or omitted",
+            ),
+            ("members", Value::Null, "members is not a list"),
+            ("members", json!({"pull": 1}), "members is not a list"),
+            ("members", json!([]), "must list 1 to 5 items"),
+            (
+                "members",
+                json!((1..=6).map(|n| json!({"pull": n})).collect::<Vec<_>>()),
+                "must list 1 to 5 items",
+            ),
+            ("members", json!([7]), "must be one"),
+            ("members", json!([{}]), "must be one"),
+            ("members", json!([{"issue": 1, "pull": 2}]), "must be one"),
+            ("members", json!([{"pr": 1}]), "is not issue or pull"),
+            (
+                "members",
+                json!([{"pull": null}]),
+                "is not a positive number",
+            ),
+            ("members", json!([{"pull": 0}]), "is not a positive number"),
+            (
+                "members",
+                json!([{"issue": "12"}]),
+                "is not a positive number",
+            ),
+            (
+                "members",
+                json!([{"pull": 3665}]),
+                "twice or as the plan's item",
+            ),
+            (
+                "members",
+                json!([{"issue": 12}, {"pull": 12}]),
+                "twice or as the plan's item",
+            ),
         ] {
             let mut edited = plan();
             edited[key] = value;
@@ -1851,6 +2118,46 @@ mod tests {
         past["kind"] = json!("triage");
         let message = JobPlan::from_json(&past).unwrap_err().to_string();
         assert!(message.contains("needs kind implement"), "{message}");
+        assert!(!JobPlan::from_json(&plan()).unwrap().ci_repair);
+        let mut repair = plan();
+        repair["ci_repair"] = json!(true);
+        assert!(JobPlan::from_json(&repair).unwrap().ci_repair);
+        for (key, value, error) in [
+            ("kind", json!("fix"), "ci_repair needs kind implement"),
+            ("stacks_on", json!(3664), "does not support target_repo"),
+            ("target_repo", json!("a/b"), "does not support target_repo"),
+        ] {
+            let mut edited = repair.clone();
+            edited[key] = value;
+            let message = JobPlan::from_json(&edited).unwrap_err().to_string();
+            assert!(message.contains(error), "{key}: {message}");
+        }
+        // A multi-item plan keeps its members' order, and is never started
+        // as an ordinary one-item run.
+        assert!(JobPlan::from_json(&plan()).unwrap().members.is_empty());
+        let mut group = plan();
+        group["members"] = json!([{"pull": 3817}, {"issue": 12}, {"pull": 3835}]);
+        let parsed = JobPlan::from_json(&group).unwrap();
+        assert_eq!(
+            parsed.members,
+            [Member::Pull(3817), Member::Issue(12), Member::Pull(3835)]
+        );
+        let message = format!(
+            "{:#}",
+            parsed.dispatch_request(&target(), None).unwrap_err()
+        );
+        assert!(message.contains("agent-board#1082"), "{message}");
+        for (key, value, error) in [
+            ("kind", json!("triage"), "members needs kind implement"),
+            ("target_repo", json!("a/b"), "does not support target_repo"),
+            ("stacks_on", json!(3664), "does not support target_repo"),
+            ("ci_repair", json!(true), "does not support target_repo"),
+        ] {
+            let mut edited = group.clone();
+            edited[key] = value;
+            let message = JobPlan::from_json(&edited).unwrap_err().to_string();
+            assert!(message.contains(error), "{key}: {message}");
+        }
         let mut stacked = plan();
         stacked["stacks_on"] = json!(3664);
         assert_eq!(JobPlan::from_json(&stacked).unwrap().stacks_on, Some(3664));
@@ -2079,6 +2386,8 @@ mod tests {
         replaced["kind"] = json!("research");
         let mut invalid = plan();
         invalid["runner"] = json!("../devspace");
+        let mut members = plan();
+        members["members"] = json!([{"pull": 9}]);
         let planned = || comment(1, PLANNER, None, "2026-10-13T10:00:00Z", body(&plan()));
         // Comments in issue order, then the comment number and kind expected, or an error.
         for (comments, expected) in [
@@ -2227,6 +2536,22 @@ mod tests {
                 (result, expected) => panic!("{:?} != {expected:?}", result.map(|r| r.0)),
             }
         }
+        // A newer plan with members replaces the older one but is refused,
+        // so dispatch, batching and promotion never read it as one item;
+        // only the pass's own reader admits it, to hold it.
+        let grouped = [
+            planned(),
+            comment(2, OPERATOR, None, "2026-10-13T11:00:00Z", body(&members)),
+        ];
+        for error in [
+            newest_plan(&grouped, &[OPERATOR, PLANNER]).map(|_| ()),
+            newest_implement_plan(&grouped, &[OPERATOR, PLANNER]).map(|_| ()),
+        ] {
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("plan names members"), "{error}");
+        }
+        let (admitted, _) = newest_plan_with_members(&grouped, &[OPERATOR, PLANNER]).unwrap();
+        assert_eq!(admitted.members, [Member::Pull(9)]);
         // Only the operator: the planner's plan no longer counts.
         assert!(newest_plan(&[planned()], &[OPERATOR]).is_err());
         assert!(newest_plan(&[planned()], &["bad login"]).is_err());
@@ -3447,6 +3772,8 @@ mod tests {
             ("three", 3, "", &["small"], Ok(&[541, 545, 546])),
             ("two", 2, "", &["small"], Ok(&[541, 545])),
             ("effort mismatch", 3, "heavy extra", &["small"], Ok(&[545, 546])),
+            // An extra's members would be lost in the primary's run.
+            ("extra members", 3, "members extra", &["small"], Ok(&[545, 546])),
             ("primary not small", 3, "", &["P2"], Ok(&[])),
             ("primary opted out", 3, "", &["small", "no-batch"], Ok(&[])),
             // Another pass taking an extra first leaves only that one out.
@@ -3464,15 +3791,18 @@ mod tests {
         ];
         for (name, batch, twist, labels, expected) in cases {
             let mut others = siblings();
-            if *twist == "heavy extra" {
-                let mut p = JobPlan::from_comment(others[&541][0]["body"].as_str().unwrap())
+            if let Some((key, edit)) = match *twist {
+                "heavy extra" => Some(("effort", json!("heavy"))),
+                "members extra" => Some(("members", json!([{"pull": 9}]))),
+                _ => None,
+            } {
+                let p = JobPlan::from_comment(others[&541][0]["body"].as_str().unwrap())
                     .unwrap()
                     .unwrap();
-                p.effort = Some(Effort::Heavy);
                 let mut value = plan();
                 value["repo"] = json!(p.repo);
                 value["item"] = json!(p.item);
-                value["effort"] = json!("heavy");
+                value[key] = edit;
                 others.get_mut(&541).unwrap()[0]["body"] = json!(body(&value));
             }
             if *twist == "long" {
@@ -3601,6 +3931,13 @@ mod tests {
                             dispatch(&forge, &again, &extra, &writers, &target(), 0, None, None);
                         assert_eq!(freed.unwrap().run.as_deref(), Some(run_url), "{name}");
                         continue;
+                    }
+                    if *name == "extra members" {
+                        let notes = done.notes.join("\n");
+                        assert!(
+                            notes.contains("541#issuecomment-541000: plan names members"),
+                            "{name}: {notes}"
+                        );
                     }
                     if *name == "epic fails" {
                         let notes = done.notes.join("\n");

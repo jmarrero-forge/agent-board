@@ -578,7 +578,22 @@ fn setup_credential_free_rehearsal() {
             assert!(!text.contains("REST root reads:"), "{text}");
             assert_eq!(text.lines().filter(|l| l.starts_with("start ")).count(), 1);
             assert!(text.contains("held by --max-dispatch: start "), "{text}");
-            assert!(text.ends_with(&format!("status: 0 change(s) of 0 item(s) read\nsummary: dispatched 1/1, writes 3/3, held 5, {REPLAY_SPENT}, starts {{}}, comments created 0, edited 0, {REPLAY_NOT_READY}, planned starts {{\"triage\":1}}\n")), "{text}");
+            let (trace, operations) = text.trim_end().rsplit_once(", stage operations ").unwrap();
+            assert!(trace.ends_with(&format!("status: 0 change(s) of 0 item(s) read\nsummary: dispatched 1/1, writes 3/3, held 5, {REPLAY_SPENT}, starts {{}}, comments created 0, edited 0, {REPLAY_NOT_READY}, planned starts {{\"triage\":1}}")), "{text}");
+            let operations: Value = serde_json::from_str(operations).unwrap();
+            assert_eq!(
+                operations["epics/PlanComments"],
+                serde_json::json!([3, 0, 0, 0, 0, 3, 3])
+            );
+            assert_eq!(
+                operations["schedule/PlanComments"],
+                serde_json::json!([9, 0, 0, 0, 0, 9, 9])
+            );
+            // REST requests are charged to their endpoint class.
+            assert_eq!(
+                operations["schedule/actions workflows runs"],
+                serde_json::json!([7, 0, 0, 0, 0, 0, 0])
+            );
             let expected = board_forge::pass::Config::parse(include_str!(
                 "../../../fixtures/pass/config.json"
             ))
@@ -643,6 +658,47 @@ fn rest_root_attribution_is_opt_in_and_replay_only() {
     assert!(text.contains(
         "REST root reads: charged paths {}, refunded 304s 0, successful decision metadata reads 0, repeated 0\n",
     ));
+}
+
+#[test]
+fn pass_outcome_is_live_only() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let out = std::env::temp_dir().join(format!("agent-board-outcome-{}.json", std::process::id()));
+    let config = ["--config", "fixtures/pass/config.json"];
+    for other in [
+        &["--replay", "fixtures/pass/board-2026-10-23.json"][..],
+        &["--record", "unused.json"],
+        &["--check-config"],
+    ] {
+        let run = command()
+            .arg("pass")
+            .args(config)
+            .args(other)
+            .arg("--passes-out")
+            .arg(&out)
+            .current_dir(root)
+            .assert()
+            .code(1);
+        let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+        assert!(stderr.contains("cannot be used with"), "{stderr}");
+        assert!(!out.exists());
+    }
+    // A file already there is refused before any token is read.
+    std::fs::write(&out, "earlier").unwrap();
+    let run = command()
+        .arg("pass")
+        .args(config)
+        .arg("--passes-out")
+        .arg(&out)
+        .current_dir(root)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .assert()
+        .code(1);
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+    assert!(stderr.contains("does not exist yet"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "earlier");
+    std::fs::remove_file(&out).unwrap();
 }
 
 #[test]
@@ -2221,8 +2277,9 @@ fn status_loads_every_pass_key() {
         "triageReplans": 0, "operatorAsk": {"text": "Ask about architecture", "domains": ["architecture"]},
         "guidance": {}, "skipActiveWork": false, "idleReplan": false, "existingChildPlans": false,
         "researchPlans": false, "fixPlans": false, "sessionPlans": false, "triageClose": false,
-        "replanInvalid": false, "operatorQuestionsOnly": false, "reserveOperator": false,
-        "assignHolds": false, "readFreeHolds": false, "leanReads": false, "replanAfterDays": 0,
+        "replanInvalid": false, "replanClosedTarget": false, "operatorQuestionsOnly": false, "reserveOperator": false,
+        "assignHolds": false, "readFreeHolds": false, "scheduleRestReads": false,
+        "leanReads": false, "reuseGraphqlItems": false, "replanAfterDays": 0,
         "bodyPlans": false, "revisit": {"perPass": 1, "afterDays": 7},
         "sweep": {"weekday": "Monday", "hourUtc": 0},
         "sessions": {"repositories": ["example/project"]},
@@ -3322,7 +3379,7 @@ fn pass_replay_previews_a_daily_session() {
         "{text}"
     );
     assert!(
-        text.ends_with(", planned starts {\"session\":1,\"triage\":5}\n"),
+        text.contains(", planned starts {\"session\":1,\"triage\":5}, stage operations "),
         "{text}"
     );
 }
@@ -3369,14 +3426,47 @@ fn pass_replay_previews_without_credentials() {
     // jobs read; none are recorded, so it keeps its slot. tracker#596's
     // sub-issues are all closed: it is asked about, three writes, not planned.
     assert_eq!(text.lines().filter(|l| l.starts_with("start ")).count(), 6);
+    let (trace, _) = text.trim_end().rsplit_once(", stage operations ").unwrap();
     assert!(
-        text.ends_with(&format!("\nsummary: dispatched 6, writes 3, held 0, {REPLAY_SPENT}, starts {{}}, comments created 0, edited 0, {REPLAY_NOT_READY}, planned starts {{\"triage\":6}}\n")),
+        trace.ends_with(&format!("\nsummary: dispatched 6, writes 3, held 0, {REPLAY_SPENT}, starts {{}}, comments created 0, edited 0, {REPLAY_NOT_READY}, planned starts {{\"triage\":6}}")),
         "{text}"
+    );
+    let seeded = || {
+        command()
+            .args([
+                "pass",
+                "--config",
+                "fixtures/pass/org-config.json",
+                "--replay",
+                "fixtures/pass/org-repositories.json",
+                "--seed",
+                "18446744073709551615",
+            ])
+            .current_dir(root)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env("PATH", "")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let seeded_output = seeded();
+    assert_eq!(seeded_output, seeded());
+    assert!(
+        String::from_utf8(seeded_output)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .contains(", seed 18446744073709551615,")
     );
     for refused in [
         vec!["--apply"],
         vec!["--owner", "example"],
         vec!["--json", "lines"],
+        vec!["--seed", "18446744073709551616"],
     ] {
         command()
             .args(replay)
@@ -3829,6 +3919,95 @@ fn pass_check_config_table() {
         assert!(said.contains(expected), "{name}: {said}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pass_cache_cannot_alias_durable_state() {
+    let dir = std::env::temp_dir().join(format!("agent-board-cache-alias-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.json");
+    let mut config: Value =
+        serde_json::from_str(include_str!("../../../fixtures/pass/config.json")).unwrap();
+    config["state"] = "state.json".into();
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    std::os::unix::fs::symlink("responses.json", dir.join("state.json")).unwrap();
+    // A linked configuration is read only, so it is compared by its target.
+    std::os::unix::fs::symlink("config.json", dir.join("linked.json")).unwrap();
+    for (cache, expected) in [
+        ("responses.json", "must not be symlinks: state.json"),
+        ("config.json", "--cache must differ from"),
+    ] {
+        let output = command()
+            .args(["pass", "--config", "linked.json", "--cache", cache])
+            .current_dir(&dir)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{cache}: {error}");
+    }
+    assert!(!dir.join("responses.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pass_apply_refuses_sqlite_companion_aliases_before_touching_store() {
+    use board_forge::store::{self, Records};
+
+    let dir = std::env::temp_dir().join(format!("agent-board-cache-store-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_path = dir.join("pass.db");
+    store::save(
+        &store_path,
+        &Records::default(),
+        time::OffsetDateTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    let saved_store = std::fs::read(&store_path).unwrap();
+    let mut config: Value =
+        serde_json::from_str(include_str!("../../../fixtures/pass/config.json")).unwrap();
+    config["state"] = "state.json".into();
+    config["store"] = "pass.db".into();
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    std::fs::create_dir(dir.join("other")).unwrap();
+
+    for cache in [
+        "PASS.DB-JOURNAL",
+        "PASS.DB-WAL",
+        "PASS.DB-SHM",
+        "other/pass.db-journal",
+    ] {
+        let output = command()
+            .args([
+                "pass",
+                "--apply",
+                "--config",
+                "config.json",
+                "--cache",
+                cache,
+            ])
+            .current_dir(&dir)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(
+                "--cache must not use a SQLite companion suffix when store is configured"
+            ),
+            "{cache}: {error}"
+        );
+        assert!(!dir.join(cache).exists());
+        assert_eq!(std::fs::read(&store_path).unwrap(), saved_store);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// `--fix-bounds` parses twice on pass and poll, and every path it names is
@@ -4528,6 +4707,78 @@ fn pass_local_apply_needs_both_caps() {
         assert!(err.contains(error), "{args:?}: {err}");
         let out = String::from_utf8(output.stdout).unwrap();
         assert_eq!(out.lines().collect::<Vec<_>>(), *stdout, "{args:?}");
+    }
+}
+
+#[test]
+fn pass_public_state_rejected_pass_leaves_an_aliased_input_unchanged() {
+    let ledger = br#"{"schema":"living-status-ledger","entries":{}}"#.as_slice();
+    // The state path names the ledger, or the configuration itself with a
+    // pace override that only the pass rejects; or a separate response cache
+    // would keep private responses.
+    let pace = serde_json::json!({
+        "overrides": [{"pool": "claude", "until": "2999-01-01T00:00:00Z", "mode": "hold"}]
+    });
+    for (name, state, pace, extra, expected) in [
+        (
+            "ledger",
+            "./ledger.json",
+            None,
+            &[][..],
+            "livingStatus must differ",
+        ),
+        ("config", "./config.json", Some(&pace), &[], "days ahead"),
+        (
+            "cache",
+            "./config.json",
+            None,
+            &["--cache", "ledger.json"],
+            "publicState cannot be used with --cache",
+        ),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("agent-board-{name}-alias-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ledger.json"), ledger).unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/pass/config.json")).unwrap();
+        config["follow"] = serde_json::json!(["cgwalters-forge/tracker"]);
+        config["pr"] = serde_json::json!({"fixPools": ["claude", "openai"]});
+        config["publicState"] = true.into();
+        config["livingStatus"] = "ledger.json".into();
+        config["state"] = state.into();
+        if let Some(pace) = pace {
+            config["pace"] = pace.clone();
+        }
+        let config = config.to_string();
+        std::fs::write(dir.join("config.json"), &config).unwrap();
+
+        let output = command()
+            .args([
+                "pass",
+                "--config",
+                "config.json",
+                "--apply",
+                "--max-dispatch",
+                "0",
+                "--max-writes",
+                "0",
+            ])
+            .args(extra)
+            .current_dir(&dir)
+            .env_remove("GITHUB_ACTIONS")
+            .env("GH_TOKEN", "unused")
+            .output()
+            .unwrap();
+        let saved = [
+            std::fs::read(dir.join("ledger.json")).unwrap(),
+            std::fs::read(dir.join("config.json")).unwrap(),
+        ];
+        std::fs::remove_dir_all(dir).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert_eq!(saved, [ledger, config.as_bytes()], "{name}");
     }
 }
 

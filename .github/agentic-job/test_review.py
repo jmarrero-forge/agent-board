@@ -51,18 +51,61 @@ class ReviewContracts(unittest.TestCase):
 
     def test_caller_uses_a_pinned_wrapper_and_never_checks_out_the_head(self):
         caller = (ROOT / ".github/workflows/review.yml").read_text()
-        self.assertRegex(
-            caller,
-            r"uses: cgwalters-forge/actions/\.github/workflows/cgwalters-review\.yml@[0-9a-f]{40} # ",
+        # The pin itself is read from review.yml, which the release train
+        # rewrites; the event job keeps its own full-commit wrapper pin.
+        event_job, _ = caller.split("\n  dispatch:\n", 1)
+        pins = re.findall(
+            r"^    uses: cgwalters-forge/actions/\.github/workflows/cgwalters-review\.yml"
+            r"@([0-9a-f]{40}) # agentic-job (v\d+\.\d+\.\d+)\b",
+            event_job,
+            re.MULTILINE,
         )
-        self.assertIn("@b590d3260a18cc59ceb3eb850e62fb62ff967d37 # agentic-job v0.6.16", caller)
+        self.assertEqual(len(pins), 1, pins)
+        self.assertEqual(len(re.findall(r"^\s*(?:-\s+)?uses:", event_job, re.MULTILINE)), 1)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review]", caller)
         self.assertIn("issue_comment:\n    types: [created]", caller)
-        self.assertIn("github.event.issue.pull_request && startsWith", caller)
+        self.assertIn(
+            "    if: >-\n"
+            "      github.event_name == 'pull_request_target' ||\n"
+            "      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/review'))\n",
+            event_job,
+        )
         self.assertIn("permissions: {}", caller)
         for forbidden in ("checkout@", "steps:", "secrets:", "contents: write", "merge_group:"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, caller)
+
+    def test_dispatched_review_matches_the_poll_contract(self):
+        caller = (ROOT / ".github/workflows/review.yml").read_text()
+        inputs = caller.split("\n  workflow_dispatch:\n    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(
+            re.findall(r"^      (\w+):\n        description: .+\n        type: string\n        required: true$", inputs, re.MULTILINE),
+            ["pr", "head", "pool"],
+        )
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && "
+            "format('review {0}#{1} {2} ({3})', github.repository, inputs.pr, inputs.head, inputs.pool)",
+            caller,
+        )
+        job = caller.split("\n  dispatch:\n", 1)[1]
+        self.assertIn(
+            "    if: >-\n"
+            "      github.event_name == 'workflow_dispatch' &&\n"
+            "      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&\n"
+            "      vars.REVIEW_EXACT_HEAD_DISPATCH == 'true' && vars.AGENT_REAL_REVIEWS == 'true'\n",
+            job,
+        )
+        self.assertEqual(
+            job.split("\n    with:\n", 1)[1].splitlines(),
+            [
+                "      kind: review",
+                "      repo: ${{ github.repository }}",
+                "      item: ${{ inputs.pr }}",
+                "      head: ${{ inputs.head }}",
+                "      pool: ${{ inputs.pool }}",
+                "      task: ''",
+            ],
+        )
 
     def test_third_party_uses_are_hash_pinned(self):
         # Covers step-level and job-level (reusable workflow) uses:, which
@@ -89,7 +132,8 @@ class ReviewContracts(unittest.TestCase):
                     elif target in (
                         "cgwalters-forge/actions/.github/workflows/cgwalters-review.yml",
                         "cgwalters-forge/actions/secure-host",
-                    ):
+                    ) or (path.name == "review.yml" and target ==
+                          "cgwalters-forge/actions/.github/workflows/cgwalters-agentic-job.yml"):
                         self.assertRegex(pin, r"\A[0-9a-f]{40}\Z")
                     elif target.startswith("cgwalters-forge/"):
                         self.assertEqual(pin, "main")
@@ -132,14 +176,28 @@ class ReviewContracts(unittest.TestCase):
         self.assertIn("cargo", config["setup"]["repo-packages"]["cgwalters-forge/agent-board"])
         self.assertNotIn("egress", config)
         self.assertNotIn("world-write-walk", config["sandbox"])
+        # The wrapper prepends tracker's shared task; ours holds only
+        # agent-board's additions and must not restate the shared task.
         task = (ROOT / "workflow/review.md").read_text()
-        for contract in ("hostile", "Do not modify code", "exact admitted head SHA", "VERDICT: APPROVE", "VERDICT: CHANGES", "never a GitHub approval"):
-            with self.subTest(contract=contract):
-                self.assertIn(contract, task)
+        self.assertIn("## Merge policy", task)
+        self.assertNotIn("# Pull request review task", task)
         # The decision diff (#887): the base's script, on pass changes, with
-        # its output in the review. AGENTS.md asks the same of implement runs.
+        # its changes in the review. AGENTS.md asks for it in implement runs.
         self.assertIn("`node workflow/decision-diff.cjs . HEAD`", task)
-        self.assertIn("`Decision diff` heading", task)
+        text = " ".join(task.split())
+        # Only the changed rows (#1212, after tracker#1908's short verdict),
+        # but still the base script's line, a failed build or replay and a
+        # persisting symptom.
+        for rule in [
+            "Under a `Decision diff` heading, in a code block, show the script's first line, which names "
+            "the script that ran, and only the changed rows; if none changed, follow that line with just "
+            "`Decision diff: no change`. Never paste the full output, and always report a failed build or "
+            "replay on either side.",
+            "If the recording exercises the symptom of a claimed live fix, compare the targeted decision "
+            "even if other rows changed and report if the symptom persists. Treat these findings as important "
+            "unless the evidence meets a blocker rule above.",
+        ]:
+            self.assertIn(rule, text)
         agents = (ROOT / "AGENTS.md").read_text()
         self.assertIn("Run the decision diff against the start commit", agents)
         self.assertIn("[compare two revisions](docs/setup.md#compare-two-revisions)", agents)

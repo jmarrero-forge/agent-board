@@ -488,7 +488,7 @@ pub fn preview<C: Rest + Transport>(
                     now,
                 );
                 match evidence {
-                    Ok(command) => {
+                    Ok((command, _)) => {
                         match assess(client, config, repo, &pull, target, &command, &mut policies) {
                             Ok((Gates::Promoted(result), _)) => {
                                 lines.push(format!("{result}; head={head} {command}; staging verification required for bot-fork head"));
@@ -972,11 +972,11 @@ fn stack_gate(
     promotion_body(client, repo, pull, upstream)?;
     let comments = crate::plan::issue_comments_with_edit_evidence(client, &issue)?;
     let writers = [&*config.operator, &*config.bot];
-    if crate::plan::no_plan(&comments, &writers) {
+    let Some(plan) = crate::plan::newest_implement_plan(&comments, &writers)
+        .map_err(|e| Held(format!("{e:#}")))?
+    else {
         return Ok("stack=none (no plan)".into());
-    }
-    let (plan, _) =
-        crate::plan::newest_plan(&comments, &writers).map_err(|e| Held(format!("{e:#}")))?;
+    };
     hold!(
         plan.repo.eq_ignore_ascii_case(repo) && plan.item == issue.number,
         "accepted plan issue mismatch"
@@ -1053,9 +1053,10 @@ fn stack_gate(
         upstream: upstream.into(),
         base: base.into(),
     };
-    if let Some(handoff::Publication::Current(pr)) =
+    if let Some(handoff::Publication::Current(publication)) =
         handoff::published(client, &config.bot, repo, &target, parent, &comments)?
     {
+        let pr = &publication.upstream;
         let pn = pr["number"]
             .as_u64()
             .context("invalid parent upstream PR number")?;
@@ -1100,7 +1101,7 @@ fn source_issue(repo: &str, pull: &Value) -> Result<board_core::ItemRef> {
 }
 
 /// The approved title and body as upstream would read them: the body less its
-/// standalone source line ([`text::strip`]), and both held unless publishable.
+/// standalone source line and generated footer ([`text::strip`]), and both held unless publishable.
 fn publication_text(repo: &str, upstream: &str, pull: &Value) -> Result<String> {
     let source = source_issue(repo, pull)?;
     let body = pull["body"].as_str().context("missing pull body")?;
@@ -1179,7 +1180,7 @@ fn source_text(repo: &str, pull: &Value) -> Result<String> {
 }
 
 /// Only this mechanically derived closing line supplements the approved text,
-/// and the source line is the only one removed from it. A qualified body link
+/// and only the source line and generated footer are removed. A qualified body link
 /// cannot redirect publication or close another repo's issue.
 fn promotion_body(client: &impl Rest, repo: &str, pull: &Value, upstream: &str) -> Result<String> {
     let source = source_issue(repo, pull)?;
@@ -1320,14 +1321,49 @@ fn dco_gate(
     signoff_gate(config, commits).context("dco=required")
 }
 
+/// Commits the promotion may rewrite. A former Git author email alone is
+/// self-asserted: require explicit unmapped author evidence and the expected
+/// committer attribution, without treating either field as proof of approval.
+fn bot_or_operator_author(
+    config: &Config,
+    promote: &pass::promote::Promote,
+    commit: &Value,
+) -> bool {
+    if let Some(login) = commit.pointer("/author/login").and_then(Value::as_str) {
+        return login.eq_ignore_ascii_case(&config.bot)
+            || login.eq_ignore_ascii_case(&config.operator);
+    }
+    (commit.get("author").is_some_and(Value::is_null)
+        || commit.pointer("/author/login").is_some_and(Value::is_null))
+        && commit
+            .pointer("/committer/login")
+            .and_then(Value::as_str)
+            .is_some_and(|login| {
+                login.eq_ignore_ascii_case(&config.bot)
+                    || login.eq_ignore_ascii_case("github-actions[bot]")
+            })
+        && commit
+            .pointer("/commit/author/email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| {
+                promote
+                    .bot_author_emails
+                    .iter()
+                    .any(|allowed| allowed == email)
+            })
+}
+
 fn signoff_gate(config: &Config, own: &rewrite::Commits) -> Result<(String, String, usize)> {
     (|| {
         let commits = own.rows();
         let mut known = BTreeSet::from([own.parent()]);
-        let signoff = config
+        let promote = config
             .promote
             .as_ref()
-            .and_then(|p| p.signoff.as_ref())
+            .context("missing sign-off identity")?;
+        let signoff = promote
+            .signoff
+            .as_ref()
             .context("missing sign-off identity")?;
         let trailer = format!("Signed-off-by: {} <{}>", signoff.name, signoff.email);
         let mut missing = 0;
@@ -1356,9 +1392,7 @@ fn signoff_gate(config: &Config, own: &rewrite::Commits) -> Result<(String, Stri
                 if parents.len() != 1 {
                     problems.push(format!("{sha} is a merge commit"));
                 }
-                if !c["author"]["login"].as_str().is_some_and(|s| {
-                    s.eq_ignore_ascii_case(&config.bot) || s.eq_ignore_ascii_case(&config.operator)
-                }) {
+                if !bot_or_operator_author(config, promote, c) {
                     problems.push(format!("{sha} is by neither bot nor operator"));
                 }
             }
@@ -1463,11 +1497,34 @@ fn at(value: &Value) -> Result<OffsetDateTime> {
 fn evaluate(
     client: &(impl Rest + Transport),
     config: &Config,
+    candidate: (&str, u64),
+    pull: &Value,
+    network: (bool, &str),
+    now: OffsetDateTime,
+) -> Result<(Command, Vec<Value>)> {
+    evaluate_noting(client, config, candidate, pull, network, now, None)
+}
+
+/// Approval evidence already read while selecting a promotion trigger.
+enum DraftApproval {
+    Unchecked,
+    Absent,
+    Verified(OffsetDateTime),
+    /// A possible receipt could name a rewritten ref the view does not look up.
+    PublicationUnchecked,
+}
+
+/// Record only the approval checks the promotion evaluation already makes.
+/// In particular a selected command bypasses the draft timeline read.
+fn evaluate_noting(
+    client: &(impl Rest + Transport),
+    config: &Config,
     (repo, number): (&str, u64),
     pull: &Value,
     (network, upstream): (bool, &str),
     now: OffsetDateTime,
-) -> Result<Command> {
+    observed: Option<&mut DraftApproval>,
+) -> Result<(Command, Vec<Value>)> {
     hold!(network, "fork-network mismatch");
     hold!(pull["state"] == "open", "pull is not open");
     repository(&pull["base"]["repo"], repo)?;
@@ -1630,8 +1687,20 @@ fn evaluate(
     }
     // Only on a draft: approving a ready fork PR may mean merging it into the
     // fork alone, and must not post it upstream.
-    if command.is_none() && on_approval && pull["draft"] == true {
+    if on_approval && pull["draft"] == true && command.is_none() {
         command = approval(client, &reviews, config, (repo, number), head, pushed)?;
+        if let Some(observed) = observed {
+            *observed = match &command {
+                None => DraftApproval::Absent,
+                Some((_, at, _)) => match handoff::receipt(&config.bot, &comments) {
+                    Ok(None) => DraftApproval::Verified(*at),
+                    // Not proof of publication: only enough to omit a possible
+                    // false hold from the summary. Don't authenticate or read
+                    // upstream here, and don't change the candidate result.
+                    Ok(Some(_)) | Err(_) => DraftApproval::PublicationUnchecked,
+                },
+            };
+        }
     }
     let (url, created, human_text) = command.ok_or_else(|| {
         NotSelected(stale.unwrap_or_else(|| {
@@ -1691,7 +1760,7 @@ fn evaluate(
             .is_some_and(|s| s.eq_ignore_ascii_case("needs-human"))),
         "needs-human"
     );
-    Ok(selected)
+    Ok((selected, reviews))
 }
 
 /// With `promote.onApproval`, on a draft, the operator's latest deciding review,
