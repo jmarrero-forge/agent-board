@@ -1660,6 +1660,33 @@ fn symlink_at(replay: &mut Replay, leaf: char) {
     tree_row(replay, &leaf.to_string().repeat(40))["mode"] = json!("120000");
 }
 
+/// Scenario: composefs/composefs-rs's `path` is a symlink to `target` at
+/// its recorded id, whose blob is the scenario's last answer.
+fn symlink_source(replay: &mut Replay, path: &str, target: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
+    let listing = if dir.is_empty() {
+        "repos/composefs/composefs-rs/contents".to_owned()
+    } else {
+        format!("repos/composefs/composefs-rs/contents/{dir}")
+    };
+    let row = exact(replay, &listing)["answer"]["body"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| e["name"] == name)
+        .unwrap();
+    row["type"] = json!("symlink");
+    let sha = row["sha"].as_str().unwrap().to_owned();
+    replay.requests.push(json!({
+        "request": {"get": format!("{API}repos/composefs/composefs-rs/git/blobs/{sha}")},
+        "answer": {"status": 200, "link": null, "body": {
+            "sha": sha, "size": target.len(), "encoding": "base64",
+            "content": STANDARD.encode(target),
+        }},
+    }));
+}
+
 fn root_listing(replay: &mut Replay) -> &mut Vec<Value> {
     exact(replay, "repos/composefs/composefs-rs/contents")["answer"]["body"]
         .as_array_mut()
@@ -1846,17 +1873,98 @@ fn policy_gate() {
                 "policy stale: composefs/composefs-rs:AGENTS.md changed (61261301421a -> 0123456789ab)",
             ),
         ),
+        // A symlink's id is its target's name, not its text: it passes only
+        // where that text is recorded too, or where there is none.
         (
-            // Same id: a symlink's id is its target's name, not its text.
-            "source became a symlink",
+            "symlink to a recorded file",
+            |r| symlink_source(r, "AGENTS.md", "REVIEW.md"),
+            candidate(false),
+        ),
+        (
+            "symlink up to a recorded file",
+            |r| symlink_source(r, ".claude/CLAUDE.md", "./../AGENTS.md"),
+            candidate(false),
+        ),
+        (
+            // coreos/rpm-ostree's CONTRIBUTING.md, a Markdown link as a target.
+            "broken symlink",
+            |r| symlink_source(r, "AGENTS.md", "[docs/AGENTS.md](docs/AGENTS.md)\n"),
+            candidate(false),
+        ),
+        (
+            "broken symlink into a directory",
+            |r| symlink_source(r, "AGENTS.md", "doc/AGENTS.md"),
+            candidate(false),
+        ),
+        (
+            "symlink to an unrecorded file",
+            |r| symlink_source(r, "AGENTS.md", "README.md"),
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md links to composefs/composefs-rs:README.md, which is not in the record",
+            ),
+        ),
+        (
+            "symlink through a file",
+            |r| symlink_source(r, "AGENTS.md", "README.md/AGENTS.md"),
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md links to README.md/AGENTS.md through README.md, a file this check does not read",
+            ),
+        ),
+        (
+            "symlink out of its repository",
+            |r| symlink_source(r, "AGENTS.md", "../AGENTS.md"),
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md links to a path outside its repository (\"../AGENTS.md\")",
+            ),
+        ),
+        (
+            "absolute symlink",
+            |r| symlink_source(r, "AGENTS.md", "/srv/AGENTS.md"),
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md links to an absolute path (\"/srv/AGENTS.md\")",
+            ),
+        ),
+        (
+            // Lexically REVIEW.md, but doc could be a link elsewhere.
+            "symlink back out of a name",
+            |r| symlink_source(r, "AGENTS.md", "doc/../REVIEW.md"),
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md links to a path with .. after a name (\"doc/../REVIEW.md\")",
+            ),
+        ),
+        (
+            "changed symlink",
+            |r| {
+                symlink_source(r, "AGENTS.md", "REVIEW.md");
+                root_listing(r)
+                    .iter_mut()
+                    .find(|e| e["name"] == "AGENTS.md")
+                    .unwrap()["sha"] = json!("0123456789abcdef0123456789abcdef01234567");
+            },
+            policy_hold(
+                "policy stale: composefs/composefs-rs:AGENTS.md changed (61261301421a -> 0123456789ab)",
+            ),
+        ),
+        (
+            "unreadable symlink",
+            |r| {
+                symlink_source(r, "AGENTS.md", "REVIEW.md");
+                r.requests.last_mut().unwrap()["answer"]["status"] = json!(404);
+            },
+            policy_hold(
+                "policy unreadable: link composefs/composefs-rs:AGENTS.md: GET repos/composefs/composefs-rs/git/blobs/61261301421a394b167c737939dc27a3ce7f382a: HTTP 404",
+            ),
+        ),
+        (
+            "submodule source",
             |r| {
                 root_listing(r)
                     .iter_mut()
                     .find(|e| e["name"] == "AGENTS.md")
-                    .unwrap()["type"] = json!("symlink")
+                    .unwrap()["type"] = json!("submodule")
             },
             policy_hold(
-                "policy stale: composefs/composefs-rs:AGENTS.md is a symlink, not a file or directory",
+                "policy stale: composefs/composefs-rs:AGENTS.md is a submodule, not a file or directory",
             ),
         ),
         (
