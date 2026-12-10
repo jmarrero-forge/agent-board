@@ -355,8 +355,9 @@ work, without weakening the current-head authorization boundary.
 * **Permission.** An exact operator-authored `/promote` or
   `/promote --human-text` conversation command after the observed push
   establishing the current head is a trigger. This preview accepts only a
-  complete plain command comment, with optional surrounding newlines, not prose
-  containing a command. REST comment identity/creation must agree with GraphQL
+  complete plain command comment, with optional blank lines around it and
+  whitespace around the command (at most three leading spaces, since four are
+  Markdown's indented code), not prose containing a command. REST comment identity/creation must agree with GraphQL
   metadata; missing edit metadata or any operator-comment edit holds, even when
   REST creation/update timestamps match to the second. The only other trigger
   is opt-in: with `promote.onApproval` (default `false`), drafts are candidates,

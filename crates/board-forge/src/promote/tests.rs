@@ -5253,6 +5253,27 @@ fn recorded_scenarios() {
             |r| comments(r)[0]["body"] = json!("/promote --human-text"),
             candidate(true),
         ),
+        // Whitespace around the one command line, as typed.
+        (
+            "trailing space",
+            |r| comments(r)[0]["body"] = json!("/promote "),
+            candidate(false),
+        ),
+        (
+            "trailing tab",
+            |r| comments(r)[0]["body"] = json!("/promote\t"),
+            candidate(false),
+        ),
+        (
+            "leading spaces",
+            |r| comments(r)[0]["body"] = json!("   /promote"),
+            candidate(false),
+        ),
+        (
+            "padded human-text",
+            |r| comments(r)[0]["body"] = json!("\r\n \r\n /promote --human-text \r\n"),
+            candidate(true),
+        ),
         (
             "before push",
             |r| {
@@ -5305,6 +5326,21 @@ fn recorded_scenarios() {
             "indented code",
             |r| comments(r)[0]["body"] = json!("    /promote"),
             hold(none),
+        ),
+        (
+            "tab-indented code",
+            |r| comments(r)[0]["body"] = json!("\t/promote"),
+            hold(none),
+        ),
+        (
+            "command in a sentence",
+            |r| comments(r)[0]["body"] = json!("please /promote"),
+            hold(none),
+        ),
+        (
+            "ambiguous padded command",
+            |r| comments(r)[0]["body"] = json!("/promote \n  /promote"),
+            hold("ambiguous command lines"),
         ),
         (
             "edited",
