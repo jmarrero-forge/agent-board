@@ -355,8 +355,9 @@ work, without weakening the current-head authorization boundary.
 * **Permission.** An exact operator-authored `/promote` or
   `/promote --human-text` conversation command after the observed push
   establishing the current head is a trigger. This preview accepts only a
-  complete plain command comment, with optional surrounding newlines, not prose
-  containing a command. REST comment identity/creation must agree with GraphQL
+  complete plain command comment, with optional blank lines around it and
+  whitespace around the command (at most three leading spaces, since four are
+  Markdown's indented code), not prose containing a command. REST comment identity/creation must agree with GraphQL
   metadata; missing edit metadata or any operator-comment edit holds, even when
   REST creation/update timestamps match to the second. The only other trigger
   is opt-in: with `promote.onApproval` (default `false`), drafts are candidates,
@@ -502,9 +503,13 @@ work, without weakening the current-head authorization boundary.
   Git tree (the contents API serves a symlink's target as a file at the
   link's path, and the target's edits are outside the record's history),
   unknown key or malformed record as `policy invalid`. It
-  holds as `policy stale` unless every source is still a file or directory
-  (a symlink's id names its target, not its text) with its recorded blob or
-  tree id on its repository's default branch and the top level, `.github`,
+  holds as `policy stale` unless every source still has its recorded blob or
+  tree id on its repository's default branch and is a file, a directory, or
+  a symlink whose target is itself a recorded source or absent (a symlink's
+  id names its target, not its text; the target is read from the link's blob
+  and resolved from its directory, and one that exists unrecorded, leaves the
+  repository, is absolute, has `..` after a name or passes through anything
+  but a directory holds), and the top level, `.github`,
   `docs` and `doc` of the upstream and its owner's `.github` repository hold
   no unrecorded file named like homegit's set (contribution guides, agent
   instructions, PR templates, DCO texts, AI/LLM as a word); a 404 directory

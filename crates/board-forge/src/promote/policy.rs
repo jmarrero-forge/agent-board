@@ -26,6 +26,10 @@ const TREE_MODE: &str = "040000";
 /// Contents listing types whose id covers what they hold; a symlink's id is
 /// only its target's name.
 const SOURCE_TYPES: [&str; 2] = ["file", "dir"];
+const SYMLINK_TYPE: &str = "symlink";
+const DIR_TYPE: &str = "dir";
+/// Linux's PATH_MAX: no symlink target is longer.
+const TARGET_BYTES: u64 = 4096;
 
 struct Source {
     repo: String,
@@ -340,17 +344,125 @@ impl<C: Rest> Listings<'_, C> {
         }
         Ok(self.seen[&key].as_deref())
     }
+
+    /// The target of the symlink `source`, from its blob at the recorded id.
+    fn target(&self, source: &Source) -> Result<String> {
+        (|| {
+            let blob = get(
+                self.client,
+                &format!("repos/{}/git/blobs/{}", source.repo, source.sha),
+            )?;
+            ensure!(
+                blob["sha"] == source.sha.as_str()
+                    && blob["encoding"] == "base64"
+                    && blob["size"].as_u64().is_some_and(|n| n <= TARGET_BYTES),
+                "not a base64 blob of at most {TARGET_BYTES} bytes at the recorded id"
+            );
+            let bytes = crate::supervise::health::base64_decode(
+                blob["content"].as_str().context("missing blob content")?,
+            )?;
+            String::from_utf8(bytes).context("target is not UTF-8")
+        })()
+        .with_context(|| format!("policy unreadable: link {}:{}", source.repo, source.path))
+    }
 }
 
-/// Every recorded source is still a file or directory with its id, and no
-/// policy-named file in the scanned directories is missing from the record.
-/// A symlink source holds: its id would not change with its target's text.
+fn key(repo: &str, path: &str) -> String {
+    format!("{}:{path}", repo.to_ascii_lowercase())
+}
+
+/// `target` relative to `dir`, normalised, or why it is not a path in the
+/// repository. `..` may only lead: after a name it would climb out of
+/// whatever that name is, which need not be a directory.
+fn resolve(dir: &str, target: &str) -> Result<String, &'static str> {
+    if target.starts_with('/') {
+        return Err("an absolute path");
+    }
+    let mut parts: Vec<_> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut named = false;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if named => return Err("a path with .. after a name"),
+            ".." => {
+                parts.pop().ok_or("a path outside its repository")?;
+            }
+            part => {
+                named = true;
+                parts.push(part);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("its repository's top level");
+    }
+    Ok(parts.join("/"))
+}
+
+/// Why the symlink `source`, at its recorded id, could govern unrecorded
+/// text; None when its target is a recorded source, which `fresh` checks
+/// in turn, or is absent from the repository, since a broken link has no
+/// text. Only directories are walked to find the target.
+fn link<C: Rest>(
+    listings: &mut Listings<'_, C>,
+    source: &Source,
+    recorded: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let target = listings.target(source)?;
+    let dir = source.path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let path = match resolve(dir, &target) {
+        Ok(path) => path,
+        Err(kind) => return Ok(Some(format!("links to {kind} ({target:?})"))),
+    };
+    if recorded.contains(&key(&source.repo, &path)) {
+        return Ok(None);
+    }
+    let mut parent = String::new();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let Some(rows) = listings.get(&source.repo, &parent)? else {
+            return Ok(None);
+        };
+        let Some((.., kind)) = rows.iter().find(|(name, ..)| name == part) else {
+            return Ok(None);
+        };
+        if parts.peek().is_none() {
+            return Ok(Some(format!(
+                "links to {}, which is not in the record",
+                key(&source.repo, &path)
+            )));
+        }
+        let next = if parent.is_empty() {
+            part.to_owned()
+        } else {
+            format!("{parent}/{part}")
+        };
+        // A submodule lists as a file, and a link's own target is unread.
+        if kind != DIR_TYPE || segments(&next).is_err() {
+            return Ok(Some(format!(
+                "links to {path} through {next}, a {kind} this check does not read"
+            )));
+        }
+        parent = next;
+    }
+    Ok(None)
+}
+
+/// Every recorded source still has its id on its repository's default
+/// branch and is a file, a directory, or a symlink whose target is recorded
+/// too or absent; no policy-named file in the scanned directories is missing
+/// from the record. A symlink's id is only its target's name, not that
+/// target's text, so a link to existing text needs the target recorded.
 fn fresh(client: &impl Rest, upstream: &str, record: &Record) -> Result<()> {
     let mut listings = Listings {
         client,
         seen: BTreeMap::new(),
     };
-    let key = |repo: &str, path: &str| format!("{}:{path}", repo.to_ascii_lowercase());
+    let recorded: BTreeSet<_> = record
+        .sources
+        .iter()
+        .map(|s| key(&s.repo, &s.path))
+        .collect();
     let mut changes = vec![];
     for source in &record.sources {
         let (dir, name) = source.path.rsplit_once('/').unwrap_or(("", &source.path));
@@ -361,22 +473,22 @@ fn fresh(client: &impl Rest, upstream: &str, record: &Record) -> Result<()> {
         let name = key(&source.repo, &source.path);
         match found {
             None => changes.push(format!("{name} is gone")),
-            Some((_, kind)) if !SOURCE_TYPES.contains(&kind.as_str()) => {
-                changes.push(format!("{name} is a {kind}, not a file or directory"))
-            }
             Some((sha, _)) if sha != source.sha => changes.push(format!(
                 "{name} changed ({} -> {})",
                 &source.sha[..12],
                 sha.get(..12).unwrap_or(&sha)
             )),
+            Some((_, kind)) if kind == SYMLINK_TYPE => {
+                if let Some(why) = link(&mut listings, source, &recorded)? {
+                    changes.push(format!("{name} {why}"));
+                }
+            }
+            Some((_, kind)) if !SOURCE_TYPES.contains(&kind.as_str()) => {
+                changes.push(format!("{name} is a {kind}, not a file or directory"))
+            }
             Some(_) => {}
         }
     }
-    let recorded: BTreeSet<_> = record
-        .sources
-        .iter()
-        .map(|s| key(&s.repo, &s.path))
-        .collect();
     let owner = upstream.split_once('/').map_or(upstream, |(o, _)| o);
     let org = format!("{owner}/{ORG_REPO}");
     let mut repos = vec![upstream];

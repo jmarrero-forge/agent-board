@@ -1875,17 +1875,33 @@ fn push_time(
     Ok((at(&events[0]["timestamp"])?, at(&first["timestamp"])?))
 }
 
-/// Only a complete plain command comment (with optional surrounding newlines).
-/// Do not try to infer top-level intent from arbitrary Markdown contexts.
-fn command_line(body: &str) -> Result<Option<bool>> {
-    let count = body
-        .lines()
-        .filter(|line| matches!(*line, "/promote" | "/promote --human-text"))
-        .count();
-    ensure!(count <= 1, "ambiguous command lines");
-    Ok(match body.trim_matches(['\r', '\n']) {
+/// Markdown's indented code starts at four spaces; fewer are a paragraph.
+const MAX_COMMAND_INDENT: usize = 3;
+
+/// One line as a command, whether `--human-text`: a paragraph's line,
+/// trailing whitespace (a "/promote " as typed) ignored.
+fn command(line: &str) -> Option<bool> {
+    let line = line.trim_end();
+    let text = line.trim_start_matches(' ');
+    if line.len() - text.len() > MAX_COMMAND_INDENT {
+        return None;
+    }
+    match text {
         "/promote" => Some(false),
         "/promote --human-text" => Some(true),
+        _ => None,
+    }
+}
+
+/// Only a complete plain command comment: one command line, with optional
+/// blank lines around it. Do not try to infer top-level intent from
+/// arbitrary Markdown contexts.
+fn command_line(body: &str) -> Result<Option<bool>> {
+    let count = body.lines().filter(|line| command(line).is_some()).count();
+    ensure!(count <= 1, "ambiguous command lines");
+    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+    Ok(match (lines.next(), lines.next()) {
+        (Some(line), None) => command(line),
         _ => None,
     })
 }

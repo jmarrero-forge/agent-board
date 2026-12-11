@@ -11,6 +11,20 @@ lists what v1.0 waits on and what a caller may rely on.
 The first release will be v1.0.0, once every gate in docs/release.md is met.
 Since the workspace started at 0.1.0 it has gained:
 
+- `/promote` and `/promote --human-text` count with whitespace around them,
+  such as the trailing space of a `/promote ` as typed, both in promote and
+  in the pass's promote discovery; such a comment had been ignored without a
+  word. The comment must still be the command alone, and four leading spaces
+  or a tab still make it Markdown code (jmarrero-forge/tracker#146).
+
+- Promote's policy gate takes a symlinked source at its recorded id when
+  its target is recorded too, or is absent from the repository, as with
+  coreos/rpm-ostree's CONTRIBUTING.md, whose target is a Markdown link.
+  Every recorded symlink had held as `policy stale` forever, since leaving
+  it out of the record held as unrecorded instead. A link to an unrecorded
+  path that exists, or out of the repository, still holds and names the
+  target (jmarrero-forge/tracker#148).
+
 - With `usage.probe`, a pool whose last reading was current but of a paced
   window that has reset since takes the one probe run, as after a broker
   restart, unless a shorter window was used up. It had stayed held
