@@ -114,7 +114,11 @@ impl<'a> Awaiting<'a> {
     pub(crate) fn new(config: &'a Config) -> Self {
         Self {
             config,
-            policies: BTreeMap::new(),
+            policies: Policies {
+                defer_transport: config.retry_transport
+                    || config.promote.as_ref().is_some_and(|p| p.retry_transport),
+                ..Policies::default()
+            },
         }
     }
 

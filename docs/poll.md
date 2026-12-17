@@ -149,6 +149,93 @@ Deployment requires tracker `.github/pass.json` key `pr.stopReasons` set to
 `true`; no caller configuration is changed here. There is no `pr.blockedRounds`
 key: the pass rejects its configuration with it.
 
+### Failed rounds count (#1294)
+
+The concrete failure prevented is a pull request parked on the operator after
+one bad round. On 2026-12-03, 57 open pull requests were held this way and
+passes dispatched almost nothing. A fix round the poll started whose run failed,
+timed out or pushed no new head is counted toward `fixRounds`. The next fix
+round then starts on the same head instead of a stop. This is the default; no
+setting turns it on. Rebase rounds keep their own rules.
+
+The poll still stops when the budget is spent, after the diagnostic round, on
+a cancelled run (a person's way to stop one), and on a round an operator's
+answer or comments started. A dispatch whose run never got an ID still times
+out to a stop. [`holdMissingData`](#missing-data-recovery-holds) still holds a run
+that handed back missing data before any of this; without it, such a run is
+counted like any other. Reruns and broker-outage refunds come first, as before. A round that started
+stays bounded by the fix scope, caps and pacing checks of any fix round.
+
+Pull requests already parked by the old rule are not released: their label or
+review request is a hold the poll does not lift (agent-board#1294). A review job run that fails
+again after its rerun still stops for the operator.
+
+`stopRepeatedEmpty` (pass: `pr.stopRepeatedEmpty`, off by default,
+agent-board#1169) stops rounds that repeat a run with nothing to push: without
+it, a head whose fix runs each end in a `noop` uses up the whole budget. When
+the poll starts a fix round on the head its previous fix round started on,
+the new round's marker records that round's run (`empty_before`). If this
+round's run also pushes nothing for the head, the poll stops instead of
+starting another round, even with budget left. The stop is classified as the
+fix limit, so [`agentRecovery`](#agent-recovery-instead-of-operator-parking-992)
+triage and [stalled-head receipts](pass/stall-alarms.md#stalled-head-reporting)
+take it as they take a spent budget. A stop that quotes its run's reason
+(`stopReasons`, or a `supervisorHolds` empty-fix stop) quotes both runs'
+checked reasons, each named by its round, the current one first. It reads the
+earlier run best effort, at up to four more reads within the same request
+margin. Only ordinary rounds the poll
+started count. Continuation, rebase, diagnostic and operator-directed rounds
+do not, and neither does a round after a reset, a refund or a recovery grant.
+A new head starts the count again.
+
+### Run reports (#1301)
+
+The concrete failure prevented is a fix round spent on a head whose previous
+round's run already said there was nothing it could fix. On
+cgwalters-forge/bootc-dev-actions#9, round 1 (tracker run 47243131684) reported
+that the only failing check never ran because no runner has its labels, and the
+poll stopped quoting that. When the label came off twelve hours later, the poll
+started round 1 again on the same head (run 47359108426), which found the same.
+`pr.runReports: true` in the pass (`runReports: true` in standalone poll)
+enables it; it is off by default.
+
+A plain stop (not a supervisor's) that quotes its run's checked reason, as
+[stop reasons](#stop-reasons-1119) or the stop below do, records that run in
+its marker next to the head (`reported_run`), and its release instructions say
+so. Once its label or review request is off, a fix, continuation or rerun round
+on that same head waits for the operator instead (`run … reported nothing it
+could fix on HEAD before its stop was released`), and stale-stop recovery
+skips it, as a [missing-data hold](#missing-data-recovery-holds)'s. The wait
+writes and reads nothing. A new head, the operator's answer while it is still
+labelled, or the operator's review of the head submitted after the stop starts
+fresh rounds as before; a marker without the field holds nothing.
+
+It also applies where [failed rounds count](#failed-rounds-count-1294) would
+start the next fix round on the head a round the poll started left unchanged,
+and only when that round's run succeeded. The poll reads that exact run's checked
+report as [stop reasons](#stop-reasons-1119) do: one artifact of the first
+attempt of a public caller's run, quoted only if a fresh read still shows that
+attempt completed and unchanged. If it is a single `noop` with its reason
+(or, with `stopReasons`, a `missing_data` one), the head stops instead, with
+the usual label or review request and the reason quoted below the release
+instructions, with or without `stopReasons`; with `supervisorHolds` it is an
+empty-fix infrastructure stop, as any empty round's. A run that failed, a report without such a
+reason, a private caller, a rerun, or a round an operator directed keeps the
+existing decision. So does a read that fails, such as a broken archive; the
+pass's line for the pull request says why. The reads are repeated each pass
+the round would be counted, whether or not the stop can be written.
+
+The run's report is the only evidence: no comment, by the bot or anyone else,
+and no PR text is read; the poll's own marker binds the head to the exact run.
+The reason only withholds rounds on that head; it routes, releases or grants
+nothing, and its prose decides nothing else. Acting on what the reason
+names, such as a check with no runner (agent-board#1300), is not done here; nor
+is reading the run's comment on its item, which needs agentic-job to bind it to
+the run before it can stand in for the report.
+
+Deployment requires tracker `.github/pass.json` key `pr.runReports` set to
+`true`; no caller configuration is changed here.
+
 ### Review run failures (#1119)
 
 The concrete failure prevented is a fix round charged to the branch when only
@@ -160,13 +247,15 @@ it is off by default, needs `reviewWorkflow` and is refused with `reviewPools`,
 whose review runs from the default branch and are not among the head's checks.
 
 It applies to the bot's pull request from its fork that would wait for its
-review but for failed checks, with no round of its own at that head. Every
-failed check must be attributed to the review workflow's run by the head's
-rollup: the check's suite must name the exact newest `pull_request_target` run
-of the configured workflow file for this head, matching its repository and
-run ID as well as its workflow ID and event. Missing run IDs, failures from
-older runs, and failures split across runs keep the usual decision. A check's
-name, link or title is never evidence. A name another
+review but for failed checks, with no round of its own at that head. Attribution
+considers only current checks, after the usual supersession rules have dropped
+older entries. Every remaining failed check must be attributed to the review
+workflow's run by the head's rollup: the check's suite must name the exact newest
+`pull_request_target` run of the configured workflow file for this head, matching
+its repository and run ID as well as its workflow ID and event. Missing run IDs,
+repository mismatches, current failures from older runs, and current failures
+split across runs keep the usual decision. A check's name, link or title is never
+evidence of attribution. A name another current
 check also failed under, a status context, a merge-group entry or a check
 pending past `redChecks`, an operator approval, a conflict, any branch CI
 failure, and any check still pending keep the usual fix or stop decision, so a
@@ -174,8 +263,9 @@ branch's own failure is never hidden. A job of the review workflow that fails
 because of the head itself is treated as the review's failure too: it is re-run
 once and then goes to a person, not to a fix round.
 
-Such a head then takes the existing review rerun path: the newest run's failed
-jobs run once more within a day of its creation, as a write step. While the
+Such a head then takes the existing review rerun path: all the newest run's
+jobs run once more within a day of its creation, as a write step, so its
+registration job mints a fresh single-use tailnet key (#1296). While the
 newest run is still going the head waits. A run that fails again after a rerun
 goes to a person without a fix round; a run too old to re-run does too with
 `unstall`, and otherwise keeps the fix round. GitHub's run attempt is the
@@ -187,6 +277,69 @@ and lost-claim recovery remain open in #1119.
 
 Deployment requires tracker `.github/pass.json` key `pr.reviewFailureReruns` set
 to `true`; no caller configuration is changed here.
+
+### Failures the base has too (#1312)
+
+The concrete failure prevented is a fix round spent, and then a stop, on a check
+that fails on the base branch as well (cgwalters-forge/ostree#7, whose "Debian
+Stable 32 bit" job could not resolve its package mirror on main either): the
+head cannot fix it. `pr.baseFailures: true` in the pass (`baseFailures: true` in
+standalone poll) enables it; it is off by default.
+
+Where a harness head would take a fix round or stop for its failed checks
+alone (nothing else, such as a conflict, a review asking for changes, a stack
+step or an operator answer, would), and no check is pending, the poll reads the
+check rollup of its base branch's tip once a pass for each base. If every
+failed check of the head is also failing there as the same check with the same
+conclusion, the head waits with `pre-existing failure on base: CHECK (BASE RUN)`
+instead, also on the head a round left unchanged: no round, label or stop. With
+`checkReruns` or `reruns`, the failed jobs still run once more first. A check
+run is the same check only by its name, app and workflow, a status by its
+context; the base's newest run of it, whatever its event, counts, a cancelled
+run is no failure to share, a check run without an app matches nothing, and a
+base rollup past one page matches nothing. A failure the base does not
+share or a merge-group failure keeps the usual decision. A head's failure of a
+check the base fails too is taken as the base's, even where the head broke it
+another way or set out to fix it; the wait says so each pass, and once the
+base's check passes, the next pass decides as before. A fix run's report that
+says the same carries no reason code, so its prose decides nothing here.
+
+Deployment requires tracker `.github/pass.json` key `pr.baseFailures` set to
+`true`; no caller configuration is changed here.
+
+### Stale heads waiting on the operator
+
+The pass rebased a pull request only once the operator had approved it, so a
+midstream draft waiting for its first read fell far behind its base (one was
+119 commits behind main) and the operator read a stale diff or asked for a
+rebase by hand (#1419). `pr.rebaseBehind: N` in the pass (`rebaseBehind` in
+standalone poll) enables the fix; 0, the default, leaves it off.
+
+For a clean (`MERGEABLE`) PR from the bot's fork or a configured `headOwners`
+branch that the bot authored, eligible waits are a midstream draft waiting
+for promotion and, in our own space, an explicit approval gate or a withheld
+review. A needs-you approval row shown only because the review agent approved
+a head whose review doesn't count is not an approval gate for this update.
+The poll compares the head with its base once checks have settled, without an
+in-flight fix (including a round marked on this head whose run is not yet
+named, within the fix run timeout) or unresolved round claim, and only when
+GitHub auto-merge is off. More than N commits behind,
+and where the pull request's REST read says it is `rebaseable` at that head,
+it takes the same head-pinned rebase update as
+a behind auto-merge head instead (`update: C commits behind BASE, more than
+rebaseBehind's N, …`), at most one a repository each pass; no comparison is
+read in a repository once it had its update. The update also takes the round's
+branch admission: fix bounds, `ownerBranches` and shared heads. If a read
+fails, GitHub says it does not rebase, or a hold or older overlapping work would refuse the update, the wait stays on the
+needs-you list.
+The new head goes through its checks and review again, and the next pass
+decides the wait as before. A conflict still takes its rebase or fix round. A
+quiet wait is compared again on its next whole read. GitHub's rebase update
+replays the branch's commits onto the base; dropping one whose change the base
+already has is left to it and not checked here.
+
+Deployment requires tracker `.github/pass.json` key `pr.rebaseBehind` set to a
+threshold such as `20`; no caller configuration is changed here.
 
 ### Declared PR dependencies (first slice of #936)
 
@@ -570,8 +723,21 @@ required one does. It has been exercised against recorded responses only.
 
 The [pass's opt-in draft route](pass/reviews.md#midstream-draft-buckets-opt-in-producer-slice-of-648)
 is the producer slice of #648. The result producer must submit an Actions-bot
-`APPROVED` review at the inspected head, containing exactly one JSON fence
-named `agent-board-draft-review` and the existing single gh-aw run marker.
+`COMMENTED` (or `APPROVED`) review at the inspected head, containing exactly one
+JSON fence named `agent-board-draft-review` and the existing single gh-aw run
+marker. The pass reads the Actions bot's newest `APPROVED` or
+`CHANGES_REQUESTED` review of the head, its approval-withheld comment, or a
+`COMMENTED` one that cites a run in the draft's repository and whose fence
+names this repository, pull request and head; other comments neither supersede
+a result nor steer review intake. A change request, a withheld approval, or a
+newer approval without a valid result, means deep. The actions wrapper does
+not publish an approving review for a classifier, since a ruleset that accepts Actions-bot
+approvals could count it toward merging. Accepting a comment widens who can
+post one: any base-repository workflow with `pull-requests: write`, even where
+Actions may not approve. The run, writer-job and submission-window checks still
+apply, and a forged result buys only a label. The review state never decides quick
+or deep, and a commented result is not read as a merge approval: the pass never
+marks ready, merges or approves from a classification.
 This is not a PR-body annotation, label or arbitrary comment. For example
 (the title/description must be the exact current PR strings):
 
@@ -669,6 +835,24 @@ last base change. Missing/stale evidence and review failures remain deep/pending
 the classifier never starts fix work to make a draft quick.
 
 ## Failed checks before fix rounds
+
+`pr.waitRunnerTimeouts: true` in pass (`waitRunnerTimeouts: true` in standalone
+poll) keeps confirmed GitHub Actions runner queue timeouts pending on the bot's
+PRs in its own organization. It is off by default. The poll looks for GitHub's
+24-hour runner queue timeout annotation on a cancelled Actions check and
+confirms that the job for that head had no assigned runner and no steps. A
+cancellation alone does not qualify. It examines at most five candidates per
+PR within the normal request budget. A confirmed timeout won't trigger a fix
+round or a stop, but it doesn't make CI green. Other failures still count;
+existing operator holds aren't released.
+
+For a midstream fork, fix the workflow on the fork as well: skip the job before
+runner selection if the fork doesn't serve its `runs-on` labels, and record the
+job, labels, and reason in the fork's notes. For example, in
+`cgwalters-forge/bootc-dev-actions`, the `test-bootc-host-setup-rhel10` job in
+`.github/workflows/test-actions-pr.yml` requests `rhel10-x86_64-16c-64g`.
+Keep such a skip fork-only; don't carry it upstream or treat it as a passing
+RHEL test.
 
 A transient CI or infrastructure failure can spend the paid fix rounds on
 work the agent cannot repair, then leave the PR at `needs-human`. The pass's
@@ -788,6 +972,31 @@ and the pass's Status, holds, promotion and sessions keep their usual scope.
 Drain in-flight central rounds before enabling an applying maintainer; this
 setting does not cancel existing runs or disable the pass's separate
 `fixPlans` scheduling. Check pending fix plans before handover as well.
+
+#### Check overlap decisions offline
+
+Run from the agent-board root:
+
+```sh
+cargo test --locked -p agent-board --bin agent-board standalone_and_pass_preview_the_same_open_pr_cap
+```
+
+The test loads [the single-repository config](../fixtures/poll/maintain-shadow.json)
+generated by `just maintain-shadow-config .github/pass.json cgwalters-forge/agentic-job`
+in `cgwalters-forge/tracker` at `032ce2095ccaedabf2dd5af44ef9e57e96d45b19`.
+It parses the real standalone `poll --dry-run --config` arguments and uses the
+normal poll runner. A central pass preview uses the matching PR settings
+narrowed to the same repository. Both start with empty state and read the same
+synthetic responses at a fixed clock, with the same synthetic fix bounds.
+
+All 12 open bot PRs have complete changed paths. An older PR has a fix round
+running; two younger PRs have requested changes. Both previews must hold only
+the overlapping candidate behind the named older PR and propose a fix for the
+disjoint candidate. With only `openPrCap` removed, the standalone preview must
+propose both fixes. The test transport fails on unexpected reads and writes
+and cannot fall back to the network. This checks decision parity for those
+inputs, not live GitHub responses, the historical cap of 6, or the behavior of
+the full deployed pass or an applying poll.
 
 ### Maintainer report
 
@@ -1112,6 +1321,17 @@ run apply would refuse, after which the pull request was labelled
 the file is the head repository's own decision, made in a commit to its
 default branch; the poll never writes it.
 
+A repository whose default branch cannot carry the file, such as a fork kept
+equal to its upstream, can be accepted by the caller instead, as apply accepts
+it: the `--fix-bounds` file whose `repos` lists the pull request's repository
+and whose `branches` admit its head branch lists the head repository, as
+`owner/repo` or `owner/*`, in its `[github.outputs]` `own-branch-repos`
+(agentic-job#5300). Then the poll accepts the round without reading the file
+(agent-board#1305). Neither another file's list nor one admitting only by
+`own_author` counts, since the caller picks the run's file by its target
+repository. A glob in any other form is left out, so such a head's file is
+read as before; apply checks the list again and stays the check.
+
 With the pass's [`pr.ownSpaceOnly: true`](pass/configuration.md#one-configuration-file) (off
 by default; a standalone poll's `ownSpaceOnly`), the poll writes nothing in a
 followed repository outside our own space, the organization of `dispatchRepo`
@@ -1169,6 +1389,32 @@ request, for one, starts none. Exhausted, the pull request goes
 to [agent recovery](#agent-recovery-instead-of-operator-parking-992) where
 `agentRecovery` is on, else to `needs-human`. In pass it is `pr.fixRounds`.
 
+`expireQueuedFixes` (pass: `pr.expireQueuedFixes`, off by default) reports a
+fix dispatch that is still queued with no jobs past the existing seven-hour
+run timeout, instead of reporting it as work in flight forever. The poll reads
+at most one jobs page per candidate and requires a complete empty result.
+Running jobs and unreadable or inconclusive results do not expire. The existing
+round stays charged and the operator sees a wait without a label or a new
+marker. Keeping the receipt prevents a replacement while the original can
+still start, including if it starts late and pushes a new head before finishing.
+The poll neither cancels the run nor refunds the round.
+
+`expireQueuedReviews` (pass: `pr.expireQueuedReviews`, off by default,
+agent-board#1416) does the same for the review job's run a head waits on: the
+newest run of the dispatched review (`reviewPools`) or of the
+`pull_request_target` review (`reruns`, `unstall` or `reviewFailureReruns`)
+that is attributed to the head as before, by workflow, head and, for a
+dispatched run, title. Where that run is still queued with no jobs past the
+same seven-hour timeout, and was created after the base last changed, the
+head's wait says so as an infrastructure stop that only a person moves,
+listed for the operator as an expired fix is. It
+uses the fix path's evidence check, so a run that started, has jobs, started
+late or whose jobs read is unreadable or incomplete keeps its ordinary wait.
+The stop writes nothing: no label, marker, cancellation, rerun, replacement,
+fix round, released review slot or reservation, or merge. The review stays
+required, failing branch CI still takes its own step, and each pass decides
+again, so a run that starts or a review that counts ends the stop.
+
 `waitPriorFix` (pass: `pr.waitPriorFix`, off by default, agent-board#1169)
 keeps the ordinary walk from starting a fix, continuation or rebase round on a
 new head while the fix recorded for the previous head may still be running. A
@@ -1180,6 +1426,67 @@ marker's time, as the red-check and review turns already do. A marker older
 than that timeout, a stopped marker, a legacy marker without a time and one on
 the current head are not read. It spends no round and writes nothing; bringing
 a branch up to date and stops are not held by it.
+
+`stopLapses` (pass: `pr.stopLapses`, 0 to 20, default 0 for off,
+agent-board#1329) lets a stop lapse once the PR's head has moved. With
+`assignHolds`, a stop requests the operator's review, and that request held
+the PR on every later pass even after a new head was pushed and approved. When
+the bot's newest marker is a stop that requested the
+operator's review for a head other than the current one, the operator's review
+is still requested, and the operator has neither commented on the PR nor
+reviewed it since the stop, and the newest of the PR's last 20 review request
+events for the operator is the bot's request, made no later than the stop was
+posted, the pass removes the request and decides the PR as
+if the operator had removed it: merge if approved and green, otherwise review
+or fix with fresh rounds. It logs `OWNER/REPO#N stop lapse: pass stop for older
+head SHA removed OPERATOR's review request` for each one. It removes at most
+`stopLapses` requests a pass, each one `--max-writes` step in a preview as in
+apply; a preview says `would remove` and writes nothing. One either holds back
+logs `stop lapse: held by …` and is a held step, so a
+[change-driven walk](pass/change-walk.md#change-driven-pull-request-walk)
+visits the PR again. A request someone
+renewed after the stop, one the bot made after it (a later stop whose marker
+was not written), or one whose event is not among those read, stays. A
+PR with a person's `hold` or `needs-human` label, or more labels than one read
+shows, a draft, a repository the pass does not write in and a stop without a
+readable time stay held. A priority review turn does not take a PR under a
+review hold, so its lapse waits for the ordinary walk.
+
+`fixRecommendations` (pass: `pr.fixRecommendations`, off by default,
+agent-board#1189) reports the recommendation a blocked fix run leaves, in the
+format of the tracker's fix profile (tracker#1898): one comment with an
+`agent-board-recommendation` block of schema `agent-board/recommendation/v1`
+naming the pull request, its full head commit, one of `narrow_text`, `split`,
+`close_superseded`, `rebase`, `needs_permission` or `operator_question`, a
+reason and a `detail` object. Only a bot pull request's decision line changes:
+before any started run's link, it gains the accepted action and, for a public
+repository, a bounded excerpt of the reason, or why the bot's comments carrying a block since the
+marker's round were ignored; anyone else's are not mentioned. The
+decision, its writes and the fix rounds stay the same, and the recommendation
+grants no authority to act. As a display-only setting it is not part of the
+scope of saved holds, so neither adding the option nor turning it on resets
+them.
+
+A bot login is not provenance, since the poll posts as the bot too. A comment
+counts only where the run is the one the poll's marker recorded for the
+current head, already read for that head and completed; the comment is the
+bot's and ends with agentic-job's apply footer naming that run and attempt,
+and it was posted and last edited while that attempt ran. A pull request
+whose head the run moved, or one already labelled or stopped, has no run read
+for its head, so its recommendation is reported as unsupported provenance; so
+is one without the footer. More
+than one comment from the run, a wrong pull request, a stale or short head, an
+unknown action, schema or field, or more than one block is reported and not
+taken, as is everything while the pull request is read in part or the run is
+still going. Nothing is recorded between passes, so each pass reports the
+same comment again; a later slice that acts on it must not act twice.
+
+Live recommendations need two rollout steps first: the fix arm of
+`jobs.policy.with.outputs` in cgwalters-forge/actions'
+`.github/workflows/cgwalters-agentic-job.yml` must opt in to `add_comment`
+(with the caller's one-comment cap and fixed pull request target), and the
+tracker must pin that wrapper. Until then the fix profile records its blocker
+in the run report and there is nothing to read here.
 
 `holdRecurringBlockers` (pass: `pr.holdRecurringBlockers`, off by default)
 pauses automatic fixes on a public bot-fork PR in our own space when the
@@ -1274,7 +1581,9 @@ the branch below, with that branch's review workflow. Nothing asks the review
 job to run again, so the bot's pull request goes to `needs-human` for the
 operator to review the head against the new base; with the pass's
 [`reruns`](pass/reruns.md#reruns), a head behind its new base is rebased onto it
-instead, and its push asks for that review.
+instead, and its push asks for that review. If that refresh is not taken,
+opt-in [supervisor holds](pass/infrastructure-stops.md) route stale automated
+approvals to `needs-infra-fix`, not to the operator.
 
 `pr.stackRecovery: true` (`stackRecovery: true` in standalone poll) detects
 a former or rewritten stack; it does not repair one. An unchanged current
@@ -1294,14 +1603,24 @@ commits. Incomplete history waits the same way, since it could hide such a
 move; with more than 100 force-pushes, only a review after the oldest one read
 clears it. A force-push of a branch GitHub no longer names, or unread
 force-pushes, count only when complete retarget history leaves a stack base
-possible by then. Recordings made with the option before force-pushes were read no
-longer match the poll's query and need re-recording.
+possible by then. Recordings with the option enabled need to include the poll's
+current query, which reads both force-push history and the live base ref.
 
 Verify the inherited work, rebasing it away if needed, then review the head.
 The hold is computed from the PR, not a label. When auto-merge or a
 merge queue entry is active, the operator's wait asks them to cancel it on
 GitHub first; the poll does not cancel it. The option is off by default and
 grants no new permission.
+
+With the option on, the poll compares a current stack's live base commit
+(a `dispatch/` base other than the default) at decision time and at the
+existing stack admission check for the ordinary PR walk, draft reconciliation,
+deferred review, dependency release or branch update, and recovery triage
+starts. A changed, deleted or unread base discards that decision but does not
+prevent imposing a dependency hold. This comparison is not part of
+comment-triggered fixes, publication hand-over, or the additional triage-grant
+read. It catches only a move between the two reads; it cannot tell a force-push
+from a fast-forward or prove which commits the upper PR inherited.
 
 ### Outage refunds
 
@@ -1350,10 +1669,19 @@ poll limit and the pass's stage share and `--max-writes` still bound each run.
 This does not establish exclusive authority over other credentials. Configure
 GitHub's default-branch rules to require the queue without bypass, and retire
 other callers' direct-merge/auto-merge paths before deployment as the sole merge
-manager. Existing auto-merge requests are still skipped, not cancelled or repaired;
+manager. This option does not cancel or repair existing auto-merge requests;
 all-author discovery, attribution of incompatible auto-merge requests, conflict
 ordering and a dedicated workflow remain follow-up work. `mergeQueue` below is
 the separate existing bounded recovery policy, not enabled by this option.
+
+`recoverAutoMergeQueue: true` (pass: `pr.recoverAutoMergeQueue`) is off by
+default. It addresses a PR that auto-merge never queued after approval arrived.
+For followed own-space PRs with auto-merge on, `CLEAN` merge state and no queue
+entry, the poll uses its normal approval, check and hold gates. It rechecks the
+PR before writing and enqueues the approved head only while the base has a queue
+rule. A removal since auto-merge was enabled is not a missed admission and this
+option does not retry it. Recovery never falls back to direct merge or toggles
+auto-merge. The same request, queue and write limits apply, and preview does not write.
 
 `mergeQueue` (absent by default, which leaves a removed pull request to be
 enqueued again like any other) has the poll own the merge queue
@@ -1629,45 +1957,33 @@ bounded rounds on the bot's own draft, so a false one costs that wait, or a
 round and a `needs-human` hold.
 `continuation.pools` (absent by default) names a pool for a `budget`,
 `runtime` or `cap` checkpoint, as pools are how a run gets more budget, time or a higher cap; the `cap` pool
-is used once a pull request. A changed continuation accepted as complete is
-marked ready by agentic-job, not by this poll. An unchanged result can be
-genuinely complete without inventing a commit, but accepting it as complete
-requires explicit checked evidence for that PR, head and run. Missing notes,
-green CI, a bot assertion or a `noop` alone are not that evidence. Incomplete
-work or failed/unavailable verification must retain a checkpoint. Head messages
-without one still fall back to the body's checkpoint, even an old one; removing
-that fallback would turn absent notes into false completion. Once the pull
-request is ready, a leftover body checkpoint and a failed continuation are not
-by themselves merge holds. The current head still needs approval and green
-checks, and the usual poll holds still apply.
+is used once a pull request. Agentic-job, not this poll, marks a continuation
+ready after a verified push when its readiness checks allow it.
 
-The tracker `dispatch.yml` calls actions' `cgwalters-agentic-job.yml`.
-The policy/check/apply pin inspected for the initial continuation correction was
-[`427ce2295925654be9c35e91ca5cee91bbc2c9ea`](https://github.com/cgwalters-forge/agentic-job/tree/427ce2295925654be9c35e91ca5cee91bbc2c9ea).
-Its `run/handback.rs` reads `outcome.json`'s `checkpoint.complete`, but
-`check/mod.rs` exports a checkpoint only from an accepted PR body or push
-message. `apply/readiness.rs` requires a push, so an unchanged `noop` does not
-authorize readiness. The missing companion contract is a producer disposition
-for explicit unchanged completion, validated by check and carried in its trusted
-artifact to apply, bound through policy to repository/PR, exact head and run
-(including attempt). It must reject missing, malformed, contradictory or stopped/
-failed verification evidence and recheck the open PR/head and holds before any
-readiness change. Raw agent outcomes must not become completion authority here.
-No new format or consumer is introduced; unchanged acceptance remains disabled.
+If no content edits are needed, the continuation brief allows a history-only
+fold after required verification and review pass, on a clean checkout at the
+pinned head. The tip must be a standalone checkpoint whose parent is an ordinary
+commit in the same PR series. The checkpoint can carry file edits, but they must
+belong in that parent, not in a separate commit. Keep earlier commits and the
+parent's full message and trailers; the result must have the pinned head's tree
+and one fewer commit. Opening commits, body-only checkpoints and ambiguous history
+are not foldable.
 
-The companion has since added trusted continuation identity, attempt-bound
-artifacts and an inert producer/checker with caller-pinned required verification;
-the [handoff at `0ddd539`](https://github.com/cgwalters-forge/agentic-job/blob/0ddd539a1613f0872fdd5af5dc9815750bc65427/docs/safe-outputs.md#unchanged-completion-remains-unavailable)
-still explicitly leaves unchanged readiness unavailable. Guarded apply is owned
-by [agentic-job#3381](https://github.com/cgwalters-forge/agentic-job/issues/3381).
-These prerequisites are not evidence of caller activation or accepted completion.
-The brief/docs/regression correction is independently valid without that consumer;
-it neither enables unchanged acceptance nor completes the live acceptance below.
+This is a push, not a `noop`. The trusted fix handback must already admit a
+[bounded replacement push](https://github.com/cgwalters-forge/agentic-job/blob/v0.6.24/docs/safe-outputs.md#replacing-the-complete-series),
+which is off by default. The runner checks the full series from the admitted PR
+base, leases the push to the pinned head and applies its existing
+[readiness checks](https://github.com/cgwalters-forge/agentic-job/blob/v0.6.24/docs/safe-outputs.md#ready-or-draft).
+The brief adds no permission and does not establish live caller readiness.
 
-[tracker#1071](https://github.com/cgwalters-forge/tracker/issues/1071) owns remaining
-live acceptance: a separately authorized continuation must record PR/head/run,
-working fmt/clippy, required checks and a valid changed or explicitly complete
-unchanged result without an incomplete hold. Unit tests do not prove it.
+If verification is incomplete or the replacement is unavailable or refused,
+keep the draft and checkpoint. A no-push result may report completed work but
+does not authorize readiness. Neither a missing checkpoint marker nor green CI
+is completion evidence. Head messages without a checkpoint still fall back to
+the body's, even an old one. Once the pull request is ready, a leftover body
+checkpoint and a failed continuation are not by themselves merge holds. The
+current head still needs approval and green checks, and the usual poll holds
+still apply. A local replay proves the replacement shape, not live acceptance.
 
 agentic-job does not rewrite the title or description from continuation commits.
 With `continuation.retitle: true` (off by default) the poll

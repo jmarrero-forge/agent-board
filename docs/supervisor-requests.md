@@ -117,6 +117,29 @@ untouched. A closed bug alone is not proof of a landed fix. A concurrent re-hold
 with a different stop refuses. No credential, target bounds, spending, workflow
 permission or upstream posting authority is added.
 
+### Stale review requests
+
+An old automated change request can spend fix rounds without asking the
+current review task. To limit repeat spend, `agent.dailyCaps.refresh_review`
+defaults to zero and uses the existing checked executor's rolling daily cap.
+A request names `repository`, `item` (PR number), `head` (full SHA), and `run`
+(the cited review run ID). It accepts no workflow, pool or task input.
+
+The executor reads trusted `agent.passConfig` and requires a public, ready PR
+from the bot's fork to the default branch of an own-space repository followed
+by both controllers. The latest counted job verdict on the head must request
+changes and be more than 24 hours old. A current human verdict, operator review
+request, explicit hold, unresolved round or incomplete evidence blocks it.
+Review-task revision isn't an eligibility signal until there's trusted evidence
+for it. Both `REVIEW_EXACT_HEAD_DISPATCH` and `AGENT_REAL_REVIEWS` must be `true`.
+
+The serialized executor deduplicates against the bot's PR comment history
+before reserving the cap and again before writing. The receipt remains a
+one-request-per-head record even after the poll stops acting on it. An
+ambiguous comment write stays charged under the existing accounting rules.
+The [poll alone admits and dispatches](pass/reviews.md#refreshing-stale-changes-requested-reviews)
+the review. Leave the cap off until the separately reviewed caller pilot passes.
+
 ### Triggering the agent
 
 `supervise trigger` decides whether the agent
@@ -400,12 +423,17 @@ delimiter) and keeps its diagnostics on stderr. All but `due` also take
   a sweep skips the trigger when every failing check also failed in the
   previous report; without two readable reports it never skips. Off by
   default.
-- `supervise compose --task TASK --event "$GITHUB_EVENT_PATH" [--prompt TEXT]`
+- `supervise compose --task TASK --event "$GITHUB_EVENT_PATH" [--prompt TEXT] [--chat]`
   prints `task`: the profile and skill read from `agent.profile`, then the
   trigger's task, then the operator request, at most 48 KiB. The request is
   the dispatch's prompt, or a comment's body when the event is a comment by
   the configured `operator` on the locked `agent.requests` issue (not a pull
-  request); any other comment is refused.
+  request); any other comment is refused. For interactive sessions, `--chat`
+  puts a short instruction before the same task: answer the operator first,
+  and sweep only on request or when the session signals idleness. The
+  instruction counts toward the same 48 KiB bound. Compose does not open a
+  session, detect idleness or schedule a sweep. Omit `--chat` for existing
+  behavior.
 - `supervise preview --result-url URL` prints the agent's comment on the
   requests issue between `::stop-commands::` markers, applying nothing;
   `--requests FILE` prints the comment in the agent's safe outputs instead.
@@ -714,6 +742,7 @@ A complete supervisor file:
       "remove_needs_human": 1,
       "clear_needs_human": 4,
       "release_listed": 10,
+      "refresh_review": 0,
       "replace_state": 4,
       "status_update": 1
     },

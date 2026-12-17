@@ -38,6 +38,9 @@ const SEQUENCE: &str = "$sequence";
 /// The key of a fixture response whose first read replaces other responses.
 const THEN: &str = "$then";
 
+/// The key of a fixture response that fails with this HTTP status.
+const STATUS: &str = "$status";
+
 struct Fake {
     responses: RefCell<serde_json::Map<String, Value>>,
     apply: bool,
@@ -212,15 +215,17 @@ impl Api for Fake {
             }
             body => body.cloned(),
         };
-        match body {
-            Some(body) if !body.is_null() => Ok(body),
-            _ => Err(Http {
-                method: method.into(),
-                path: path.split('?').next().unwrap_or_default().into(),
-                status: 404,
-            }
-            .into()),
+        let status = match &body {
+            Some(body) if body.get(STATUS).is_some() => body[STATUS].as_u64().unwrap(),
+            Some(body) if !body.is_null() => return Ok(body.clone()),
+            _ => 404,
+        };
+        Err(Http {
+            method: method.into(),
+            path: path.split('?').next().unwrap_or_default().into(),
+            status: u16::try_from(status).unwrap(),
         }
+        .into())
     }
 }
 
@@ -512,6 +517,293 @@ fn optional_host_stage_waits_for_review_and_is_off_by_default() {
     assert!(matches!(next(&facts), Step::Stall(_)));
 }
 
+const STEP_HEAD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+const STEP_MERGE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// The listing of release-train PRs on `repo`'s `branch` from `fork`.
+fn step_list(repo: &str, fork: &str, branch: &str) -> String {
+    format!(
+        "/repos/{repo}/pulls?state=all&head={}:{branch}&per_page=100",
+        owner(fork)
+    )
+}
+
+/// `repo`'s PR `number` from `fork`'s `branch`, open since `created`.
+fn step_pr(repo: &str, fork: &str, branch: &str, number: u64, created: &str) -> Value {
+    json!({
+        "number": number, "state": "open", "merged_at": null, "created_at": created,
+        "html_url": format!("https://github.com/{repo}/pull/{number}"),
+        "head": {"ref": branch, "sha": STEP_HEAD, "repo": {"full_name": fork}},
+        "base": {"ref": "main", "repo": {"full_name": repo, "default_branch": "main"}}
+    })
+}
+
+/// Lists `repo`'s PR from `fork` as opened and updated over an hour
+/// ago, with no checks on its head or test merge commit; returns its URL.
+fn unchecked_step(f: &mut Value, repo: &str, fork: &str, branch: &str, number: u64) -> String {
+    let mut pr = step_pr(repo, fork, branch, number, "2026-10-23T12:00:00Z");
+    pr["updated_at"] = json!("2026-10-23T13:00:00Z");
+    let url = pr["html_url"].as_str().unwrap().to_owned();
+    let r = &mut f["responses"];
+    r[step_list(repo, fork, branch)] = json!([pr]);
+    r[format!("/repos/{repo}/pulls/{number}")] = json!({"state": "open",
+        "head": {"sha": STEP_HEAD}, "mergeable": true, "merge_commit_sha": STEP_MERGE});
+    for sha in [STEP_HEAD, STEP_MERGE] {
+        for what in ["check-runs", "status"] {
+            r[format!("/repos/{repo}/commits/{sha}/{what}?per_page=1")] = json!({"total_count": 0});
+        }
+    }
+    url
+}
+
+#[test]
+fn an_open_step_reports_no_checks_only_once_read_and_old() {
+    let actions = "cgwalters-forge/actions";
+    let branch = "release-train/v0.6.4";
+    let mut base = fixture("wrappers-887");
+    let url = unchecked_step(&mut base, actions, "cgwalters-bot/actions-1", branch, 355);
+    let list = step_list(actions, "cgwalters-bot/actions-1", branch);
+    let pull = format!("/repos/{actions}/pulls/355");
+    let listing =
+        |sha: &str, what: &str| format!("/repos/{actions}/commits/{sha}/{what}?per_page=1");
+    let listed = |created: &str, updated: &str| {
+        let mut pr = step_pr(actions, "cgwalters-bot/actions-1", branch, 355, created);
+        pr["updated_at"] = json!(updated);
+        Some(json!([pr]))
+    };
+    let reread = |sha: &str, state: &str, mergeable: Value| {
+        Some(
+            json!({"state": state, "head": {"sha": sha}, "mergeable": mergeable,
+            "merge_commit_sha": STEP_MERGE}),
+        )
+    };
+    let issue = "https://github.com/cgwalters-forge/tracker/issues/880";
+    let reason = format!(
+        "the wrappers' pin bump {url} has had no checks on its head or test merge commit for an hour; push to it, or close and reopen it"
+    );
+    let diagnosed = format!("{issue} v0.6.4: wait ({reason})");
+    let waiting = format!("{issue} v0.6.4: wait (the wrappers' pin bump)");
+    let count = |n: u64| Some(json!({"total_count": n}));
+    let unread = "cannot tell whether";
+    let moved = "the step PR closed or its head changed";
+    // Each case replaces responses of `base`; `None` makes a read fail.
+    for (changes, expected, note) in [
+        (vec![], &diagnosed, None),
+        // Within the hour of opening or of a push: not read.
+        (
+            vec![(
+                list.clone(),
+                listed("2026-10-23T13:30:00Z", "2026-10-23T13:30:00Z"),
+            )],
+            &waiting,
+            None,
+        ),
+        (
+            vec![(
+                list.clone(),
+                listed("2026-10-23T12:00:00Z", "2026-10-23T13:30:00Z"),
+            )],
+            &waiting,
+            None,
+        ),
+        // Pending or failed checks count, on either commit.
+        (
+            vec![(listing(STEP_HEAD, "check-runs"), count(1))],
+            &waiting,
+            None,
+        ),
+        (
+            vec![(listing(STEP_HEAD, "status"), count(2))],
+            &waiting,
+            None,
+        ),
+        (
+            vec![(listing(STEP_MERGE, "check-runs"), count(1))],
+            &waiting,
+            None,
+        ),
+        (
+            vec![(listing(STEP_MERGE, "status"), count(1))],
+            &waiting,
+            None,
+        ),
+        // A conflicting PR has no test merge commit to read.
+        (
+            vec![
+                (pull.clone(), reread(STEP_HEAD, "open", json!(false))),
+                (listing(STEP_MERGE, "check-runs"), None),
+            ],
+            &diagnosed,
+            None,
+        ),
+        // A read that fails or does not state its count is no answer.
+        (
+            vec![(pull.clone(), reread(STEP_HEAD, "open", Value::Null))],
+            &waiting,
+            Some(unread),
+        ),
+        (
+            vec![(listing(STEP_HEAD, "check-runs"), None)],
+            &waiting,
+            Some(unread),
+        ),
+        (
+            vec![(
+                listing(STEP_HEAD, "check-runs"),
+                Some(json!({"check_runs": []})),
+            )],
+            &waiting,
+            Some(unread),
+        ),
+        (
+            vec![(listing(STEP_MERGE, "status"), None)],
+            &waiting,
+            Some(unread),
+        ),
+        (
+            vec![(pull.clone(), reread(STEP_MERGE, "open", json!(true)))],
+            &waiting,
+            Some(moved),
+        ),
+        (
+            vec![(pull.clone(), reread(STEP_HEAD, "closed", json!(true)))],
+            &waiting,
+            Some(moved),
+        ),
+    ] {
+        let mut f = base.clone();
+        for (path, response) in &changes {
+            let responses = f["responses"].as_object_mut().unwrap();
+            match response {
+                Some(response) => responses.insert(path.clone(), response.clone()),
+                None => responses.remove(path),
+            };
+        }
+        let out = replay(&f, true).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&expected.as_str()), "{changes:?}: {out}");
+        for line in [unread, moved] {
+            assert_eq!(out.contains(line), note == Some(line), "{changes:?}: {out}");
+        }
+        assert!(!out.contains("POST "), "{changes:?}: {out}");
+    }
+
+    // Four reads established the facts. Without room for the five-read
+    // probe, the train keeps waiting rather than failing the pass.
+    base["config"]["requestLimit"] = json!(8);
+    let out = replay(&base, true).unwrap();
+    assert!(out.lines().any(|l| l == waiting), "{out}");
+    assert!(
+        out.contains("not enough requests left to tell whether"),
+        "{out}"
+    );
+    assert!(!out.contains("POST "), "{out}");
+    base["config"]["requestLimit"] = json!(9);
+    let out = replay(&base, true).unwrap();
+    assert!(out.lines().any(|l| l == diagnosed), "{out}");
+    assert!(!out.contains("POST "), "{out}");
+}
+
+/// Each waiting stage reports its own old step PR without checks.
+#[test]
+fn every_waiting_stage_reports_a_step_without_checks() {
+    let release = "/repos/cgwalters-forge/agentic-job/releases/tags/v0.6.4";
+    let mut unreleased = fixture("wrappers-887");
+    unreleased["responses"]
+        .as_object_mut()
+        .unwrap()
+        .remove(release);
+    let tracker = ("cgwalters-forge/tracker", "cgwalters-bot/tracker");
+    let recent = [
+        ("cgwalters-forge/agent-board", "cgwalters-bot/agent-board"),
+        (
+            "cgwalters-forge/cgwalters-forge.github.io",
+            "cgwalters-bot/renamed-site",
+        ),
+    ];
+    let branch = "release-train/v0.6.4";
+    let host = "release-train/v0.6.4-secure-host";
+    for (what, mut f, (repo, fork), branch, others) in [
+        (
+            "the version bump",
+            unreleased,
+            ("cgwalters-forge/agentic-job", "cgwalters-bot/agentic-job"),
+            branch,
+            &[][..],
+        ),
+        (
+            "the secure-host pin bump",
+            host_fixture(),
+            ("cgwalters-forge/actions", "cgwalters-bot/actions-1"),
+            host,
+            &[],
+        ),
+        (
+            "the wrappers' pin bump",
+            fixture("wrappers-887"),
+            ("cgwalters-forge/actions", "cgwalters-bot/actions-1"),
+            branch,
+            &[],
+        ),
+        (
+            "cgwalters-forge/tracker's pin bump",
+            discovery_fixture(false),
+            tracker,
+            branch,
+            &recent[..],
+        ),
+    ] {
+        // The other callers' bumps are within the hour, so not read.
+        for (other, fork) in others {
+            f["responses"][step_list(other, fork, branch)] =
+                json!([step_pr(other, fork, branch, 1, "2026-10-23T13:30:00Z")]);
+        }
+        let url = unchecked_step(&mut f, repo, fork, branch, 7);
+        let out = replay(&f, true).unwrap();
+        assert!(
+            out.contains(&format!(": wait ({what} {url} has had no checks")),
+            "{what}: {out}"
+        );
+        assert!(!out.contains("POST "), "{what}: {out}");
+    }
+}
+
+#[test]
+fn checks_are_read_after_the_other_facts() {
+    let mut f = fixture("wrappers-887");
+    let release = "/repos/cgwalters-forge/agentic-job/releases/tags/v0.6.4";
+    let repo = "cgwalters-forge/agentic-job";
+    unchecked_step(
+        &mut f,
+        repo,
+        "cgwalters-bot/agentic-job",
+        "release-train/v0.6.4",
+        1775,
+    );
+
+    // A stall the facts decide needs no probe, so it fits the old budget.
+    let mut limited = f.clone();
+    limited["config"]["requestLimit"] = json!(6);
+    let out = replay(&limited, true).unwrap();
+    assert!(
+        out.contains("the version was released while its version bump is still open"),
+        "{out}"
+    );
+    for write in ["labels", "comments"] {
+        let post = format!("POST /repos/cgwalters-forge/tracker/issues/880/{write}");
+        assert!(out.contains(&post), "{out}");
+    }
+
+    // A check starts on the listed SHA while the train is reading the release.
+    let runs = format!("/repos/{repo}/commits/{STEP_HEAD}/check-runs?per_page=1");
+    f["responses"][release] =
+        json!({"body": {(STATUS): 404}, (THEN): {(runs): {"total_count": 1}}});
+    let out = replay(&f, true).unwrap();
+    assert!(out.contains("wait (the version bump)"), "{out}");
+    assert!(!out.contains("POST "), "{out}");
+}
+
 /// The pass's lines, then its writes; or its error.
 fn replay(fixture: &Value, apply: bool) -> Result<String, String> {
     let (text, result) = replay_all(fixture, apply);
@@ -601,6 +893,108 @@ fn edited(name: &str, edits: &[(&str, Value)]) -> Value {
     fixture
 }
 
+const BUMP_REPO: &str = "/repos/cgwalters-forge/agentic-job";
+const BUMP_HEAD: &str = "d32f1ecea1a1fcc925f71a19d6eab7ab85e096c1";
+const FUZZ_LOCK: &str = "version = 4\n\n[[package]]\nname = \"fuzz-support\"\nversion = \"0.6.3\"\n\n[[package]]\nname = \"secure-host\"\nversion = \"0.6.3\"\n\n[[package]]\nname = \"secure-host-fuzz\"\nversion = \"0.0.0\"\n";
+const SECURE_HOST_MANIFEST: &str = "[package]\nname = \"secure-host\"\nversion = \"0.6.3\"\n";
+
+/// The recording before a bump, configured with the nested Cargo files it
+/// lacks: secure-host declares the workspace's version itself and has a
+/// fuzz crate, whose own workspace has a crate at the same version.
+fn bump_fixture() -> Value {
+    let mut f = fixture("duplicate-882");
+    f["config"]["release"]["files"] = json!([
+        "crates/secure-host/Cargo.toml",
+        "crates/secure-host/fuzz/Cargo.lock"
+    ]);
+    f["config"]["release"]["lockPackages"] = json!({
+        "crates/secure-host/fuzz/Cargo.lock": ["secure-host"]
+    });
+    let r = &mut f["responses"];
+    let content = |text: &str| json!({"encoding": "base64", "content": base64(text)});
+    let path = |file: &str| format!("{BUMP_REPO}/contents/{file}?ref={BUMP_HEAD}");
+    r[path("crates/secure-host/Cargo.toml")] = content(SECURE_HOST_MANIFEST);
+    r[path("crates/secure-host/fuzz/Cargo.lock")] = content(FUZZ_LOCK);
+    r[format!("{BUMP_REPO}/git/trees/{BUMP_HEAD}?recursive=1")] =
+        json!({"truncated": true, "tree": []});
+    for (sha, dir, child) in [
+        (BUMP_HEAD, "crates", 'a'),
+        (&"a".repeat(40), "secure-host", 'b'),
+    ] {
+        r[bump_tree(sha)] = json!({"truncated": false, "tree": [
+            {"path": dir, "type": "tree", "mode": "040000", "sha": child.to_string().repeat(40)},
+        ]});
+    }
+    r[bump_tree(&"b".repeat(40))] = json!({"truncated": false, "tree": [
+        {"path": "Cargo.toml", "type": "blob", "mode": "100644"},
+        {"path": "fuzz", "type": "tree", "mode": "040000", "sha": "c".repeat(40)},
+    ]});
+    r[bump_tree(&"c".repeat(40))] = json!({"truncated": false, "tree": [
+        {"path": "Cargo.lock", "type": "blob", "mode": "100644"},
+    ]});
+    f
+}
+
+fn bump_tree(sha: &str) -> String {
+    format!("{BUMP_REPO}/git/trees/{sha}")
+}
+
+/// What the bump's PR carries, not only which files: the inheriting crate
+/// and the one declaring the version move together in both lockfiles,
+/// while the fuzz workspace's own crate keeps its version.
+#[test]
+fn the_version_bump_pr_carries_consistent_cargo_files() {
+    let mut f = bump_fixture();
+    f["responses"]["/repos/cgwalters-forge/tracker/issues?state=open&labels=release-train&per_page=100"] =
+        json!([]);
+    let config = Config::from_json(&f["config"]).unwrap();
+    let fake = Fake {
+        responses: RefCell::new(f["responses"].as_object().unwrap().clone()),
+        apply: true,
+        writes: RefCell::default(),
+        trees: RefCell::default(),
+        bot: config.bot.clone(),
+        now: f["now"].as_str().unwrap().into(),
+    };
+    let now = parse_time(&fake.now).unwrap();
+    let mut out = vec![];
+    pass(&fake, &config, true, now, &mut out).unwrap();
+    let trees = fake.trees.borrow();
+    let [(path, tree)] = trees.as_slice() else {
+        panic!("{trees:?}");
+    };
+    assert_eq!(path, "/repos/cgwalters-bot/agentic-job/git/trees");
+    let files: Vec<(&str, &str)> = tree["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["path"].as_str().unwrap(), e["content"].as_str().unwrap()))
+        .collect();
+    let paths: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+    assert_eq!(
+        paths,
+        [
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/secure-host/Cargo.toml",
+            "crates/secure-host/fuzz/Cargo.lock"
+        ]
+    );
+    assert_eq!(workspace_version(files[0].1).as_deref(), Some("0.6.4"));
+    for name in ["agentic-job", "secure-host"] {
+        let entry = format!("name = \"{name}\"\nversion = \"0.6.4\"\n");
+        assert!(files[1].1.contains(&entry), "{name}");
+    }
+    assert_eq!(files[2].1, SECURE_HOST_MANIFEST.replace("0.6.3", "0.6.4"));
+    assert_eq!(
+        files[3].1,
+        FUZZ_LOCK.replace(
+            "secure-host\"\nversion = \"0.6.3\"",
+            "secure-host\"\nversion = \"0.6.4\""
+        )
+    );
+}
+
 #[test]
 fn boundaries_hold_on_recorded_state() {
     let open = "/repos/cgwalters-forge/tracker/issues?state=open&labels=release-train&creator=cgwalters-bot&per_page=100";
@@ -630,6 +1024,16 @@ fn boundaries_hold_on_recorded_state() {
             .collect();
         json!({"total_count": total, "incomplete_results": incomplete, "items": items})
     };
+    let fuzz_lock =
+        format!("{BUMP_REPO}/contents/crates/secure-host/fuzz/Cargo.lock?ref={BUMP_HEAD}");
+    let bumping = |edits: &[(&str, Value)]| {
+        let mut f = bump_fixture();
+        for (path, value) in edits {
+            f["responses"][*path] = value.clone();
+        }
+        f
+    };
+    let bump = "would: open a PR on cgwalters-forge/agentic-job from cgwalters-bot/agentic-job:release-train/v0.6.4 changing Cargo.toml, Cargo.lock, crates/secure-host/Cargo.toml, crates/secure-host/fuzz/Cargo.lock: release: Prepare 0.6.4";
     // The recorded state edited, then a line the pass must print or its error.
     for (fixture, expected) in [
         // Anyone may open an issue with the train's title; only the bot's count.
@@ -649,13 +1053,66 @@ fn boundaries_hold_on_recorded_state() {
         ),
         // A train is opened only when the listing without creator agrees
         // that none of the bot's is open.
+        (bumping(&[(all, json!([]))]), Ok(opens.to_owned())),
         (
-            edited("duplicate-882", &[(all, json!([]))]),
+            bumping(&[(all, json!([train("someone")]))]),
             Ok(opens.to_owned()),
         ),
+        (bumping(&[(all, json!([]))]), Ok(bump.to_owned())),
+        // Without configured files the bump edits the root ones only.
         (
-            edited("duplicate-882", &[(all, json!([train("someone")]))]),
-            Ok(opens.to_owned()),
+            edited("duplicate-882", &[(all, json!([]))]),
+            Ok("would: open a PR on cgwalters-forge/agentic-job from cgwalters-bot/agentic-job:release-train/v0.6.4 changing Cargo.toml, Cargo.lock: release: Prepare 0.6.4".to_owned()),
+        ),
+        // A configured file with nothing to raise is a stale list.
+        (
+            bumping(&[
+                (all, json!([])),
+                (
+                    &fuzz_lock,
+                    json!({"encoding": "base64", "content": base64(&FUZZ_LOCK.replace("0.6.3", "0.6.2"))}),
+                ),
+            ]),
+            Ok(halted(
+                "(new tracking issue)",
+                "crates/secure-host/fuzz/Cargo.lock, a configured release file, has no path package secure-host shared with Cargo.lock at 0.6.3 to raise",
+            )),
+        ),
+        // A symlink must be refused even if the contents API would serve
+        // its target's content.
+        (
+            bumping(&[
+                (all, json!([])),
+                (
+                    &bump_tree(&"c".repeat(40)),
+                    json!({"truncated": false, "tree": [
+                        {"path": "Cargo.lock", "type": "blob", "mode": "120000"},
+                    ]}),
+                ),
+            ]),
+            Ok(halted(
+                "(new tracking issue)",
+                &format!(
+                    "cgwalters-forge/agentic-job:crates/secure-host/fuzz/Cargo.lock is not a regular file at {BUMP_HEAD}"
+                ),
+            )),
+        ),
+        // A removed configured file must stall without a contents response.
+        (
+            bumping(&[
+                (all, json!([])),
+                (&fuzz_lock, Value::Null),
+                (
+                    &bump_tree(&"c".repeat(40)),
+                    json!({"truncated": false, "tree": []}),
+                ),
+            ]),
+            Ok(halted(
+                "(new tracking issue)",
+                &format!(
+                    "cgwalters-forge/agentic-job:crates/secure-host/fuzz/Cargo.lock is not a regular file at {BUMP_HEAD}"
+                ),
+            )),
         ),
         // A fork of another repository could take the branch but never be its PR.
         (
@@ -703,16 +1160,13 @@ fn boundaries_hold_on_recorded_state() {
         ),
         // A dropped train's PR still open on the branch is not force-pushed.
         (
-            edited(
-                "duplicate-882",
-                &[
-                    (all, json!([])),
-                    (
-                        "/repos/cgwalters-forge/agentic-job/pulls?state=open&head=cgwalters-bot:release-train/v0.6.4&per_page=100",
-                        json!([{"html_url": "https://example/old"}]),
-                    ),
-                ],
-            ),
+            bumping(&[
+                (all, json!([])),
+                (
+                    "/repos/cgwalters-forge/agentic-job/pulls?state=open&head=cgwalters-bot:release-train/v0.6.4&per_page=100",
+                    json!([{"html_url": "https://example/old"}]),
+                ),
+            ]),
             Ok(halted(
                 "(new tracking issue)",
                 "https://example/old from a dropped train is still open on release-train/v0.6.4; close it",
@@ -813,6 +1267,23 @@ fn the_release_is_dispatched_once_for_the_version_on_main() {
     let step = |step: &str| format!("{issue} v0.6.4: {step}");
     let dispatch =
         "POST /repos/cgwalters-forge/agentic-job/actions/workflows/release.yml/dispatches";
+    // The issue has space for the dispatch record, but not an extra notice.
+    let mut crowded = unreleased("0.6.4", &[(comments, json!(vec![json!({}); 98]))]);
+    let merged = crowded["responses"][bump].clone();
+    unchecked_step(
+        &mut crowded,
+        "cgwalters-forge/agentic-job",
+        "cgwalters-bot/agentic-job",
+        "release-train/v0.6.4",
+        1775,
+    );
+    let out = replay(&crowded, true).unwrap();
+    assert!(out.contains("has had no checks"), "{out}");
+    assert!(!out.contains("POST "), "{out}");
+    crowded["responses"][bump] = merged;
+    let out = replay(&crowded, true).unwrap();
+    assert!(out.contains(dispatch), "{out}");
+
     let mut side = fixture("wrappers-887")["responses"][bump].clone();
     side[0]["base"]["ref"] = json!("side");
     // tracker#1726: the train's bump closed, as another PR merged the same
@@ -1092,6 +1563,13 @@ fn config_refuses_what_it_cannot_use() {
     let mut omitted = valid();
     omitted.as_object_mut().unwrap().remove("callers");
     assert!(Config::from_json(&omitted).unwrap().callers.is_empty());
+    assert!(
+        Config::from_json(&omitted)
+            .unwrap()
+            .release
+            .files
+            .is_empty()
+    );
     assert_eq!(
         Config::from_json(&omitted).unwrap().request_limit,
         REQUEST_LIMIT
@@ -1139,6 +1617,31 @@ fn config_refuses_what_it_cannot_use() {
         ),
         ("/wrappers/files", json!(["../../x"]), "invalid file"),
         ("/wrappers/files", json!([]), "wrappers needs files"),
+        (
+            "/release/files",
+            json!("a/Cargo.toml"),
+            "release needs files",
+        ),
+        (
+            "/release/files",
+            json!(["Cargo.lock"]),
+            "invalid release file",
+        ),
+        (
+            "/release/files",
+            json!(["crates/a/build.rs"]),
+            "invalid release file",
+        ),
+        (
+            "/release/files",
+            json!(["a/Cargo.lock", "a/Cargo.lock"]),
+            "release lists a/Cargo.lock twice",
+        ),
+        (
+            "/release/files",
+            json!(["a/Cargo.lock"]),
+            "release.lockPackages needs package names for a/Cargo.lock",
+        ),
         ("/labels/stalled", json!(""), "labels needs stalled"),
         ("/labels/extra", json!("x"), "unknown labels key extra"),
         ("/intervalHours", json!(-1), "intervalHours"),
@@ -1262,7 +1765,7 @@ fn discovery_fixture(current: bool) -> Value {
         "unrelated",
     ] {
         let repo = format!("cgwalters-forge/{name}");
-        r[format!("/repos/{repo}")] = json!({"default_branch": "main"});
+        r[format!("/repos/{repo}")] = json!({"default_branch": "main", "private": false});
         r[format!("/repos/{repo}/commits/main")] =
             json!({"sha": CALLER_HEAD, "commit": {"tree": {"sha": CALLER_HEAD}}});
         r[format!("/repos/{repo}/git/trees/{CALLER_HEAD}?recursive=1")] = json!({"truncated": false, "tree": [
@@ -1432,6 +1935,178 @@ fn later_forked_caller_is_read_after_earlier_caller_files() {
     let out = replay(&f, false).unwrap();
     assert!(out.contains("v0.6.4: callers"), "{out}");
     assert!(!out.contains("would: close"), "{out}");
+}
+
+#[test]
+fn a_mention_is_the_whole_repository_name() {
+    for (text, expected) in [
+        ("o/repo", true),
+        ("Halted: o/repo has stale pins", true),
+        ("o/repo's pin bump", true),
+        ("o/repo:.github/workflows/review.yml", true),
+        ("https://github.com/o/repo/pull/1", true),
+        ("stalled on o/repo.", true),
+        ("stalled on o/repo...", true),
+        ("https://github.com/o/repo.git", true),
+        ("o/repo-two", false),
+        ("o/repo_two", false),
+        ("o/repo.github.io", false),
+        ("o/repo..tests", false),
+        ("xo/repo", false),
+        ("x.o/repo", false),
+        ("o/repo-two and o/repo", true),
+    ] {
+        assert_eq!(mentions(text, "o/repo"), expected, "{text}");
+    }
+}
+
+#[test]
+fn tracking_issue_names_only_callers_public_when_it_writes() {
+    // The inventory says the site is public; its read in this pass decides.
+    let site = "cgwalters-forge/cgwalters-forge.github.io";
+    let pulls = format!(
+        "/repos/{site}/pulls?state=all&head=cgwalters-bot:release-train/v0.6.4&per_page=100"
+    );
+    let pr = |state: &str, merged: Value, head: &str| {
+        json!([{"state": state, "merged_at": merged, "html_url": format!("https://github.com/{site}/pull/1"),
+            "merge_commit_sha": Value::Null,
+            "head": {"repo": {"full_name": "cgwalters-bot/renamed-site"}, "ref": head},
+            "base": {"repo": {"full_name": site, "default_branch": "main"}, "ref": "main"}}])
+    };
+    let stale = pr(
+        "closed",
+        json!("2026-01-01T00:00:00Z"),
+        "release-train/v0.6.4",
+    );
+    let stray = pr("open", Value::Null, "elsewhere");
+    for private in [json!(false), json!(true), Value::Null] {
+        let named = private == json!(false);
+        let mut f = discovery_fixture(false);
+        f["responses"][format!("/repos/{site}")]["private"] = private.clone();
+        let out = replay(&f, false).unwrap();
+        let opened = out
+            .lines()
+            .find(|l| l.contains("Opened the review.yml pin bumps"))
+            .unwrap();
+        assert_eq!(opened.contains(site), named, "{out}");
+        assert_eq!(
+            opened.ends_with("1 in callers that are not public, listed in the pass output"),
+            !named,
+            "{out}"
+        );
+        assert_eq!(
+            out.contains(&format!(
+                "opened, not named on the issue: (dry run on {site})"
+            )),
+            !named,
+            "{out}"
+        );
+
+        // Applied, the comment lists the public callers' PR URLs and counts
+        // the rest. The fake answers the Nth write with `https://example/N`.
+        let out = replay(&f, true).unwrap();
+        let methods = ["POST ", "PATCH ", "PUT ", "DELETE "];
+        let url = |repo: &str| {
+            let id = out
+                .lines()
+                .filter(|l| methods.iter().any(|m| l.starts_with(m)))
+                .position(|w| w == format!("POST /repos/{repo}/pulls"))
+                .unwrap_or_else(|| panic!("no PR on {repo}: {out}"));
+            format!("https://example/{}", id + 1)
+        };
+        let opened = out
+            .lines()
+            .find_map(|l| l.split_once("Opened the review.yml pin bumps: "))
+            .unwrap()
+            .1;
+        let counted = ", 1 in callers that are not public, listed in the pass output";
+        let listed: Vec<&str> = opened
+            .strip_suffix(counted)
+            .unwrap_or(opened)
+            .split(", ")
+            .collect();
+        assert_eq!(opened.ends_with(counted), !named, "{out}");
+        let mut expected = vec![url("cgwalters-forge/agent-board")];
+        if named {
+            expected.push(url(site));
+        }
+        expected.push(url("cgwalters-forge/tracker"));
+        assert_eq!(listed, expected, "{out}");
+        assert_eq!(
+            out.contains(&format!("opened, not named on the issue: {}\n", url(site))),
+            !named,
+            "{out}"
+        );
+
+        // Halts that would name it: stale pins after its bump merged, or a
+        // stray PR.
+        for (current, pull, why) in [(false, &stale, "has stale pins"), (true, &stray, "is from")] {
+            let mut f = discovery_fixture(current);
+            f["responses"][format!("/repos/{site}")]["private"] = private.clone();
+            f["responses"][&pulls] = pull.clone();
+            if !current && named {
+                // The pass uses 33 requests before the halt. Both writes must
+                // fit even when there is no spare request to check visibility.
+                for (limit, reason) in [(35, NOT_PUBLIC_HALT), (36, site)] {
+                    let mut limited = f.clone();
+                    limited["config"]["requestLimit"] = json!(limit);
+                    let (out, result) = replay_all(&limited, true);
+                    assert!(result.is_ok(), "limit {limit}: {result:?}\n{out}");
+                    assert!(out.contains(&format!("Halted: {reason}")), "{out}");
+                    assert!(
+                        out.ends_with(concat!(
+                            "POST /repos/cgwalters-forge/tracker/issues/880/labels\n",
+                            "POST /repos/cgwalters-forge/tracker/issues/880/comments\n",
+                        )),
+                        "{out}"
+                    );
+                }
+
+                // A failed visibility read leaves the site unnamed but
+                // must not stop either write. Head reads come first.
+                let mut failing = f.clone();
+                let read = &mut failing["responses"][format!("/repos/{site}")];
+                *read = json!({SEQUENCE: [read.clone(), read.clone(), {STATUS: 500}]});
+                let (out, result) = replay_all(&failing, true);
+                assert!(result.is_ok(), "{result:?}\n{out}");
+                assert!(
+                    out.contains(&format!(
+                        "cannot confirm {site} is public: GET /repos/{site}: HTTP 500"
+                    )),
+                    "{out}"
+                );
+                assert!(
+                    out.contains(&format!("Halted: {NOT_PUBLIC_HALT}.")),
+                    "{out}"
+                );
+                assert!(
+                    out.ends_with(concat!(
+                        "POST /repos/cgwalters-forge/tracker/issues/880/labels\n",
+                        "POST /repos/cgwalters-forge/tracker/issues/880/comments\n",
+                    )),
+                    "{out}"
+                );
+            }
+            let out = replay(&f, true).unwrap();
+            let halted = out
+                .lines()
+                .find(|l| l.contains("Halted:"))
+                .unwrap_or_else(|| panic!("{why}: {out}"));
+            assert_eq!(halted.contains(why), named, "{out}");
+            assert_eq!(halted.contains("github.io"), named, "{out}");
+            if !named {
+                assert!(
+                    halted.contains(&format!("Halted: {NOT_PUBLIC_HALT}.")),
+                    "{out}"
+                );
+                assert!(
+                    out.lines()
+                        .any(|l| l.starts_with("not on the issue: ") && l.contains(why)),
+                    "{out}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1772,29 +2447,75 @@ fn caller_pinned_ahead_of_the_wrappers_merge_is_current() {
             "{out}"
         );
     }
+    // Holding the pin costs the bumps no request: exactly the requests
+    // they needed before the tracking issue checked visibility still open
+    // them, and one fewer is refused.
+    let budget = |limit: u32| {
+        let mut f = f.clone();
+        f["config"]["requestLimit"] = json!(limit);
+        replay(&f, true)
+    };
+    let limit = (1..=REQUEST_LIMIT)
+        .find(|&limit| budget(limit).is_ok())
+        .expect("a callers pass within the default limit");
+    assert_eq!(
+        limit, 51,
+        "requests for the callers' bumps beside a held pin"
+    );
+    let out = budget(limit).unwrap();
+    assert!(
+        out.contains("Opened the review.yml pin bumps: https://example/"),
+        "{out}"
+    );
+    assert!(!out.contains("not named on the issue"), "{out}");
+    let error = budget(limit - 1).unwrap_err();
+    assert!(error.contains("request budget of"), "{error}");
     f["responses"][&file]["content"] = json!(base64(&workflow));
     let out = replay(&f, true).unwrap();
     assert!(
         out.contains(&format!("v0.6.4: stall ({pinned}, which diverges")),
         "{out}"
     );
-    // The public tracking issue only counts a caller that is not public, or
-    // whose visibility the inventory omits; the pass output names it.
-    for private in [json!(true), Value::Null] {
+    // The public tracking issue only counts a caller the inventory does not
+    // say is public. One that it does but the pass's read when posting does
+    // not, or that is gone by then, stalls with the generic line. The pass
+    // output names it either way.
+    let site = "/repos/cgwalters-forge/cgwalters-forge.github.io";
+    let public = f["responses"][site].clone();
+    let counted = "Halted: held pins in callers that are not public: 1, listed in the pass output.";
+    let generic = format!("Halted: {NOT_PUBLIC_HALT}.");
+    for (inventory, read, expected) in [
+        (json!(true), None, counted),
+        (Value::Null, None, counted),
+        (
+            json!(false),
+            Some(json!({"default_branch": "main", "private": true})),
+            &generic,
+        ),
+        (
+            json!(false),
+            Some(json!({"default_branch": "main"})),
+            &generic,
+        ),
+        // Discovery's head reads still find it; the read when posting does not.
+        (
+            json!(false),
+            Some(json!({SEQUENCE: [public.clone(), public.clone(), Value::Null]})),
+            &generic,
+        ),
+    ] {
         let mut f = f.clone();
-        f["responses"][OWNER_REPOS][2]["private"] = private;
+        f["responses"][OWNER_REPOS][2]["private"] = inventory;
+        if let Some(read) = read {
+            f["responses"][site] = read;
+        }
         let out = replay(&f, true).unwrap();
         assert!(
             out.contains(&format!("hold: {pinned}, which diverges")),
             "{out}"
         );
         let halted = out.lines().find(|l| l.contains("Halted:")).unwrap();
-        assert!(
-            halted.contains(
-                "Halted: held pins in callers that are not public: 1, listed in the pass output."
-            ),
-            "{out}"
-        );
+        assert!(halted.contains(expected), "{out}");
         assert!(!halted.contains("github.io"), "{halted}");
     }
 
@@ -2497,7 +3218,8 @@ fn inventories_paginate_and_never_accept_partial_coverage() {
         listed: BTreeMap::new(),
         pin_states: BTreeMap::new(),
         held: BTreeMap::new(),
-        public: BTreeSet::new(),
+        inventoried: BTreeMap::new(),
+        visibility: BTreeMap::new(),
         forkless: BTreeMap::new(),
         followed: None,
         followed_head: None,
@@ -2826,7 +3548,7 @@ fn the_chain_runs_bump_release_wrappers_then_callers() {
         merged_at: merged.then(|| "2026-10-16T10:00:00Z".into()),
         html_url: "p".into(),
         merge_commit_sha: merged.then(|| "e".repeat(40)),
-        stray: None,
+        ..Pull::default()
     };
     let open = || Some(pr("open", false));
     let merged = || Some(pr("closed", true));
@@ -3002,30 +3724,283 @@ fn the_chain_runs_bump_release_wrappers_then_callers() {
 const TOML: &str = "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.5.2\"\nedition = \"2024\"\n\n[workspace.dependencies]\nfoo = { version = \"0.5.2\" }\n";
 const LOCK: &str = "version = 4\n\n[[package]]\nname = \"tool\"\nversion = \"0.5.2\"\ndependencies = [\n \"foo\",\n]\n\n[[package]]\nname = \"foo\"\nversion = \"0.5.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
 
+fn fuzz_lock_packages() -> BTreeMap<String, BTreeSet<String>> {
+    BTreeMap::from([(
+        "crates/secure-host/fuzz/Cargo.lock".into(),
+        BTreeSet::from(["secure-host".into()]),
+    )])
+}
+
 #[test]
 fn the_version_bump_raises_the_workspace_and_its_path_packages_only() {
-    assert_eq!(workspace_version(TOML), Some("0.5.2"));
+    assert_eq!(workspace_version(TOML).as_deref(), Some("0.5.2"));
     assert_eq!(
         workspace_version("[workspace.package]\nedition = \"2024\"\n[x]\nversion = \"1.0.0\"\n"),
         None
     );
-    let (toml, lock) = bump_cargo(TOML, LOCK, "0.5.2", "0.5.3").unwrap();
-    assert_eq!(
-        toml,
-        TOML.replace(
-            "version = \"0.5.2\"\nedition",
-            "version = \"0.5.3\"\nedition"
+    let root = |toml: &str, lock: &str| {
+        vec![
+            ("Cargo.toml".to_owned(), toml.to_owned()),
+            ("Cargo.lock".to_owned(), lock.to_owned()),
+        ]
+    };
+    for (name, toml) in [
+        ("\"tool\"", TOML),
+        (
+            "'tool'",
+            concat!(
+                "[workspace.package]\nversion = \"0.5.2\"\nedition = \"2024\"\n",
+                "[workspace.metadata]\nexample = {\n  note = 'multiline inline table',\n}\n",
+            ),
+        ),
+    ] {
+        let lock = LOCK.replace("\"tool\"", name);
+        assert_eq!(workspace_version(toml).as_deref(), Some("0.5.2"));
+        assert_eq!(
+            bump_cargo(&root(toml, &lock), &BTreeMap::new(), "0.5.2", "0.5.3").unwrap(),
+            root(
+                &toml.replace(
+                    "version = \"0.5.2\"\nedition",
+                    "version = \"0.5.3\"\nedition"
+                ),
+                &lock.replace(
+                    &format!("{name}\nversion = \"0.5.2\""),
+                    &format!("{name}\nversion = \"0.5.3\"")
+                )
+            )
+        );
+    }
+    // A configured file the bump cannot raise would leave it behind.
+    let tool = |manifest: &str| {
+        let file = ("crates/tool/Cargo.toml".to_owned(), manifest.to_owned());
+        [root(TOML, LOCK), vec![file]].concat()
+    };
+    for (files, from, why) in [
+        (root(TOML, LOCK), "0.5.1", "no workspace version 0.5.1"),
+        (
+            tool("[package]\nname = \"tool\"\nversion.workspace = true\n"),
+            "0.5.2",
+            "crates/tool/Cargo.toml, a configured release file, has no path package",
+        ),
+    ] {
+        let error = bump_cargo(&files, &BTreeMap::new(), from, "0.5.3").unwrap_err();
+        assert!(
+            error.is::<Stall>() && error.to_string().contains(why),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn lock_collision_checks_the_references() {
+    const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    for (registry_edge, safe) in [
+        (format!("tool 0.5.3 ({REGISTRY})"), true),
+        ("tool 0.5.3".into(), false),
+    ] {
+        let lock = format!(
+            "{LOCK}\n[[package]]\nname = 'tool'\nversion = '0.5.3'\nsource = '{REGISTRY}'\n\n[[package]]\nname = 'consumer'\nversion = '1.0.0'\ndependencies = [\"tool 0.5.2\", \"{registry_edge}\"]\n"
+        );
+        let doc = parse_cargo("Cargo.lock", &lock).unwrap();
+        let result = raise_lock(
+            "Cargo.lock",
+            &doc,
+            &BTreeSet::from(["tool"]),
+            "0.5.2",
+            "0.5.3",
+        );
+        if safe {
+            assert_eq!(
+                result.unwrap(),
+                lock.replacen("version = \"0.5.2\"", "version = \"0.5.3\"", 1)
+                    .replace("\"tool 0.5.2\"", "\"tool 0.5.3\"")
+            );
+        } else {
+            assert!(result.unwrap_err().is::<Stall>());
+        }
+    }
+}
+
+/// agentic-job's layout at v0.6.20, whose bumps needed hand fixes:
+/// secure-host declares the workspace's version itself and its fuzz crate
+/// has a lockfile of its own, while safe-outputs is at an older version.
+#[test]
+fn the_version_bump_raises_crates_that_declare_the_workspace_version() {
+    let manifest = |name: &str, version: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\ndescription = '''\nversion = \"0.6.20\"\n'''\n{version} # pinned\nedition = \"2024\"\n\n[dependencies]\nanyhow = {{ version = \"0.6.20\" }}\n"
         )
-    );
+    };
+    let lock = |name: &str, version: &str, dependency: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\ndependencies = [\n \"{dependency}\",\n]"
+        )
+    };
+    const REGISTRY: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+    // fuzz-support is a member of the fuzz crate's own workspace, whose
+    // version happens to match the release's but does not move with it,
+    // and neither does a registry package's.
+    let fuzz_lock = |v: &str| {
+        format!(
+            "version = 4\n\n[[package]]\nname = \"anyhow\"\nversion = \"0.6.20\"\n{REGISTRY}\n\n{}\n\n{}\n\n{}\n",
+            lock("fuzz-support", "0.6.20", "anyhow 0.6.20"),
+            lock("secure-host", v, "anyhow"),
+            lock("secure-host-fuzz", "0.0.0", &format!("secure-host {v}"))
+        )
+    };
+    // With a registry package of the same name, Cargo names secure-host
+    // with its version wherever it is a dependency.
+    let root_lock = |v: &str| {
+        format!(
+            "version = 4\n\n{}\n\n{}\n\n{}\n\n[[package]]\nname = \"secure-host\"\nversion = \"0.1.0\"\n{REGISTRY}\n",
+            lock("agentic-job", v, &format!("secure-host {v}")),
+            lock("safe-outputs", "0.6.16", "secure-host 0.1.0"),
+            lock("secure-host", v, "anyhow")
+        )
+    };
+    let file = |path: &str, text: String| (path.to_owned(), text);
+    let toml =
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.6.20\"\n";
+    let files = [
+        file("Cargo.toml", toml.into()),
+        file("Cargo.lock", root_lock("0.6.20")),
+        file(
+            "crates/secure-host/Cargo.toml",
+            manifest("secure-host", "version = \"0.6.20\""),
+        ),
+        file("crates/secure-host/fuzz/Cargo.lock", fuzz_lock("0.6.20")),
+    ];
     assert_eq!(
-        lock,
-        LOCK.replace("tool\"\nversion = \"0.5.2\"", "tool\"\nversion = \"0.5.3\"")
+        bump_cargo(&files, &fuzz_lock_packages(), "0.6.20", "0.6.21").unwrap(),
+        vec![
+            file("Cargo.toml", toml.replace("0.6.20", "0.6.21")),
+            file("Cargo.lock", root_lock("0.6.21")),
+            file(
+                "crates/secure-host/Cargo.toml",
+                manifest("secure-host", "version = \"0.6.21\""),
+            ),
+            file("crates/secure-host/fuzz/Cargo.lock", fuzz_lock("0.6.21")),
+        ]
     );
+}
+
+/// Cargo itself accepts the bump's files with `--locked`, in the root
+/// workspace and in the fuzz crate's own, and refuses the bump without the
+/// configured files, which the hand fixes added.
+#[test]
+fn cargo_resolves_the_bumped_workspaces_locked() {
+    const HEADER: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n";
+    // `secure_host` is the path to secure-host, which the crate depends on.
+    let package = |name: &str, version: &str, secure_host: Option<&str>| {
+        let dependencies = secure_host.map_or(String::new(), |path| {
+            format!("\n\n[dependencies]\nsecure-host = {{ path = \"{path}\" }}")
+        });
+        format!("[package]\nname = \"{name}\"\n{version}\nedition = \"2021\"{dependencies}\n")
+    };
+    let entry = |name: &str, version: &str, dependency: Option<&str>| {
+        let dependencies = dependency.map_or(String::new(), |d| {
+            format!("\ndependencies = [\n \"{d}\",\n]")
+        });
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"{dependencies}\n")
+    };
+    let v = "0.6.20";
+    let files = vec![
+        (
+            "Cargo.toml".to_owned(),
+            format!(
+                "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"{v}\"\n"
+            ),
+        ),
+        (
+            "Cargo.lock".to_owned(),
+            format!(
+                "{HEADER}{}\n{}",
+                entry("secure-host", v, None),
+                entry("tool", v, Some("secure-host"))
+            ),
+        ),
+        (
+            "crates/secure-host/Cargo.toml".to_owned(),
+            package(
+                "secure-host",
+                &format!("description = '''\nversion = \"{v}\"\n'''\nversion = '{v}' # pinned"),
+                None,
+            ),
+        ),
+        (
+            "crates/secure-host/fuzz/Cargo.lock".to_owned(),
+            format!(
+                "{HEADER}{}\n{}\n{}",
+                entry("secure-host", v, None),
+                entry("secure-host-fuzz", "0.0.0", Some("secure-host")),
+                // Same lock identity as root's tool, but a separate crate.
+                entry("tool", v, None),
+            ),
+        ),
+    ];
+    let fixed = [
+        (
+            "crates/tool/Cargo.toml".to_owned(),
+            package("tool", "version.workspace = true", Some("../secure-host")),
+        ),
+        (
+            "crates/secure-host/fuzz/Cargo.toml".to_owned(),
+            package("secure-host-fuzz", "version = \"0.0.0\"", Some(".."))
+                + "\n[workspace]\nmembers = ['other']\n",
+        ),
+        (
+            "crates/secure-host/fuzz/other/Cargo.toml".to_owned(),
+            package("tool", &format!("version = '{v}'"), None),
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let write = |files: &[(String, String)]| {
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    };
+    let locked = |workspace: &str| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = std::process::Command::new(cargo)
+            .args(["metadata", "--locked", "--offline", "--format-version", "1"])
+            .arg("--manifest-path")
+            .arg(dir.path().join(workspace).join("Cargo.toml"))
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let workspaces = ["", "crates/secure-host/fuzz"];
+    write(&fixed);
+    for crate_dir in [
+        "crates/tool",
+        "crates/secure-host",
+        "crates/secure-host/fuzz",
+        "crates/secure-host/fuzz/other",
+    ] {
+        write(&[(format!("{crate_dir}/src/lib.rs"), String::new())]);
+    }
+    write(&files);
+    for workspace in workspaces {
+        let (ok, stderr) = locked(workspace);
+        assert!(ok, "before the bump, {workspace:?}: {stderr}");
+    }
+    write(&bump_cargo(&files[..2], &BTreeMap::new(), v, "0.6.21").unwrap());
+    let (ok, _) = locked("");
     assert!(
-        bump_cargo(TOML, LOCK, "0.5.1", "0.5.2")
-            .unwrap_err()
-            .is::<Stall>()
+        !ok,
+        "the root bump alone leaves secure-host's manifest behind"
     );
+    write(&files);
+    write(&bump_cargo(&files, &fuzz_lock_packages(), v, "0.6.21").unwrap());
+    for workspace in workspaces {
+        let (ok, stderr) = locked(workspace);
+        assert!(ok, "after the bump, {workspace:?}: {stderr}");
+    }
 }
 
 #[test]

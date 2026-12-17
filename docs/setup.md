@@ -266,9 +266,8 @@ unchanged. Adoption grants no workflow permission or credential. The Renovate
 App must already be installed with access to this repository; a configuration
 file alone does not prove that access or a live update.
 
-The credential-free `.github/agentic-job/test_review.py` suite checks adoption
-and each directly owned workflow job, including build/release workflows and
-staging templates when present. CI migrated to `ubuntu-26.04` in #535; the
+No test checks this adoption or the runner labels of directly owned workflow
+jobs; review them when changing either. CI migrated to `ubuntu-26.04` in #535; the
 staging templates now use it too. Reusable workflows retain ownership of their
 runners; do not copy their jobs or move privileged pins just to change labels.
 Intentional special runners (for example the provider's detector and agent
@@ -527,9 +526,10 @@ by hand.
 > `cgwalters-agentic-job.yml` wrapper, with its bounds and profiles under
 > `.github/agentic-job` (step 2), and [`review.yml`][review] with
 > `workflow/review.*` (step 4). Its callers also build through a
-> `just build-agent-board` recipe in tracker's own Justfile, which runs the
-> check and `cargo install` above (taking the source from `agent-board.json`);
-> a deployment does not need that recipe.
+> `just build-agent-board` recipe in tracker's own Justfile, which checks the
+> pin as above and installs that revision's attested binary instead of
+> building it ([locally](#run-a-callers-pinned-revision-locally)); a deployment
+> does not need that recipe.
 
 [tracker]: https://github.com/cgwalters-forge/tracker/tree/bb8363a8cc856cbdb5538b1089d3d175385a3a91
 [poll]: https://github.com/cgwalters-forge/tracker/blob/bb8363a8cc856cbdb5538b1089d3d175385a3a91/.github/workflows/poll.yml
@@ -539,6 +539,41 @@ by hand.
 [broker-probe]: https://github.com/cgwalters-forge/tracker/blob/bb8363a8cc856cbdb5538b1089d3d175385a3a91/.github/workflows/broker-probe.yml
 [dispatch]: https://github.com/cgwalters-forge/tracker/blob/bb8363a8cc856cbdb5538b1089d3d175385a3a91/.github/workflows/dispatch.yml
 [review]: https://github.com/cgwalters-forge/tracker/blob/bb8363a8cc856cbdb5538b1089d3d175385a3a91/.github/workflows/review.yml
+
+### Run a caller's pinned revision locally
+
+A local `pass` against a caller's configuration should run the agent-board
+the caller pins. The configuration is checked strictly, so a binary older than
+the caller's pin refuses a field it does not know, such as `epics.heldPlanHours`;
+a pass then prints the unchanged error with a hint naming this section. Find
+the revision in the caller's reviewed workflows, not by guessing. Nothing in
+agent-board reads them or installs anything.
+
+In tracker, both recipes live in its [Justfile][tracker-justfile] and tracker
+owns changes to them. From a checkout of its default branch,
+[`just agent-board-pin`][tracker-pin] prints the one revision every workflow
+pins and fails when they disagree, and
+[`just build-agent-board REV`][tracker-build] downloads the attested Linux
+x86_64 binary for that revision, verifies it and installs it into
+`$RUNNER_TEMP/agent-board/bin`. Locally it needs Linux x86_64, `RUNNER_TEMP`
+set to a scratch directory (`GITHUB_OUTPUT` is optional), and `just`, an
+authenticated `gh`, `jq`, `node` and `sha256sum` on `PATH`:
+
+```sh
+export RUNNER_TEMP=$(mktemp -d)
+just build-agent-board "$(just agent-board-pin)"
+"$RUNNER_TEMP/agent-board/bin/agent-board" pass --config .github/pass.json
+```
+
+An applying local GitHub pass (`--apply` with both caps) checks that the
+configured `state` file's parent exists and is a directory before looking up
+credentials or contacting GitHub. Create the directory yourself before running
+the pass. A bare filename uses the current directory. The pass still writes
+state only after its forge writes; preview does not require the directory.
+
+[tracker-justfile]: https://github.com/cgwalters-forge/tracker/blob/d06775e754ba848bfa946f955125fac314b55cff/Justfile
+[tracker-pin]: https://github.com/cgwalters-forge/tracker/blob/d06775e754ba848bfa946f955125fac314b55cff/Justfile#L1556-L1568
+[tracker-build]: https://github.com/cgwalters-forge/tracker/blob/d06775e754ba848bfa946f955125fac314b55cff/Justfile#L2019-L2053
 
 ## Repeat a staging trial
 

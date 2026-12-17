@@ -531,15 +531,25 @@ fn triage_brief(
     let routes = config.policy.notification_intake.as_ref();
     let answer = match tracking {
         Some(issue) => format!(
-            "then report your findings or answer on {issue}, the issue that tracks it, which is your item. Post an implement plan on the issue where the work belongs under the project-work routing below, or on {issue} when no fork route applies; link any fork issue from your report. Your report stays on that issue: post nothing to the {what}. This is read-only investigation of the source: do not change its code, branch, labels, holds or fix-round markers"
+            "then report your findings or answer on {issue}, the issue that tracks it, which is your item. If work needs an implement run, post its plan on the issue where the work belongs under the project-work routing below, or on {issue} when no fork route applies; link any fork issue from your report. Your report stays on that issue: post nothing to the {what}. This is read-only investigation of the source: do not change its code, branch, labels, holds or fix-round markers"
         ),
-        None => "then propose a plan as an `agent-board-plan` comment, or answer there".into(),
+        None => {
+            "then answer there, or propose an `agent-board-plan` there if work needs a run".into()
+        }
     };
     let mut lines = vec![
         format!(
             "The operator, {operator}, commented on {what} {repo}#{number} ({url}). {task}, {answer}. {intent}"
         ),
         String::new(),
+    ];
+    if kind == "triage" {
+        lines.extend([
+            "If you can answer the operator's question from the thread and repository, answer it directly in one comment, opening with a link to the comment you are answering. Post a plan only for work that needs another run; do not plan a research run just to answer a question you can answer now.".into(),
+            String::new(),
+        ]);
+    }
+    lines.extend([
         format!(
             "A comment may be direction or feedback on {bot}'s own earlier comments in that thread rather than a request about the {what}; answering it is no reason to triage the {what} again."
         ),
@@ -557,7 +567,7 @@ fn triage_brief(
                     (upstream.as_str(), route.repository(&config.tracking_repo))
                 }),
         ),
-    ];
+    ]);
     if kind == "triage"
         && let Some(advice) = staged_advice(repo, issue, config, tracking.is_some())
     {
@@ -632,7 +642,16 @@ fn keep_waiting(
         forked.insert(key.clone());
     }
     waiting.insert(key, at.to_owned());
-    (true, "; retried each pass".into())
+    (true, "; queued for retry".into())
+}
+
+/// A larger retry may use only the unused retry share, after the ordinary PR
+/// walk and review starts have finished.
+#[derive(Clone)]
+pub(super) struct SupplementalRetry {
+    spare: usize,
+    /// Waiting key to the first slice and the estimated whole-history cost.
+    candidates: BTreeMap<String, (usize, usize)>,
 }
 
 /// An entry of [`State::intake_refused`]: `OWNER/REPO#N/ANCHOR-ID`.
@@ -705,6 +724,47 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
         }
     }
 
+    /// Retry a saved thread. Return whether it still waits for a fork, and
+    /// the fewest requests its whole history takes where its slice ran out.
+    fn retry_operator_thread(
+        &mut self,
+        key: &str,
+        read_budget: usize,
+        defer_large: bool,
+        waiting: &mut BTreeMap<String, String>,
+        outcome: &mut Outcome,
+    ) -> (bool, Option<usize>) {
+        let Some((repo, number)) = key
+            .split_once('#')
+            .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
+        else {
+            waiting.remove(key);
+            return (false, None);
+        };
+        // Keep the admission window of the saved update while a thread waits.
+        let floor = timestamp(waiting.get(key).map(String::as_str))
+            .map(|at| at - Duration::seconds(LOOKBACK_SECONDS));
+        let (result, need) = self.searched_direction(repo, number, read_budget, floor, defer_large);
+        match result {
+            Ok((done, line, fork)) => {
+                outcome.activity += 1;
+                outcome.lines.push(format!("{key} {line}"));
+                if done {
+                    waiting.remove(key);
+                }
+                (!done && fork, None)
+            }
+            Err(error) => {
+                let (done, line) = self.intake_failed(&error);
+                outcome.lines.push(format!("{key} {line}"));
+                if done {
+                    waiting.remove(key);
+                }
+                (false, need.filter(|_| !done))
+            }
+        }
+    }
+
     /// The operator's new comments in `operatorComments`, each thread's turned
     /// into one run; where the next pass's search resumes, `at` a cursor and
     /// a page of its search.
@@ -724,7 +784,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
     /// thread not done with does not hold the cursor, which would keep the
     /// search on its oldest results: it goes into `waiting`, `OWNER/REPO#N` to
     /// the time it was updated, up to [`INTAKE_WAITING_LIMIT`], each retried
-    /// at the start of every pass until it is done ([`keep_waiting`]).
+    /// at the start of a pass when its retry turn has capacity ([`keep_waiting`]).
     pub(super) fn operator_comments(
         &mut self,
         follow: &BTreeSet<&String>,
@@ -733,49 +793,36 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
         outcome: &mut Outcome,
     ) -> Result<(String, [u64; SEARCHES])> {
         let intake = self.config.policy.notification_intake.is_some();
-        let retried: Vec<String> = waiting.keys().cloned().collect();
-        // Share at most half the remaining requests among *all* waiting
-        // threads. A long history must neither starve discovery nor prevent
-        // the later waiting entries from getting their turn; what one leaves
-        // unused goes to those after it. Incomplete reads fail closed; the
-        // thread remains waiting, never partially admitted.
+        let retries: Vec<String> = waiting.keys().cloned().collect();
+        // Keep equal slices in key order regardless of occupancy. In
+        // particular, discovery needs the fork waiters identified by this
+        // sweep if it fills the queue, even if the queue started below its cap.
         let discovery_reserve = self.remaining.div_ceil(2);
         self.remaining -= discovery_reserve;
-        // Those that wait for a fork: the ones that may make room.
         let mut forked = BTreeSet::new();
-        for (index, key) in retried.iter().enumerate() {
-            let retry_budget = self.remaining / (retried.len() - index);
-            let Some((repo, number)) = key
-                .split_once('#')
-                .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
-            else {
-                waiting.remove(key);
-                continue;
-            };
-            // Retried direction keeps the admission window of its saved update,
-            // rather than expiring while a fork, read or dispatch is unavailable.
-            let floor = timestamp(waiting.get(key).map(String::as_str))
-                .map(|at| at - Duration::seconds(LOOKBACK_SECONDS));
-            let result = self.searched_direction(repo, number, retry_budget, floor);
-            match result {
-                Ok((done, line, fork)) => {
-                    outcome.activity += 1;
-                    outcome.lines.push(format!("{key} {line}"));
-                    if done {
-                        waiting.remove(key);
-                    } else if fork {
-                        forked.insert(key.clone());
-                    }
+        let mut short_slices = BTreeMap::new();
+        let mut saved_reads = 0;
+        for (index, key) in retries.iter().enumerate() {
+            let before = self.remaining;
+            let read_budget = self.remaining / (retries.len() - index);
+            match self.retry_operator_thread(key, read_budget, true, waiting, outcome) {
+                (true, _) => {
+                    forked.insert(key.clone());
                 }
-                Err(error) => {
-                    let (done, line) = self.intake_failed(&error);
-                    outcome.lines.push(format!("{key} {line}"));
-                    if done {
-                        waiting.remove(key);
-                    }
+                (false, Some(need)) => {
+                    short_slices.insert(key.clone(), (read_budget, need));
+                    // Charge this slice to the sweep as if it read until
+                    // exhausted, but keep the requests it didn't use for
+                    // discovery and, after the walk, a whole larger retry.
+                    let saved = read_budget.saturating_sub(before - self.remaining);
+                    self.remaining -= saved;
+                    saved_reads += saved;
                 }
+                (false, None) => {}
             }
         }
+        self.remaining += saved_reads;
+        let retry_spare = self.remaining;
         self.remaining += discovery_reserve;
         let lag = Duration::seconds(SEARCH_LAG_SECONDS);
         let lookback = self.now - Duration::seconds(LOOKBACK_SECONDS);
@@ -875,9 +922,8 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                     {
                         // The poll's own steps cover its followed pull requests.
                         true
-                    } else if intake && (retried.contains(&key) || listed.contains(&key)) {
-                        // Retried above, or read by the search before this
-                        // one, and still waiting where not done.
+                    } else if intake && (retries.contains(&key) || listed.contains(&key)) {
+                        // Retried above, or read by an earlier search.
                         true
                     } else if intake {
                         listed.insert(key.clone());
@@ -886,7 +932,8 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                         // listing and save the threads that need retries.
                         let listing = self.remaining.min(pages);
                         self.remaining -= listing;
-                        let found = self.searched_direction(&repo, number, self.remaining, None);
+                        let (found, _) =
+                            self.searched_direction(&repo, number, self.remaining, None, false);
                         self.remaining += listing;
                         let (done, line, fork) = match found {
                             Ok(found) => {
@@ -949,7 +996,65 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
         for (index, (at, page)) in listings.into_iter().enumerate() {
             pages[index] = if at == next { page } else { 1 };
         }
-        Ok((stamp(next)?, pages))
+        let next = stamp(next)?;
+        // Discovery has first call on the unused retry budget. Save the
+        // candidates rather than spending it here: the followed PRs may
+        // still need every remaining read.
+        let spare = self.remaining.min(retry_spare);
+        short_slices.retain(|key, (read_budget, need)| {
+            spare > *read_budget && spare >= *need && waiting.contains_key(key)
+        });
+        if !short_slices.is_empty() {
+            outcome.supplemental_retry = Some(SupplementalRetry {
+                spare,
+                candidates: short_slices,
+            });
+        }
+        Ok((next, pages))
+    }
+
+    pub(super) fn finish_supplemental_retry(
+        &mut self,
+        cursors: &mut Cursors,
+        outcome: &mut Outcome,
+    ) {
+        let mut order = cursors.intake_retry_order.clone();
+        let waiting = &mut cursors.intake_waiting;
+        order.retain(|key| waiting.contains_key(key));
+        for key in waiting.keys() {
+            if !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        if let Some(retry) = outcome.supplemental_retry.take() {
+            let spare = retry
+                .spare
+                .min(self.remaining)
+                .min(self.rest.share_left().unwrap_or(usize::MAX));
+            // Move only the actual pick. A waiter that does not fit stays
+            // ahead of the work that passed it, even across changing budgets.
+            if let Some(index) = order.iter().position(|key| {
+                retry
+                    .candidates
+                    .get(key)
+                    .is_some_and(|&(slice, need)| spare > slice && spare >= need)
+            }) {
+                let key = order.remove(index);
+                self.intaking = true;
+                if self.apply.is_some() {
+                    self.retry_operator_thread(&key, spare, false, waiting, outcome);
+                    if waiting.contains_key(&key) {
+                        order.push(key);
+                    }
+                } else {
+                    self.retry_operator_thread(&key, spare, false, &mut waiting.clone(), outcome);
+                }
+                self.intaking = false;
+            }
+        }
+        if self.apply.is_some() {
+            cursors.intake_retry_order = order;
+        }
     }
 
     /// Where the next pass resumes one search of [`Self::operator_comments`]
@@ -1256,6 +1361,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             return Ok(format!("not started: {why}"));
         }
         let (dispatcher, workflow) = (apply.dispatcher, apply.workflow.clone());
+        dispatcher.check_request_admission()?;
         let candidates = fix_pools(&apply.pools, self.config);
         let pool = match self.paced(candidates.first().cloned(), &candidates) {
             Ok(pool) => pool,
@@ -1791,11 +1897,13 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             self.authored.insert((repo.to_ascii_lowercase(), number));
         }
         // As on a followed pull request: the policy step would refuse the run.
-        if let Some(why) = self.config.policy.fix_bounds.refusal(
-            repo,
-            text(&pull, "/user/login"),
-            text(&pull, "/head/ref"),
-        ) {
+        let branch = text(&pull, "/head/ref");
+        if let Some(why) =
+            self.config
+                .policy
+                .fix_bounds
+                .refusal(repo, text(&pull, "/user/login"), branch)
+        {
             return Ok((true, format!("{LEFT_TO_OPERATOR}{why}")));
         }
         // And where apply would refuse to push to its head, as apply reads it.
@@ -1803,7 +1911,10 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             let from = &pull["head"]["repo"];
             let owner = text(from, "/owner/login");
             let own = from["fork"] == true && owner.eq_ignore_ascii_case(&self.config.bot);
-            if let Some(why) = self.owner_branches(text(from, "/full_name"), own).refusal() {
+            if let Some(why) = self
+                .owner_branches(text(from, "/full_name"), own, (repo, branch))
+                .refusal()
+            {
                 return Ok((true, format!("{LEFT_TO_OPERATOR}{why}")));
             }
         }
@@ -1853,6 +1964,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             return Ok((false, format!("not started: {why}")));
         }
         let (dispatcher, workflow) = (apply.dispatcher, apply.workflow.clone());
+        dispatcher.check_request_admission()?;
         let candidates = fix_pools(&apply.pools, self.config);
         let turn = candidates
             .get((round as usize - 1) % candidates.len().max(1))
@@ -2059,6 +2171,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
             return Ok((false, format!("not started: {why}")));
         }
         let (dispatcher, workflow) = (apply.dispatcher, apply.workflow.clone());
+        dispatcher.check_request_admission()?;
         let kind_pool = self.config.policy.kind_pool_choices(kind);
         let pool = match self.paced(kind_pool.first().cloned(), &kind_pool) {
             Ok(pool) => pool,
@@ -3412,6 +3525,13 @@ pub(super) mod tests {
                 ),
                 false,
             ),
+            // Or the bounds' `own-branch-repos` accept it, the file unread
+            // (agent-board#1305).
+            (
+                "inside the bounds' own branches",
+                "fix round 2 -> https://github.com/upstream/tracker/actions/runs/1234",
+                false,
+            ),
         ] {
             let fake = github();
             let mut config = config();
@@ -3455,20 +3575,33 @@ pub(super) mod tests {
                         json!({"status": "completed"}),
                     );
                 }
-                "inside apply's owner branches" | "outside apply's owner branches" => {
+                "inside apply's owner branches"
+                | "outside apply's owner branches"
+                | "inside the bounds' own branches" => {
                     config.policy.owner_branches = true;
                     fake.rest.borrow_mut().get_mut(&pull).unwrap()["head"] = json!({
                         "sha": "abcdef0123456789", "ref": "dispatch/x",
                         "repo": {"full_name": "upstream/app", "fork": false, "owner": {"login": "upstream"}}});
                     let named = match case {
                         "inside apply's owner branches" => "Upstream/App",
-                        _ => "upstream/tracker",
+                        "outside apply's owner branches" => "upstream/tracker",
+                        _ => {
+                            config.policy.fix_bounds = FixBoundsSet::new(vec![
+                                FixBounds::parse(
+                                    "repos = [\"upstream/app\"]\n[github.outputs]\nown-branch-repos = [\"Upstream/*\"]\npush_to_pull_request_branch = { branches = [\"dispatch/**\"] }\n",
+                                )
+                                .unwrap(),
+                            ]);
+                            ""
+                        }
                     };
-                    fake.page(
-                        &format!("repos/upstream/app/contents/{OWNER_BRANCHES}"),
-                        json!({"type": "file", "encoding": "base64", "size": named.len(),
-                            "content": crate::supervise::tests::base64(named)}),
-                    );
+                    if !named.is_empty() {
+                        fake.page(
+                            &format!("repos/upstream/app/contents/{OWNER_BRANCHES}"),
+                            json!({"type": "file", "encoding": "base64", "size": named.len(),
+                                "content": crate::supervise::tests::base64(named)}),
+                        );
+                    }
                     fake.page(
                         &format!("repos/{DISPATCH}/actions/runs/5"),
                         json!({"status": "completed"}),
@@ -4738,9 +4871,12 @@ pub(super) mod tests {
                 apply: Some(apply),
                 dispatched: 0,
                 stalled_heads_reported: 0,
+                stop_lapses: 0,
                 merged: 0,
+                terminal: BTreeSet::new(),
                 preview_merges: 0,
                 queues: BTreeMap::new(),
+                base_checks: BTreeMap::new(),
                 pressure: Default::default(),
                 updated: Default::default(),
                 outages: None,
@@ -5053,5 +5189,32 @@ pub(super) mod tests {
             bad[field] = value;
             assert!(State::from_json(&bad).is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn search_intake_retry_order_is_disposable_on_rollback() {
+        let key = "other/place#2".to_owned();
+        let durable = State {
+            interval_seconds: MIN_INTERVAL_SECONDS,
+            operator_cursor: Some("2026-10-16T12:00:00Z".into()),
+            operator_page: Some(3),
+            intake_waiting: BTreeMap::from([(key.clone(), "2026-10-13T11:00:00Z".into())]),
+            ..State::default()
+        };
+        let state = State {
+            intake_retry_order: vec![key],
+            ..durable.clone()
+        };
+        let mut saved = state.to_json();
+        assert_eq!(State::from_json(&saved).unwrap(), state);
+        // The old reader recognizes the same top-level fields and drops
+        // response entries that fail this predicate, even in signed caches.
+        let signed = saved["response_scope"].is_string();
+        saved["responses"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|url, entry| crate::pass::cache::admissible(url, entry, signed));
+        assert_eq!(saved, durable.to_json());
+        assert_eq!(State::from_json(&saved).unwrap(), durable);
     }
 }

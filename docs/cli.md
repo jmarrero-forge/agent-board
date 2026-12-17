@@ -44,6 +44,7 @@ Commands:
 - [`promote`](#agent-board-promote): Preview operator /promote command evidence on configured forks, or with promote.onApproval the operator's current-head approval of a draft; standalone, not a pass stage. Policy and human-text provenance must pass. With promote.publish=true, --apply and --max-writes, revalidate all gates and the operator's current-head approval, rebase cleanly and add operator sign-offs where needed, then create an upstream draft or update an existing same-head PR with approved fork title/body, less the body's one standalone full-URL source line (Part of or Fixes https://github.com/FORK/issues/N) and generated dispatch footer, appending a closing reference for the source issue's optional Upstream: #N link. At most one candidate and four writes; one fork status comment and a create-only publication branch, no approved-ref updates, readiness changes or fork closure. Conflicting rebases hold. Bot-fork acceptance still needs recorded staging verification (docs/architecture.md#promote)
 - [`supervise`](#agent-board-supervise): The controller's supervisor: a read-only health pass, whether its agent runs, and the executor of its dispatch requests
 - [`status`](#agent-board-status): How loaded the --owner organization is: runner jobs, agent runs, pools, merge queues, needs-you and, with --project, the board (read-only; GH_TOKEN reads)
+- [`why`](#agent-board-why): What blocks each of the bot's open pull requests, from the pass's state store with no forge reads: each `open-pr-cap` chain followed to its root, grouped by what holds the root (display only; docs/pass/state-store.md#the-state-store)
 - [`release-train`](#agent-board-release-train): One pass of the release train: cut a release and move its callers' pins, a step a pass (prints unless --apply)
 - [`digest`](#agent-board-digest): Gather weekly public material and file or reuse its issue; preview unless --apply (docs/digest.md)
 - [`broker`](#agent-board-broker): Probe the inference broker and keep one outage issue open while it is unreachable
@@ -785,7 +786,7 @@ Options:
 
 - `--config <FILE>`: Repository-owned agent-board.json from a trusted default-branch checkout, never a dispatched pull request or workflow input. File settings win
 - `--pools <FILE>`: Repository-owned pools file (each pool's `tier`), from the same trusted checkout, needed only where fixPools or kindPools names a tier such as tier-1
-- `--fix-bounds <FILE>`: The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase, continuation or answer round and is left to the operator, nor does a fix round on the operator's comments start there. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. The policy step stays the boundary
+- `--fix-bounds <FILE>`: The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase, continuation or answer round and is left to the operator, nor does a fix round on the operator's comments start there. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. With `ownerBranches`, that file's `own-branch-repos` accepts the listed head repositories' own branches without their default branch's acceptance file. The policy step stays the boundary
 - `--dry-run`: Print the step a pass would take for each pull request and take none
 - `--apply`: Take the steps: start fix and continuation runs, merge an approved green head, and label needs-human, with GH_TOKEN (the bot's); fix runs are started with DISPATCH_TOKEN if set. Only in --follow repositories, and on the operator's comments where the config's operatorComments names
 - `--state <FILE>`: Poll state file (cached responses, the events pages last read, the idle interval); created if missing. Keep it where only the poll writes it: its bodies are trusted
@@ -817,7 +818,7 @@ Options:
 - `--cache <FILE>`: Keep GitHub responses in a separate disposable file instead of the configured state file. A live preview reads it; only --apply replaces it. Restore only a trusted previous pass's file
 - `--cache-bytes <BYTES>`: Positive byte budget for --cache entries (default 25165824 bytes, or 24 MiB)
 - `--pull <OWNER/REPO#N>`: Decide only this open GitHub PR through stage 2, skipping all other scheduling and publication. Preview by default; --apply retains pacing, holds, overlap, leases, WIP, bounds and caps. The repository must be followed by the trusted config. Example: agent-board pass --pull 'OWNER/REPO#123'; apply locally with --apply --max-dispatch 1 --max-writes 3
-- `--fix-bounds <FILE>`: The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase or continuation round and is left to the operator. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. The policy step stays the boundary
+- `--fix-bounds <FILE>`: The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase or continuation round and is left to the operator. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. With `pr.ownerBranches`, that file's `own-branch-repos` accepts the listed head repositories' own branches without their default branch's acceptance file. The policy step stays the boundary
 - `--apply`: Take the steps: follow up pull requests, publish the usage snapshot, apply epic plans, start the chosen runs, write board Status and, with holds, publish the hold snapshot as GH_TOKEN's bot, starting runs with DISPATCH_TOKEN if set. Without it the pass previews and writes nothing. In a GitHub Actions run (GITHUB_REPOSITORY, GITHUB_RUN_ID), work starts only while no other run of its workflow is in progress. Outside one, it needs both dispatch and write caps (config or flags), and is not serialized against the scheduled workflow
 - `--max-dispatch <N>`: Start at most N agent runs in this pass: pull request fix, rebase and continuation rounds, an epic's planning run, and scheduled starts. The rest are held, each line saying so. Overrides config maxDispatch
 - `--max-writes <N>`: Take at most N other write steps in this pass: forge writes such as comments, labels, merges, the usage and hold snapshots, epic plans and Status (a pull request's comment, label, retitle, retarget, enqueue or merge step, the usage and hold comments' edits, an epic plan's receipt and each of its actions that writes, and each item's Status change). A step is taken whole or held whole, and an epic plan's steps together. A pass that made progress publishes its hold snapshot one past a full cap above 0, so its progress is kept. Overrides config maxWrites
@@ -1146,6 +1147,7 @@ Options:
 - `--config <FILE>`: The poll's agent-board.json: operator, bot, dispatch repository and workflow, follow
 - `--supervisor-config <FILE>`: The supervisor's settings: workflows, thresholds, the release and wrapper to compare, the agent
 - `--usage-config <FILE>`: Where the usage snapshot is ({repo, issue, bot}); without it the pace check is unavailable
+- `--chat`: For an interactive session, answer the operator before doing a sweep
 - `--task <TASK>`: The task `trigger` printed
 - `--prompt <PROMPT>`: The dispatch's prompt; an operator comment's body takes its place
 - `--event <FILE>`: The event payload (`$GITHUB_EVENT_PATH`)
@@ -1213,6 +1215,18 @@ Options:
 - `--config <FILE>`: The GitHub pass configuration (or standalone poll configuration) from a trusted default-branch checkout
 - `--job-limit <N>`: Concurrent hosted-job limit to compare running jobs against
 - `--verbose`: Show repository resolution and individual jobs, runs, and queue details
+
+## agent-board why
+
+What blocks each of the bot's open pull requests, from the pass's state store with no forge reads: each `open-pr-cap` chain followed to its root, grouped by what holds the root (display only; docs/pass/state-store.md#the-state-store)
+
+```text
+agent-board why [OPTIONS] --store <FILE>
+```
+
+Options:
+
+- `--store <FILE>`: The pass's state store (its `store` setting): the steps database beside it, FILE-steps, is read, read only; a missing or unusable one is an error
 
 ## agent-board release-train
 

@@ -13,7 +13,15 @@ hourly.
 The steps of a train, each a pass:
 
 1. **bump**: a PR on the release repository raising the workspace version in
-   `Cargo.toml` and its path packages in `Cargo.lock`.
+   `Cargo.toml` and its path packages in `Cargo.lock`. The optional
+   `release.files` lists nested Cargo files that `--locked` needs raised with
+   them: a crate manifest declaring the workspace's version literally rather
+    than inheriting it, and a nested lockfile such as a fuzz crate's. For each
+    listed lockfile, `release.lockPackages` names the path packages to raise
+    so other workspaces' same-named packages keep their versions. A listed
+    file with nothing to raise, or that
+   is not a regular file at the edited commit, stalls; an unlisted one is not
+   detected, and its crate's lock entry still moves.
 2. **release**: once it merges into the default branch, and that branch's
    workspace version is still the train's, dispatch the release repository's
    release workflow with `version`. A tracking comment records the dispatch
@@ -66,11 +74,19 @@ The steps of a train, each a pass:
    hold done: the other callers still get their PRs, and then the train
    stalls naming each such pin. A caller's bump closed unmerged stalls the
    train only while that caller still has a pin to move; a held caller
-   stalls on its hold instead. Only that summary of held pins is redacted:
-   it names pins in callers the inventory reported public when discovery
-   read it, and only counts the rest. Other messages on the tracking issue
-   may still name callers, and the pass output names every caller and hold,
-   so it is only as private as the log that holds it. A repository the
+   stalls on its hold instead. Once a pass has read the inventory, the
+   tracking issue names a caller only if both the inventory and a read of
+   the repository in that pass say it is public. The list of opened bumps
+   counts the other callers, and the held-pin summary those the inventory
+   does not report public; any other comment or halt that would name a
+   caller that is not public, or a repository the inventory reports
+   private, including a held-pin summary naming a caller that turned
+   private, is replaced by a generic line. The pass also uses generic text
+   if checking visibility would spend a request needed for the issue writes,
+   or if that read fails.
+   Stalls before the inventory is read, on the release, the wrappers or the
+   secure-host stage, are not checked. The pass output names every caller
+   and hold, so it is only as private as the log that holds it. A repository the
    train does not track with a fork (a caller whose pins need no move, one
    that only follows `main`, or one with no caller, which may add a stale pin)
    is judged at the commit discovery read. Before closing the train or
@@ -106,6 +122,25 @@ bump, a pin it cannot read, a fork that is not the repository's, a release tag
 off the default branch) labels the tracking issue with the
 stalled label and says why in a comment; the train waits until the label is
 removed. Close the tracking issue to drop a train.
+
+Once a step PR (version bump, secure-host, wrappers, or a caller's bump) has
+been open and unchanged for an hour, the train looks for check runs or commit
+statuses on its current head if it would otherwise wait on that step. Any
+update to the PR, such as a push, restarts the hour. The train then reads the
+PR again to confirm it is still open at the checked head and, unless GitHub
+found it conflicting, looks on its current
+[test merge commit](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#conflicts-between-head-commit-and-test-merge-commit)
+too. The train reports a wait for missing checks only if every listing
+confirms there are none; pending or failed checks still count. If a read fails,
+does not state a count, or GitHub has not computed the test merge commit yet,
+the train logs that it cannot tell and keeps waiting. It also keeps waiting,
+and logs why, unless `requestLimit` leaves room for five reads per PR.
+
+The pass output names the PR; the train neither posts a comment nor sets the
+stalled label. An operator can push to the PR or close and reopen it to try to
+trigger checks. Once the PR merges, the next pass can advance without anyone
+changing the tracking issue
+([agent-board#1371](https://github.com/cgwalters-forge/agent-board/issues/1371)).
 
 Before deciding callers or done, each pass lists the owner's repositories with
 complete pagination, resolves their current default-branch heads in GraphQL
@@ -212,8 +247,9 @@ identical reference in a `run` string is left untouched.
 ## Configuration
 
 The file comes from the caller's protected default branch; every key is
-required except `secureHost`, `callers`, `requestLimit`, `unreachedWorkflows`
-and `followReleasePins`, and unknown keys are refused. `callers`
+required except `release.files`, `release.lockPackages` (required for nested
+lockfiles), `secureHost`, `callers`, `requestLimit`,
+`unreachedWorkflows` and `followReleasePins`, and unknown keys are refused. `callers`
 may be omitted or empty. An example with an additive test fixture exception:
 
 ```json
@@ -239,6 +275,16 @@ from 1 to 2000, replaces `maxRequests`; the cap keeps a mistyped limit from
 spending the token's hourly allowance.
 
 ### Caller settings
+
+To include the two nested files in agentic-job's version bump,
+`cgwalters-forge/tracker` must set `release.files` in
+`.github/release-train/config.json` to
+`["crates/secure-host/Cargo.toml", "crates/secure-host/fuzz/Cargo.lock"]`
+and `release.lockPackages` to
+`{"crates/secure-host/fuzz/Cargo.lock": ["secure-host"]}`.
+Deploy those settings with a revision in `.github/workflows/release-train.yml`'s
+`env.AGENT_BOARD_REV` that includes support for `release.files`. Until both
+are deployed, the existing tracker configuration only bumps the root files.
 
 Deployment still requires `cgwalters-forge/tracker` to select a release containing
 this change in `.github/workflows/release-train.yml` (`env.AGENT_BOARD_REV` must

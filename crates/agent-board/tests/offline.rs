@@ -702,6 +702,71 @@ fn pass_outcome_is_live_only() {
 }
 
 #[test]
+fn pass_outcome_writes_live_failure() {
+    use serde_json::json;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let dir = std::env::temp_dir().join(format!("agent-board-live-outcome-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let config = dir.join("pass.json");
+    let out = dir.join("passes.json");
+    std::fs::write(
+        &config,
+        json!({
+            "operator": "alice", "bot": "alice-bot",
+            "dispatchRepo": "sample/runner", "dispatchWorkflow": "dispatch.yml",
+            "dispatchRef": "main", "livingStatus": dir.join("ledger.json"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Fail inside the live pass, after CLI validation but before any forge request.
+    std::fs::write(dir.join("ledger.json"), "not JSON").unwrap();
+    for enabled in [false, true] {
+        let mut cmd = command();
+        cmd.env_clear()
+            .env("GH_TOKEN", "fixture-only")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "sample/runner")
+            .env("GITHUB_RUN_ID", "42")
+            .env("GITHUB_RUN_ATTEMPT", "2")
+            .timeout(std::time::Duration::from_secs(10))
+            .args(["pass", "--apply", "--config"])
+            .arg(&config);
+        if enabled {
+            cmd.arg("--passes-out").arg(&out);
+        }
+        let run = cmd.assert().code(1);
+        let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+        assert!(stderr.contains("decode status ledger"), "{stderr}");
+        assert_eq!(out.exists(), enabled);
+    }
+
+    let doc: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let started = &doc["passes"][0]["started_at"];
+    let finished = &doc["published_at"];
+    let at = |value: &Value| OffsetDateTime::parse(value.as_str().unwrap(), &Rfc3339).unwrap();
+    assert!(at(started) <= at(finished));
+    // Keep unknown facts distinct from empty lists in review's passes/v1 wire shape.
+    assert_eq!(
+        doc,
+        json!({
+            "schema": "agent-board/passes/v1", "published_at": finished,
+            "retention": 1, "omitted": 0, "pools": null, "in_flight": null,
+            "passes": [{
+                "run": {"repository": "sample/runner", "id": 42, "attempt": 2},
+                "started_at": started, "finished_at": finished,
+                "mode": "actions", "result": "failure", "sections": [],
+                "starts": [], "no_start": [], "candidates": null,
+                "omitted": {"sections": 0, "starts": 0, "no_start": 0},
+            }],
+        })
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn decisions_cli_configuration_table() {
     let dir = std::env::temp_dir().join(format!("agent-board-decisions-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2277,7 +2342,7 @@ fn status_loads_every_pass_key() {
         "triageReplans": 0, "operatorAsk": {"text": "Ask about architecture", "domains": ["architecture"]},
         "guidance": {}, "skipActiveWork": false, "idleReplan": false, "existingChildPlans": false,
         "researchPlans": false, "fixPlans": false, "sessionPlans": false, "triageClose": false,
-        "replanInvalid": false, "replanClosedTarget": false, "operatorQuestionsOnly": false, "reserveOperator": false,
+        "replanInvalid": false, "replanClosedTarget": false, "replanIndependentPr": false, "operatorQuestionsOnly": false, "reserveOperator": false,
         "assignHolds": false, "readFreeHolds": false, "scheduleRestReads": false,
         "leanReads": false, "reuseGraphqlItems": false, "replanAfterDays": 0,
         "bodyPlans": false, "revisit": {"perPass": 1, "afterDays": 7},
@@ -3124,6 +3189,7 @@ fn supervise_offline_table() {
                 "t",
                 "--event",
                 &comment,
+                "--chat",
             ],
             true,
             1,
@@ -3333,10 +3399,13 @@ fn pass_replay_previews_a_daily_session() {
         })
         .unwrap()
         .clone();
-    activity["request"]["graphql"] = "6d40afa20e813ee9".into();
+    activity["request"]["graphql"] = "b3bab9b11a565b1e".into();
     activity["answer"]["data"]["repository"]["sessionIssues"] = serde_json::json!({"nodes": []});
     activity["answer"]["data"]["repository"]["sessionPulls"] = serde_json::json!({"nodes": []});
-    activity["answer"]["data"]["repository"]["sessionDefault"] = Value::Null;
+    activity["answer"]["data"]["repository"]["isEmpty"] = false.into();
+    activity["answer"]["data"]["repository"]["sessionDefault"] = serde_json::json!({
+        "target": {"committedDate": "2026-10-01T00:00:00Z", "statusCheckRollup": null}
+    });
     recording["requests"].as_array_mut().unwrap().push(activity);
     for (day, kind) in [(21, "triage"), (22, "session")] {
         let url = format!(
@@ -3866,6 +3935,10 @@ fn pass_check_config_table() {
         config["sweep"] = sweep.clone();
         config
     };
+    // A caller's config one field ahead of this binary, as epics.heldPlanHours
+    // was for an older one: still refused, with the skew hint beside it.
+    let mut ahead = base.clone();
+    ahead["epics"]["futurePlanHours"] = 4.into();
     for (name, config, extra, code, expected) in [
         ("base", base.clone(), &[][..], 0, "pass: configuration ok"),
         // tracker#1403's change (agent-board#755).
@@ -3897,6 +3970,7 @@ fn pass_check_config_table() {
             1,
             "cannot be used with",
         ),
+        ("ahead", ahead, &[], 1, "unknown field `futurePlanHours`"),
     ] {
         let path = dir.join(format!("{name}.json"));
         std::fs::write(&path, config.to_string()).unwrap();
@@ -3917,6 +3991,8 @@ fn pass_check_config_table() {
         };
         let said = String::from_utf8(said).unwrap();
         assert!(said.contains(expected), "{name}: {said}");
+        let hinted = said.contains("hint: an unknown field may mean");
+        assert_eq!(hinted, name == "ahead", "{name}: {said}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -4007,6 +4083,153 @@ fn pass_apply_refuses_sqlite_companion_aliases_before_touching_store() {
         assert!(!dir.join(cache).exists());
         assert_eq!(std::fs::read(&store_path).unwrap(), saved_store);
     }
+    // The steps database is only displayed, and never written through a
+    // link, so neither its suffix on another file nor a link at its path
+    // stops the pass.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", dir.join("pass.db-steps")).unwrap();
+        let output = command()
+            .args([
+                "pass",
+                "--config",
+                "config.json",
+                "--cache",
+                "unrelated-steps",
+            ])
+            .current_dir(&dir)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!error.contains("--cache must"), "{error}");
+        assert!(!error.contains("must not be symlinks"), "{error}");
+        let link = std::fs::symlink_metadata(dir.join("pass.db-steps")).unwrap();
+        assert!(link.is_symlink());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `why` answers from the store alone, read only, following a chain to its
+/// operator-review root; a missing store is an error, never created.
+#[test]
+fn why_groups_blocked_pull_requests_from_the_store() {
+    use board_forge::store::{self, Step, Steps, Waiting};
+
+    let dir = std::env::temp_dir().join(format!("agent-board-why-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pass.db");
+    let step = |reason: &str, operator: Option<&str>, blocked_by: Option<&str>| Step {
+        head: "abc".into(),
+        action: "wait".into(),
+        reason: reason.into(),
+        ran: false,
+        waiting: Waiting::Person,
+        since: None,
+        operator: operator.map(Into::into),
+        blocked_by: blocked_by.map(Into::into),
+    };
+    let cap = |older: &str| {
+        let reason = format!("open-pr-cap: land {older} first; overlapping paths");
+        step(&reason, None, Some(older))
+    };
+    let mut steps = Steps::default();
+    for (item, step) in [
+        (
+            "o/r#3333",
+            step("operator review pending", Some("needs-human"), None),
+        ),
+        ("o/r#3340", cap("o/r#3333")),
+        ("o/r#3350", cap("o/r#3340")),
+        (
+            "o/r#12",
+            step("no approving review of the head yet", None, None),
+        ),
+    ] {
+        steps.steps.insert(item.into(), step);
+    }
+    let written = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    store::record_steps(&path, &steps, written).unwrap();
+    let saved = std::fs::read(store::steps_path(&path)).unwrap();
+    let store = path.to_str().unwrap();
+
+    let output = command()
+        .args(["why", "--store", store])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "steps recorded 2027-01-15T08:00:00Z; {}\n\
+             operator review:\n  o/r#3333 wait: operator review pending\n    behind it: o/r#3340, o/r#3350\n\
+             other:\n  o/r#12 wait: no approving review of the head yet\n",
+            board_forge::why::NOTICE
+        )
+    );
+    let output = command()
+        .args(["why", "--store", store, "--json", "written,groups"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["written"], "2027-01-15T08:00:00Z");
+    assert_eq!(json["groups"][0]["cause"], "operator-review");
+    assert_eq!(json["groups"][0]["root"], "o/r#3333");
+    assert_eq!(
+        json["groups"][0]["behind"],
+        serde_json::json!(["o/r#3340", "o/r#3350"])
+    );
+    assert_eq!(json["groups"][1]["step"]["waiting"], "person");
+    assert_eq!(std::fs::read(store::steps_path(&path)).unwrap(), saved);
+
+    // `--jq` prints strings raw, so a forged row's escapes must not reach it.
+    let forged = dir.join("forged.db");
+    let mut steps = Steps::default();
+    let reason = "x\n\u{1b}[2K\u{9b}2K\u{202e}y";
+    steps
+        .steps
+        .insert("o/r#1\r".into(), step(reason, None, None));
+    store::record_steps(&forged, &steps, written).unwrap();
+    let output = command()
+        .args([
+            "why",
+            "--store",
+            forged.to_str().unwrap(),
+            "--json",
+            "groups",
+        ])
+        .args(["--jq", ".groups[0] | .root, .step.reason"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "o/r#1\nx[2K2Ky\n"
+    );
+
+    let missing = dir.join("missing.db");
+    let output = command()
+        .args(["why", "--store", missing.to_str().unwrap()])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains(&format!(
+            "steps {}: no database; fetch the pass's store artifact or run an applying pass",
+            store::steps_path(&missing).display()
+        )),
+        "{error}"
+    );
+    assert!(!store::steps_path(&missing).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4708,6 +4931,71 @@ fn pass_local_apply_needs_both_caps() {
         let out = String::from_utf8(output.stdout).unwrap();
         assert_eq!(out.lines().collect::<Vec<_>>(), *stdout, "{args:?}");
     }
+}
+
+#[test]
+fn pass_local_apply_requires_state_parent_before_authentication() {
+    let dir = std::env::temp_dir().join(format!("agent-board-state-parent-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(dir.join("existing")).unwrap();
+    std::fs::write(dir.join("existing/state.json"), b"untouched state").unwrap();
+    std::fs::write(dir.join("not-a-directory"), b"untouched file").unwrap();
+    let mut config: Value =
+        serde_json::from_str(include_str!("../../../fixtures/pass/config.json")).unwrap();
+
+    for (state, apply, invalid_parent) in [
+        ("missing/state.json", true, Some("missing")),
+        ("not-a-directory/state.json", true, Some("not-a-directory")),
+        ("existing/state.json", true, None),
+        ("state.json", true, None),
+        ("missing/state.json", false, None),
+        ("not-a-directory/state.json", false, None),
+    ] {
+        config["state"] = state.into();
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let mut command = command();
+        command
+            .args(["pass", "--config", "config.json"])
+            .current_dir(&dir)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("DISPATCH_TOKEN")
+            .env_remove("GITHUB_ACTIONS")
+            .env("PATH", "");
+        if apply {
+            command.args(["--apply", "--max-dispatch", "1", "--max-writes", "3"]);
+        }
+        let result = command
+            .assert()
+            .code(if invalid_parent.is_some() { 1 } else { 4 });
+        let output = result.get_output();
+        let error = String::from_utf8_lossy(&output.stderr);
+        if let Some(parent) = invalid_parent {
+            assert!(
+                error.contains(&format!("state file parent {parent}")),
+                "{error}"
+            );
+            assert!(error.contains("create it"), "{error}");
+            assert!(!error.contains("gh auth login"), "{error}");
+            assert!(output.stdout.is_empty());
+        } else {
+            assert!(error.contains("gh auth login for github.com"), "{error}");
+            if !apply {
+                assert_eq!(output.stdout, b"pass: preview\n");
+            }
+        }
+        assert!(!dir.join("missing").exists());
+        assert!(!dir.join("state.json").exists());
+        assert_eq!(
+            std::fs::read(dir.join("existing/state.json")).unwrap(),
+            b"untouched state"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("not-a-directory")).unwrap(),
+            b"untouched file"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

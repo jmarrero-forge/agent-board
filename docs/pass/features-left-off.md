@@ -15,25 +15,26 @@ recovery rounds, writes or approval authority.
 The deterministic catalog is in `pass/features.rs`. It includes behavioral
 opt-ins, not every optional key. The GitHub catalog consists of:
 
-- Boolean switches: `notifications`, `issueIntake`, `reserveScheduling`,
+- Boolean switches: `notifications`, `issueIntake`, `operatorIntakeFirst`, `reserveScheduling`,
   `poolHeadroom`, `publicState`, `skipActiveWork`, `idleReplan`, `existingChildPlans`,
   `researchPlans`, `fixPlans`, `sessionPlans`, `stackHeld`, `ciRepair`, `triageClose`, `replanInvalid`, `replanClosedTarget`,
-  `operatorQuestionsOnly`,
+  `replanIndependentPr`, `operatorQuestionsOnly`,
   `reserveOperator`, `assignHolds`, `readFreeHolds`, `scheduleRestReads`, `leanReads`, `bodyPlans`, `leases`,
-  `reruns`, `reapOverdueRuns`, `cleanupHistory`, `topDown`, `usage.probe`,
+  `reruns`, `reapOverdueRuns`, `cleanupHistory`, `topDown`, `usage.probe`, `stopOnAuthenticationLoss`,
   `holds.needsYou`, `holds.approvalEvidence`, `holds.actNow`, `holds.passView`,
   `holds.today`, `holds.epicFocus`, `epics.close`, `epics.inWorkRepositories`,
-  `sessions.apply`, `promote.onApproval`, `promote.followUpstream`,
-  `revisit.repairQuestions`, and the false-default boolean fields of the shared
+  `sessions.apply`, `promote.onApproval`, `promote.followUpstream`, `promote.retryTransport`,
+  `promote.carryRebasedApproval`, `retryTransport`, `revisit.repairQuestions`, and the false-default
+  boolean fields of the shared
   `PrOptions` metadata (including `pr.agentRecovery`). `pr.directionFirst` is
   excluded because it no longer changes a pass. Missing is unconfigured;
   explicit false is disabled; true is enabled.
 - Positive-value activators: `authored`, `openPrCap`, `intakeLookbackDays`,
   `triageFollowUpDays`, `triageReplans`, `replanAfterDays`, `changeSweepHours`,
-  `epics.heldPlanHours`, `pr.rebaseRounds`, `pr.staleDays`. Zero disables where
-  accepted; `openPrCap` instead rejects zero and accepts only 1–100;
-  `intakeLookbackDays` accepts only 3–365; `authored` also rejects zero.
-  Missing is unconfigured.
+  `epics.heldPlanHours`, `pr.rebaseRounds`, `pr.rebaseBehind`, `pr.staleDays`.
+  Zero disables where accepted; `openPrCap` instead rejects zero and accepts
+  only 1–100; `intakeLookbackDays` accepts only 3–365; `authored` also rejects
+  zero. Missing is unconfigured.
 - Nonempty collections: `mix`, `follow`, `pr.reviewPools`,
   `pr.reviewDispatchRepositories`, `pr.draftReviewRepositories`,
   `pr.operatorPaths`, `promote.botAuthorEmails`. Explicit empty collections
