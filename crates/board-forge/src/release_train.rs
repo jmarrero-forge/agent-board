@@ -17,13 +17,14 @@ use crate::github::{API_ROOT, Client, Transport, is_github_login};
 use crate::poll::{Rest, check_keys, validate_repository, validate_workflow};
 use crate::supervise::encode;
 use crate::supervise::health::base64_decode;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use toml_edit::{Document, Item, Table, Value as TomlValue};
 
 mod followed_pins;
 
@@ -43,6 +44,14 @@ const NOTES_LIMIT: usize = 30_000;
 /// Holds quoted in a stall comment, in bytes, below GitHub's 65,536-character
 /// comment limit; the pass output lists them all.
 const HOLDS_LIMIT: usize = 60_000;
+const CARGO_MANIFEST: &str = "Cargo.toml";
+const CARGO_LOCK: &str = "Cargo.lock";
+/// What the tracking issue says in place of a comment, or of a halt's
+/// reason, that would name a repository it may not.
+const NOT_PUBLIC_COMMENT: &str =
+    "A step on a repository that is not public needs a look; the pass output names it.";
+const NOT_PUBLIC_HALT: &str =
+    "a step on a repository that is not public stalled, named in the pass output";
 const SECURE_HOST_PIN: &str = "secure-host/Containerfile.pin";
 const SECURE_HOST_IMAGE: &str = "ghcr.io/cgwalters-forge/secure-host";
 // Repeated reference strings could otherwise multiply full YAML parses during
@@ -392,6 +401,11 @@ fn repin_caller(
 const HOUR_MS: f64 = 3_600_000.0;
 /// How long a dispatched release run may take to show in the listing.
 const DISPATCH_GRACE: time::Duration = time::Duration::HOUR;
+/// How long an open step PR may go without checks on its head.
+const STEP_GRACE: time::Duration = time::Duration::HOUR;
+/// Reads to diagnose a step PR: both check listings for its head and its
+/// test merge commit, and the PR itself.
+const STEP_PROBE: u32 = 5;
 const KEYS: &[&str] = &[
     "bot",
     "release",
@@ -514,7 +528,8 @@ pub struct Target {
     /// Configured, as forks need not share their parent's name, and checked
     /// before a push: a fork of another repository could never be its PR.
     pub fork: String,
-    /// The files whose pin the train moves (none for the release itself).
+    /// The files whose pin the train moves; for the release itself, the
+    /// nested Cargo files its version bump raises besides the root ones.
     pub files: Vec<String>,
 }
 
@@ -537,6 +552,7 @@ pub struct Config {
     /// as anyone may open one with the same title.
     pub bot: String,
     pub release: Target,
+    release_lock_packages: BTreeMap<String, BTreeSet<String>>,
     /// The release repository's workflow that tags and publishes a version
     /// given as its `version` input.
     pub workflow: String,
@@ -624,10 +640,12 @@ fn target(value: &Value, what: &str, keys: &[&str]) -> Result<Target> {
     validate_repository(&repository)?;
     validate_repository(&fork)?;
     let mut files = vec![];
-    if keys.contains(&"files") {
+    // The release's are optional: its root Cargo files are always edited.
+    let optional = what == "release" && value.get("files").is_none();
+    if keys.contains(&"files") && !optional {
         for file in value["files"]
             .as_array()
-            .filter(|f| what == "caller" || !f.is_empty())
+            .filter(|f| what != "wrappers" || !f.is_empty())
             .with_context(|| format!("{what} needs files, a list of paths"))?
         {
             let file = file.as_str().context("a file is not a string")?;
@@ -651,8 +669,39 @@ impl Config {
         let release = target(
             &value["release"],
             "release",
-            &["repository", "fork", "workflow"],
+            &["repository", "fork", "workflow", "files", "lockPackages"],
         )?;
+        for (i, file) in release.files.iter().enumerate() {
+            ensure!(
+                !release.files[..i].contains(file),
+                "release lists {file} twice"
+            );
+            ensure!(
+                file.contains('/') && [CARGO_MANIFEST, CARGO_LOCK].contains(&file_name(file)),
+                "invalid release file {file:?}: expected a nested {CARGO_MANIFEST} or {CARGO_LOCK}"
+            );
+        }
+        let release_lock_packages: BTreeMap<String, BTreeSet<String>> = value["release"]
+            .get("lockPackages")
+            .map(|v| serde_json::from_value(v.clone()).context("invalid release.lockPackages"))
+            .transpose()?
+            .unwrap_or_default();
+        for (path, names) in &release_lock_packages {
+            ensure!(
+                release.files.contains(path) && file_name(path) == CARGO_LOCK,
+                "release.lockPackages names {path}, which is not a configured nested lockfile"
+            );
+            ensure!(
+                !names.is_empty() && names.iter().all(|name| !name.is_empty()),
+                "release.lockPackages needs package names for {path}"
+            );
+        }
+        for path in release.files.iter().filter(|p| file_name(p) == CARGO_LOCK) {
+            ensure!(
+                release_lock_packages.contains_key(path),
+                "release.lockPackages needs package names for {path}"
+            );
+        }
         let workflow = text(&value["release"], "workflow", "release")?;
         validate_workflow(&workflow)?;
         let tracking = text(value, "tracking", what)?;
@@ -725,6 +774,7 @@ impl Config {
         Ok(Self {
             bot,
             release,
+            release_lock_packages,
             workflow,
             tracking,
             threshold: usize::try_from(threshold).unwrap_or(usize::MAX),
@@ -819,6 +869,17 @@ pub struct Pull {
     /// repository or goes into a branch other than the default, whose
     /// review gate it would then have skipped.
     pub stray: Option<String>,
+    /// An open step past `STEP_GRACE` can be checked if it holds up the train.
+    pub waiting_head: Option<WaitingHead>,
+}
+
+/// The PR and head to check if this step would otherwise wait.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaitingHead {
+    repository: String,
+    number: Option<u64>,
+    sha: String,
+    url: String,
 }
 
 impl Pull {
@@ -828,6 +889,15 @@ impl Pull {
 
     fn closed_unmerged(&self) -> bool {
         self.state == "closed" && !self.merged()
+    }
+
+    fn wait(&self, what: &str) -> Step {
+        Step::wait_for(
+            what,
+            self.waiting_head
+                .iter()
+                .map(|head| (what.into(), head.clone())),
+        )
     }
 }
 
@@ -881,6 +951,24 @@ pub enum Step {
     Done,
     Wait(String),
     Stall(String),
+    WaitFor {
+        reason: String,
+        pulls: Vec<(String, WaitingHead)>,
+    },
+}
+
+impl Step {
+    fn wait_for(reason: &str, pulls: impl IntoIterator<Item = (String, WaitingHead)>) -> Self {
+        let pulls: Vec<_> = pulls.into_iter().collect();
+        if pulls.is_empty() {
+            Self::Wait(reason.into())
+        } else {
+            Self::WaitFor {
+                reason: reason.into(),
+                pulls,
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Step {
@@ -892,7 +980,7 @@ impl std::fmt::Display for Step {
             Step::Wrappers => f.write_str("wrappers"),
             Step::Callers(_) => f.write_str("callers"),
             Step::Done => f.write_str("done"),
-            Step::Wait(reason) => write!(f, "wait ({reason})"),
+            Step::Wait(reason) | Step::WaitFor { reason, .. } => write!(f, "wait ({reason})"),
             Step::Stall(reason) => write!(f, "stall ({reason})"),
         }
     }
@@ -924,7 +1012,7 @@ pub fn next(f: &Facts) -> Step {
             return stall;
         }
         if !bump.merged() {
-            return Step::Wait("the version bump".into());
+            return bump.wait("the version bump");
         }
         return match (&f.run, f.dispatched) {
             (None, None) => Step::Release,
@@ -952,7 +1040,7 @@ pub fn next(f: &Facts) -> Step {
             return stall;
         }
         if !image.merged() {
-            return Step::Wait("the secure-host pin bump".into());
+            return image.wait("the secure-host pin bump");
         }
     }
     let Some(wrappers) = &f.wrappers else {
@@ -962,7 +1050,7 @@ pub fn next(f: &Facts) -> Step {
         return stall;
     }
     if !wrappers.merged() {
-        return Step::Wait("the wrappers' pin bump".into());
+        return wrappers.wait("the wrappers' pin bump");
     }
     let missing: Vec<String> = f
         .callers
@@ -991,7 +1079,17 @@ pub fn next(f: &Facts) -> Step {
         }
         return Step::Done;
     }
-    Step::Wait("the review.yml pin bumps".into())
+    Step::wait_for(
+        "the review.yml pin bumps",
+        f.callers.iter().filter_map(|(repo, pr)| {
+            let head = pr
+                .as_ref()
+                .filter(|pr| !pr.merged())?
+                .waiting_head
+                .as_ref()?;
+            Some((format!("{repo}'s pin bump"), head.clone()))
+        }),
+    )
 }
 
 /// The holds the public tracking issue may show: `held` pins in public
@@ -1009,6 +1107,19 @@ fn issue_holds(followed: Option<String>, held: &BTreeMap<String, bool>) -> Vec<S
     count.into_iter().chain(followed).chain(public).collect()
 }
 
+/// Whether `text` names `repo` other than within a longer name, such as
+/// `xowner/repo`, `owner/repo-two`, `owner/repo.io` or `owner/repo..tests`;
+/// trailing periods, `.git`, a URL's path or `repo:path` after it still match.
+fn mentions(text: &str, repo: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    text.match_indices(repo).any(|(at, _)| {
+        let rest = &text[at + repo.len()..];
+        let longer = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
+        !text[..at].chars().next_back().is_some_and(part)
+            && matches!(longer.trim_end_matches('.'), "" | ".git")
+    })
+}
+
 /// `holds` joined within `HOLDS_LIMIT`, counting those left out.
 fn joined_holds(holds: &[String]) -> String {
     let mut text = String::new();
@@ -1024,92 +1135,221 @@ fn joined_holds(holds: &[String]) -> String {
     text
 }
 
-/// The start of each line in `toml`'s `[workspace.package]` table, the
-/// header excluded, until the next table.
-fn workspace_lines(toml: &str) -> Vec<usize> {
-    const HEADER: &str = "[workspace.package]\n";
-    let mut lines = vec![];
-    let starts = std::iter::once(0).chain(toml.match_indices('\n').map(|(i, _)| i + 1));
-    for start in starts.filter(|&s| toml[s..].starts_with(HEADER)) {
-        let mut at = start + HEADER.len();
-        while at <= toml.len() {
-            lines.push(at);
-            let rest = &toml[at..];
-            if rest.starts_with('[') {
-                break;
+fn workspace_version_field(manifest: &Item) -> Option<&TomlValue> {
+    manifest
+        .get("workspace")?
+        .get("package")?
+        .get("version")?
+        .as_value()
+}
+
+/// The literal version in `[workspace.package]`.
+pub fn workspace_version(text: &str) -> Option<String> {
+    let manifest = Document::parse(text).ok()?;
+    Some(
+        workspace_version_field(manifest.as_item())?
+            .as_str()?
+            .to_owned(),
+    )
+}
+
+fn lock_packages<'a>(lock: &'a Document<&str>) -> impl Iterator<Item = &'a Table> {
+    lock.get("package")
+        .and_then(Item::as_array_of_tables)
+        .into_iter()
+        .flat_map(|packages| packages.iter())
+}
+
+fn path_package_at(package: &Table, version: &str) -> bool {
+    !package.contains_key("source")
+        && package.get("version").and_then(Item::as_str) == Some(version)
+}
+
+/// The path packages (no `source`) at the version being raised.
+fn path_packages<'a>(lock: &'a Document<&str>, version: &str) -> BTreeSet<&'a str> {
+    lock_packages(lock)
+        .filter(|p| path_package_at(p, version))
+        .filter_map(|p| p.get("name")?.as_str())
+        .collect()
+}
+
+/// Raises the workspace version in the root Cargo.toml and every path
+/// package (no `source`) in the root Cargo.lock from `from` to `to`, as the
+/// release repository's own version bumps change them. `files` are those
+/// two, then the release's configured `files`, which `--locked` needs to
+/// move with them: a crate manifest declaring `from` itself rather than
+/// inheriting it, and a nested lockfile, such as a fuzz crate's, in which
+/// the explicitly selected path packages are raised too. Each configured
+/// file must change, so a stale list stalls rather than leaving a file behind.
+fn bump_cargo(
+    files: &[(String, String)],
+    lock_packages: &BTreeMap<String, BTreeSet<String>>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(String, String)>> {
+    let [(toml_path, toml), (lock_path, lock), configured @ ..] = files else {
+        anyhow::bail!("the version bump needs {CARGO_MANIFEST} and {CARGO_LOCK}");
+    };
+    let manifest = parse_cargo(toml_path, toml)?;
+    let root_lock = parse_cargo(lock_path, lock)?;
+    let packages = path_packages(&root_lock, from);
+    let Some(version) = workspace_version_field(manifest.as_item())
+        .filter(|v| v.as_str() == Some(from) && !packages.is_empty())
+    else {
+        return stall(format!("no workspace version {from} to raise"));
+    };
+    let mut raised = toml.clone();
+    raised.replace_range(
+        version.span().context("missing workspace version span")?,
+        &toml_string(to),
+    );
+    let mut out = vec![
+        (toml_path.clone(), raised),
+        (
+            lock_path.clone(),
+            raise_lock(lock_path, &root_lock, &packages, from, to)?,
+        ),
+    ];
+    for (path, text) in configured {
+        let edited = match file_name(path) {
+            CARGO_LOCK => {
+                let lock = parse_cargo(path, text)?;
+                let selected = lock_packages
+                    .get(path)
+                    .context("missing configured lock package names")?;
+                let local = path_packages(&lock, from);
+                let selected: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+                for name in &selected {
+                    if !local.contains(name) || !packages.contains(name) {
+                        return stall(format!(
+                            "{path}, a configured release file, has no path package {name} shared with {CARGO_LOCK} at {from} to raise"
+                        ));
+                    }
+                }
+                raise_lock(path, &lock, &selected, from, to)?
             }
-            match rest.find('\n') {
-                Some(end) => at += end + 1,
-                None => break,
+            CARGO_MANIFEST => raise_package(path, text, &packages, from, to)?,
+            _ => anyhow::bail!("{path} is neither a Cargo manifest nor a lockfile"),
+        };
+        if edited == *text {
+            return stall(format!(
+                "{path}, a configured release file, has no path package of {CARGO_LOCK} at {from} to raise"
+            ));
+        }
+        out.push((path.clone(), edited));
+    }
+    Ok(out)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_owned()).to_string()
+}
+
+fn parse_cargo<'a>(path: &str, text: &'a str) -> Result<Document<&'a str>> {
+    Document::parse(text).with_context(|| format!("parsing {path}"))
+}
+
+/// Raise a literal `[package]` version for a package moving in the root lock.
+fn raise_package(
+    path: &str,
+    text: &str,
+    packages: &BTreeSet<&str>,
+    from: &str,
+    to: &str,
+) -> Result<String> {
+    let manifest = parse_cargo(path, text)?;
+    let mut edited = text.to_owned();
+    if let Some(package) = manifest.get("package")
+        && package
+            .get("name")
+            .and_then(Item::as_str)
+            .is_some_and(|name| packages.contains(name))
+        && let Some(version) = package.get("version").and_then(Item::as_value)
+        && version.as_str() == Some(from)
+    {
+        edited.replace_range(
+            version.span().context("missing package version span")?,
+            &toml_string(to),
+        );
+    }
+    Ok(edited)
+}
+
+/// `lock` with each of its path packages (no `source`) at `from` among
+/// `packages` raised to `to`, in its entry and in the dependency lists that
+/// name it with its version, as Cargo does when packages share a name.
+fn raise_lock(
+    path: &str,
+    lock: &Document<&str>,
+    moving: &BTreeSet<&str>,
+    from: &str,
+    to: &str,
+) -> Result<String> {
+    let mut edits = Vec::new();
+    let mut collisions = BTreeSet::new();
+    for package in lock_packages(lock) {
+        if let Some(name) = package.get("name").and_then(Item::as_str)
+            && moving.contains(name)
+            && let Some(version) = package.get("version")
+        {
+            if version.as_str() == Some(to) {
+                if !package.contains_key("source") {
+                    return stall(format!(
+                        "{path} already contains a path package {name} at {to}"
+                    ));
+                }
+                collisions.insert(name);
+            }
+            if path_package_at(package, from) {
+                edits.push((
+                    version.span().context("missing lock version span")?,
+                    toml_string(to),
+                ));
             }
         }
     }
-    lines
-}
-
-/// The workspace's version in Cargo.toml.
-pub fn workspace_version(toml: &str) -> Option<&str> {
-    workspace_lines(toml).into_iter().find_map(|at| {
-        let value = toml[at..].strip_prefix("version = \"")?;
-        let end = value.find('"').filter(|&end| end > 0)?;
-        Some(&value[..end])
-    })
-}
-
-/// Raises the workspace version in Cargo.toml and every path package (no
-/// `source`) in Cargo.lock from `from` to `to`, as the release
-/// repository's own version bumps change them.
-pub fn bump_cargo(toml: &str, lock: &str, from: &str, to: &str) -> Result<(String, String)> {
-    let old = format!("version = \"{from}\"");
-    let new = format!("version = \"{to}\"");
-    let raised = workspace_lines(toml)
-        .into_iter()
-        .find(|&at| toml[at..].starts_with(&old))
-        .map(|at| format!("{}{new}{}", &toml[..at], &toml[at + old.len()..]));
-    let lock_raised = lock
-        .split("\n\n")
-        .map(|block| {
-            let lines: Vec<&str> = block.split('\n').collect();
-            if !block.starts_with("[[package]]") || lines.iter().any(|l| l.starts_with("source = "))
-            {
-                return block.to_owned();
+    for package in lock_packages(lock).chain(lock.get("root").and_then(Item::as_table)) {
+        let dependencies = package
+            .get("dependencies")
+            .and_then(Item::as_array)
+            .into_iter()
+            .flat_map(|deps| deps.iter());
+        for dependency in dependencies.chain(package.get("replace").and_then(Item::as_value)) {
+            let Some((name, version)) = dependency.as_str().and_then(|s| s.split_once(' ')) else {
+                continue;
+            };
+            // Cargo resolves a source-less reference to the path package if
+            // present. A reference to the target version without a source
+            // would therefore switch packages; qualified references won't.
+            if version == to && collisions.contains(name) {
+                return stall(format!(
+                    "{path} references {name} at {to} without a source; raising the path package would change that reference"
+                ));
             }
-            let mut done = false;
-            let lines: Vec<&str> = lines
-                .into_iter()
-                .map(|l| match !done && l == old {
-                    true => {
-                        done = true;
-                        new.as_str()
-                    }
-                    false => l,
-                })
-                .collect();
-            lines.join("\n")
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    match raised {
-        Some(raised) if lock_raised != lock => Ok((raised, lock_raised)),
-        _ => stall(format!("no workspace version {from} to raise")),
+            if version == from && moving.contains(name) {
+                edits.push((
+                    dependency.span().context("missing lock dependency span")?,
+                    toml_string(&format!("{name} {to}")),
+                ));
+            }
+        }
     }
-}
-
-/// The names of the path packages (no `source`) in Cargo.lock at `version`.
-fn path_packages<'l>(lock: &'l str, version: &str) -> BTreeSet<&'l str> {
-    let field = |block: &'l str, key: &str| {
-        block.lines().find_map(|l| {
-            l.strip_prefix(key)?
-                .strip_prefix(" = \"")?
-                .strip_suffix('"')
-        })
-    };
-    lock.split("\n\n")
-        .filter(|block| block.starts_with("[[package]]"))
-        .filter(|block| field(block, "source").is_none())
-        .filter(|block| field(block, "version") == Some(version))
-        .filter_map(|block| field(block, "name"))
-        .collect()
+    // Preserve all original bytes outside the selected TOML values.
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let text = lock.raw();
+    let mut edited = String::with_capacity(text.len());
+    let mut at = 0;
+    for (span, replacement) in edits {
+        edited.push_str(&text[at..span.start]);
+        edited.push_str(&replacement);
+        at = span.end;
+    }
+    edited.push_str(&text[at..]);
+    Ok(edited)
 }
 
 /// After `s`, which starts with `TARGET/.github/workflows/` of length
@@ -1477,10 +1717,12 @@ struct Pass<'a> {
     /// Ancestry results for the caller pins against this pass's wrappers merge.
     pin_states: BTreeMap<String, CallerPin>,
     /// Why caller pins the train leaves alone may not run the bump, each
-    /// with whether its caller is public and so may be named on the issue.
-    held: BTreeMap<String, bool>,
-    /// The inventory's repositories that say they are public.
-    public: BTreeSet<String>,
+    /// with its caller, which the issue names only if `Pass::named` says so.
+    held: BTreeMap<String, String>,
+    /// The inventory's repositories, each with whether it says it is public.
+    inventoried: BTreeMap<String, bool>,
+    /// Whether each repository read in this pass says it is public.
+    visibility: BTreeMap<String, bool>,
     /// The commit at which discovery judged each repository the train does
     /// not track with a fork: callers without one found current, callers
     /// that only follow the wrappers and repositories with no caller, including
@@ -1540,7 +1782,8 @@ pub fn pass_with_cache(
         listed: BTreeMap::new(),
         pin_states: BTreeMap::new(),
         held: BTreeMap::new(),
-        public: BTreeSet::new(),
+        inventoried: BTreeMap::new(),
+        visibility: BTreeMap::new(),
         forkless: BTreeMap::new(),
         followed: None,
         followed_head: None,
@@ -1671,9 +1914,8 @@ impl Pass<'_> {
                 .as_bool()
                 .context("inventory missing fork flag")?;
             // Only an explicit `false` makes it public: anything else stays unnamed.
-            if repo["private"].as_bool() == Some(false) {
-                self.public.insert(name.clone());
-            }
+            self.inventoried
+                .insert(name.clone(), repo["private"].as_bool() == Some(false));
             if archived || fork {
                 continue;
             }
@@ -2004,6 +2246,12 @@ impl Pass<'_> {
     }
 
     fn comment(&mut self, issue: &Issue, body: &str) -> Result<()> {
+        let body = self.issue_safe(body, NOT_PUBLIC_COMMENT, 1)?;
+        self.post_issue_comment(issue, &body)
+    }
+
+    /// Posts text that has already been rendered for the tracking issue.
+    fn post_issue_comment(&mut self, issue: &Issue, body: &str) -> Result<()> {
         if self.announce(&format!("comment on {}: {body}", issue.html_url))? {
             let path = format!(
                 "/repos/{}/issues/{}/comments",
@@ -2016,6 +2264,13 @@ impl Pass<'_> {
 
     fn halt(&mut self, issue: &Issue, error: &anyhow::Error) -> Result<()> {
         let stalled = &self.config.labels.stalled;
+        // Render before either write. Optional reads must leave room for both.
+        let error = self.issue_safe(&error.to_string(), NOT_PUBLIC_HALT, 2)?;
+        let body = self.issue_safe(
+            &format!("Halted: {error}. Fix it, then remove the `{stalled}` label."),
+            NOT_PUBLIC_COMMENT,
+            2,
+        )?;
         // Label first, so a failed comment does not repeat on the next pass.
         if self.announce(&format!("label {} {stalled}", issue.html_url))? {
             let path = format!(
@@ -2024,10 +2279,7 @@ impl Pass<'_> {
             );
             self.request("POST", &path, &json!({"labels": [stalled]}))?;
         }
-        self.comment(
-            issue,
-            &format!("Halted: {error}. Fix it, then remove the `{stalled}` label."),
-        )
+        self.post_issue_comment(issue, &body)
     }
 
     fn title(&self, version: &str) -> String {
@@ -2098,9 +2350,13 @@ impl Pass<'_> {
         );
         let since = since.map(parse_time).transpose()?;
         for pr in list(&self.get(&path)?)? {
-            let created = pr["created_at"].as_str().filter(|c| !c.is_empty());
+            let created = pr["created_at"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(parse_time)
+                .transpose()?;
             let ours = match (since, created) {
-                (Some(since), Some(created)) => parse_time(created)? >= since,
+                (Some(since), Some(created)) => created >= since,
                 _ => true,
             };
             if ours {
@@ -2119,7 +2375,7 @@ impl Pass<'_> {
                         target.fork, target.repository
                     )
                 });
-                return Ok(Some(Pull {
+                let mut found = Pull {
                     state: string(pr, "/state")?,
                     merged_at: pr["merged_at"]
                         .as_str()
@@ -2128,14 +2384,203 @@ impl Pass<'_> {
                     html_url: string(pr, "/html_url")?,
                     merge_commit_sha: pr["merge_commit_sha"].as_str().map(str::to_owned),
                     stray,
-                }));
+                    waiting_head: None,
+                };
+                // A push updates the PR, so a new head also gets the grace.
+                let updated = pr["updated_at"].as_str().and_then(|u| parse_time(u).ok());
+                let old = [created, updated]
+                    .iter()
+                    .all(|t| t.is_some_and(|t| self.now - t >= STEP_GRACE));
+                let waiting = found.state == "open" && !found.merged() && found.stray.is_none();
+                if waiting && old {
+                    found.waiting_head = Some(WaitingHead {
+                        repository: target.repository.clone(),
+                        number: pr["number"].as_u64().filter(|n| *n > 0),
+                        sha: pr["head"]["sha"].as_str().unwrap_or_default().to_owned(),
+                        url: found.html_url.clone(),
+                    });
+                }
+                return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
+    /// Whether commit `sha` in `repo` has any check run or commit status.
+    /// Only a count GitHub states is an answer: anything else is an error.
+    fn checks(&mut self, repo: &str, sha: &str) -> Result<bool> {
+        ensure!(full_sha(sha), "{sha:?} is not a full commit SHA");
+        let count = |listing: &Value, what: &str| {
+            listing["total_count"]
+                .as_u64()
+                .with_context(|| format!("the {what} of {sha} in {repo} have no total_count"))
+        };
+        let runs = self.get(&format!(
+            "/repos/{repo}/commits/{sha}/check-runs?per_page=1"
+        ))?;
+        if count(&runs, "check runs")? > 0 {
+            return Ok(true);
+        }
+        let statuses = self.get(&format!("/repos/{repo}/commits/{sha}/status?per_page=1"))?;
+        Ok(count(&statuses, "commit statuses")? > 0)
+    }
+
+    /// Whether `head` is still the open step's head and neither it nor
+    /// GitHub's current test merge commit, where some CI reports instead,
+    /// has any check.
+    fn unchecked(&mut self, head: &WaitingHead) -> Result<bool> {
+        let (repo, url) = (&head.repository, &head.url);
+        if self.checks(repo, &head.sha)? {
+            return Ok(false);
+        }
+        let number = head
+            .number
+            .with_context(|| format!("{url} has no PR number"))?;
+        let pr = self.get(&format!("/repos/{repo}/pulls/{number}"))?;
+        if string(&pr, "/state")? != "open" || string(&pr, "/head/sha")? != head.sha {
+            self.log(&format!(
+                "{url}: the step PR closed or its head changed; the next pass retries"
+            ))?;
+            return Ok(false);
+        }
+        // Only a PR GitHub found conflicting has no test merge commit.
+        match pr["mergeable"].as_bool() {
+            Some(false) => Ok(true),
+            Some(true) => Ok(!self.checks(repo, &string(&pr, "/merge_commit_sha")?)?),
+            None => bail!("GitHub has not computed its test merge commit yet"),
+        }
+    }
+
+    /// Diagnose only the steps the train is waiting on, after collecting
+    /// the other facts. A missing read is not evidence of missing checks,
+    /// and a pass that cannot afford the reads keeps waiting.
+    fn unchecked_wait(&mut self, pulls: &[(String, WaitingHead)]) -> Result<Option<String>> {
+        for (what, head) in pulls {
+            let url = &head.url;
+            if self.config.request_limit.saturating_sub(self.requests) < STEP_PROBE {
+                self.log(&format!(
+                    "not enough requests left to tell whether {url} has checks; raise requestLimit"
+                ))?;
+                continue;
+            }
+            match self.unchecked(head) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    self.log(&format!("cannot tell whether {url} has checks: {e:#}"))?;
+                    continue;
+                }
+            }
+            return Ok(Some(format!(
+                "{what} {url} has had no checks on its head or test merge commit for an hour; push to it, or close and reopen it"
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Stalls unless each of `paths` is a regular file in `repo`'s tree at
+    /// commit `sha`: the contents API reads through a symbolic link, and
+    /// `open` would replace it with the target's content as a file.
+    fn regular_files(&mut self, repo: &str, sha: &str, paths: &[String]) -> Result<()> {
+        let mut trees = BTreeMap::new();
+        for path in paths {
+            let mut tree = sha.to_owned();
+            let mut parts = path.split('/').peekable();
+            while let Some(part) = parts.next() {
+                let entries = match trees.entry(tree) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let listing =
+                            self.get(&format!("/repos/{repo}/git/trees/{}", entry.key()))?;
+                        if listing["truncated"] != false {
+                            return stall(format!(
+                                "the tree {} of {repo} is truncated",
+                                entry.key()
+                            ));
+                        }
+                        entry.insert(list(&listing["tree"])?.clone())
+                    }
+                };
+                let found = entries.iter().find(|e| e["path"] == part);
+                if parts.peek().is_some() {
+                    let Some(child) = found
+                        .filter(|e| e["type"] == "tree" && e["mode"] == "040000")
+                        .and_then(|e| e["sha"].as_str())
+                        .filter(|s| full_sha(s))
+                    else {
+                        return stall(format!("{repo}:{path} is not a regular file at {sha}"));
+                    };
+                    tree = child.to_owned();
+                } else if !found.is_some_and(|e| e["type"] == "blob" && e["mode"] == "100644") {
+                    return stall(format!("{repo}:{path} is not a regular file at {sha}"));
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `repo`, noting for `Pass::named` whether it says it is public.
+    fn repository(&mut self, repo: &str) -> Result<Value> {
+        let read = self.get(&format!("/repos/{repo}"));
+        let public = match &read {
+            // Only an explicit `false` makes it public: anything else stays unnamed.
+            Ok(repository) => repository["private"].as_bool() == Some(false),
+            // Gone from this token's view: not public.
+            Err(e) if status(e) == Some(404) => false,
+            Err(_) => return read,
+        };
+        self.visibility.insert(repo.to_owned(), public);
+        read
+    }
+
     fn default_branch(&mut self, repo: &str) -> Result<String> {
-        string(&self.get(&format!("/repos/{repo}"))?, "/default_branch")
+        string(&self.repository(repo)?, "/default_branch")
+    }
+
+    /// Whether the public tracking issue may name `repo`: the inventory
+    /// says it is public, and so does a read of it in this pass, as it may
+    /// have turned private since. `Pass::open` has read each caller it
+    /// opened a PR on, so naming those costs no request. Uncached reads are
+    /// optional: leave enough requests for the writes that use this text,
+    /// and a failed read leaves `repo` unnamed rather than stopping them.
+    fn named(&mut self, repo: &str, writes: u32) -> Result<bool> {
+        if self.inventoried.get(repo) != Some(&true) {
+            return Ok(false);
+        }
+        if !self.visibility.contains_key(repo) {
+            if self.config.request_limit - self.requests <= writes {
+                return Ok(false);
+            }
+            if let Err(e) = self.repository(repo)
+                && status(&e) != Some(404)
+            {
+                self.log(&format!("cannot confirm {repo} is public: {e:#}"))?;
+                self.visibility.insert(repo.to_owned(), false);
+            }
+        }
+        Ok(self.visibility.get(repo) == Some(&true))
+    }
+
+    /// `text`, or `instead` if it mentions a caller the issue may not name
+    /// or a repository the inventory does not say is public; the pass
+    /// output keeps `text`.
+    fn issue_safe(&mut self, text: &str, instead: &str, writes: u32) -> Result<String> {
+        let lower = text.to_lowercase();
+        let callers = self.callers.iter().map(|c| c.repository.clone());
+        let private = self.inventoried.iter().filter(|(_, public)| !**public);
+        let mentioned: BTreeSet<String> = callers
+            .chain(private.map(|(repo, _)| repo.clone()))
+            .filter(|repo| mentions(&lower, &repo.to_lowercase()))
+            .collect();
+        for repo in mentioned {
+            if !self.named(&repo, writes)? {
+                self.log(&format!("not on the issue: {text}"))?;
+                return Ok(instead.to_owned());
+            }
+        }
+        Ok(text.to_owned())
     }
 
     fn contents(
@@ -2217,10 +2662,9 @@ impl Pass<'_> {
             CallerPin::Current => false,
             CallerPin::Held(why) => {
                 let repo = &self.config.wrappers.repository;
-                let public = self.public.contains(caller);
                 self.held.insert(format!(
                     "{caller}:{path} pins {repo}@{pin}, which {why}; the train left it alone, so if it still runs this release, close this issue instead"
-                ), public);
+                ), caller.to_owned());
                 false
             }
         })
@@ -2367,7 +2811,7 @@ impl Pass<'_> {
             "/repos/{repo}/contents/Cargo.toml?ref={}",
             encode(at)
         ))?;
-        Ok(workspace_version(&decode(&toml["content"])?).map(str::to_owned))
+        Ok(workspace_version(&decode(&toml["content"])?))
     }
 
     /// The PR that merged the version bump to `version` into the release
@@ -2385,7 +2829,7 @@ impl Pass<'_> {
         )?;
         let paths = ["Cargo.toml".to_owned(), "Cargo.lock".to_owned()];
         let files = self.contents(repo, &head, &paths)?;
-        if workspace_version(&files[0].1) != Some(version) {
+        if workspace_version(&files[0].1).as_deref() != Some(version) {
             return Ok(None);
         }
         let path = format!(
@@ -2417,8 +2861,11 @@ impl Pass<'_> {
             // A path package may keep its own version, as agentic-job's
             // safe-outputs does, so only one raised with the workspace is sure.
             let parent_lock = self.contents(repo, &parent, &paths[1..])?;
-            let before_lock = path_packages(&parent_lock[0].1, &before);
-            if before_lock.is_disjoint(&path_packages(&files[1].1, version)) {
+            let before_lock = parse_cargo(CARGO_LOCK, &parent_lock[0].1)?;
+            let after_lock = parse_cargo(CARGO_LOCK, &files[1].1)?;
+            if path_packages(&before_lock, &before)
+                .is_disjoint(&path_packages(&after_lock, version))
+            {
                 return stall(format!(
                     "{repo}'s {base} raised Cargo.toml to {version} in {sha}, but not its path packages in Cargo.lock from {before}"
                 ));
@@ -2443,7 +2890,7 @@ impl Pass<'_> {
                 merged_at: pr["merged_at"].as_str().map(str::to_owned),
                 html_url: string(pr, "/html_url")?,
                 merge_commit_sha: Some(sha),
-                stray: None,
+                ..Pull::default()
             }));
         }
         stall(format!(
@@ -2554,8 +3001,7 @@ impl Pass<'_> {
         target: &Target,
         branch: &str,
         text: &Text,
-        paths: &[String],
-        edit: impl FnOnce(&mut Self, &[(String, String)]) -> Result<Vec<(String, String)>>,
+        edit: impl FnOnce(&mut Self, &str) -> Result<Vec<(String, String)>>,
     ) -> Result<Option<String>> {
         let (repo, fork) = (&target.repository, &target.fork);
         let parent = self.get(&format!("/repos/{fork}"))?;
@@ -2565,8 +3011,7 @@ impl Pass<'_> {
         let base = self.default_branch(repo)?;
         let head = self.get(&format!("/repos/{repo}/commits/{}", encode(&base)))?;
         let sha = string(&head, "/sha")?;
-        let files = self.contents(repo, &sha, paths)?;
-        let changed = edit(self, &files)?;
+        let changed = edit(self, &sha)?;
         if changed.is_empty() {
             self.log(&format!("{repo} is already current"))?;
             return Ok(None);
@@ -2904,7 +3349,17 @@ impl Pass<'_> {
                 for hold in all {
                     self.log(&format!("hold: {hold}"))?;
                 }
-                facts.holds = issue_holds(followed, &self.held);
+                // By the inventory alone, so no read comes before the
+                // callers' bumps; `Pass::halt` checks the named ones again
+                // when it posts them.
+                let held = self
+                    .held
+                    .iter()
+                    .map(|(hold, caller)| {
+                        (hold.clone(), self.inventoried.get(caller) == Some(&true))
+                    })
+                    .collect();
+                facts.holds = issue_holds(followed, &held);
             }
             Ok(())
         })();
@@ -2916,7 +3371,12 @@ impl Pass<'_> {
             };
         }
 
-        let step = next(&facts);
+        let mut step = next(&facts);
+        if let Step::WaitFor { pulls, .. } = &step
+            && let Some(reason) = self.unchecked_wait(pulls)?
+        {
+            step = Step::Wait(reason);
+        }
         // Only done and the stall on held pins claim the callers without a
         // fork; the other steps, such as the other callers' bumps, go ahead.
         let holds = !facts.holds.is_empty() && step == Step::Stall(joined_holds(&facts.holds));
@@ -2988,10 +3448,15 @@ impl Pass<'_> {
                     why,
                     body,
                 };
-                let paths = ["Cargo.toml".to_owned(), "Cargo.lock".to_owned()];
-                let url = self.open(&c.release, branch, &text, &paths, |_, files| {
-                    let (toml, lock) = bump_cargo(&files[0].1, &files[1].1, &p.current, version)?;
-                    Ok(vec![(paths[0].clone(), toml), (paths[1].clone(), lock)])
+                let paths = [
+                    &[CARGO_MANIFEST.to_owned(), CARGO_LOCK.to_owned()],
+                    &c.release.files[..],
+                ]
+                .concat();
+                let url = self.open(&c.release, branch, &text, |pass, sha| {
+                    pass.regular_files(&c.release.repository, sha, &c.release.files)?;
+                    let files = pass.contents(&c.release.repository, sha, &paths)?;
+                    bump_cargo(&files, &c.release_lock_packages, &p.current, version)
                 })?;
                 let url = url.as_deref().unwrap_or("(dry run)");
                 self.comment(issue, &format!("Opened the version bump: {url}"))
@@ -3088,8 +3553,10 @@ impl Pass<'_> {
                     target,
                     &format!("{branch}-secure-host"),
                     &text,
-                    &target.files,
-                    |_, files| repin_image(files, &pin),
+                    |pass, sha| {
+                        let files = pass.contents(&target.repository, sha, &target.files)?;
+                        repin_image(&files, &pin)
+                    },
                 )?;
                 self.comment(
                     issue,
@@ -3144,14 +3611,11 @@ impl Pass<'_> {
                     version: version.into(),
                 };
                 let target = &c.release.repository;
-                let url = self.open(
-                    &c.wrappers,
-                    branch,
-                    &text,
-                    &c.wrappers.files,
-                    |_, files| match &host {
+                let url = self.open(&c.wrappers, branch, &text, |pass, sha| {
+                    let files = pass.contents(&c.wrappers.repository, sha, &c.wrappers.files)?;
+                    match &host {
                         Some(merge) => {
-                            let moved = repin_release(files, target, project, &to, false)?;
+                            let moved = repin_release(&files, target, project, &to, false)?;
                             let moved = repin_host(&moved, merge, version)?;
                             for ((path, before), (_, after)) in files.iter().zip(&moved) {
                                 if before == after {
@@ -3162,9 +3626,9 @@ impl Pass<'_> {
                             }
                             Ok(moved)
                         }
-                        None => repin(files, target, project, &to),
-                    },
-                )?;
+                        None => repin(&files, target, project, &to),
+                    }
+                })?;
                 let url = url.as_deref().unwrap_or("(dry run)");
                 self.comment(issue, &format!("Opened the wrappers' pin bump: {url}"))
             }
@@ -3181,7 +3645,7 @@ impl Pass<'_> {
                     pin: merge,
                     version: version.into(),
                 };
-                let mut urls = vec![];
+                let (mut urls, mut unnamed) = (vec![], 0);
                 for repo in repositories {
                     let caller = self
                         .callers
@@ -3198,16 +3662,29 @@ impl Pass<'_> {
                         why,
                     };
                     let mut changed = false;
-                    let url = self.open(&caller, branch, &text, &caller.files, |pass, files| {
-                        let edits = repin_caller(files, &c.wrappers, project, &to, |path, pin| {
-                            pass.caller_pin_moves_forward(&to.pin, repo, path, pin)
-                        })?;
+                    let url = self.open(&caller, branch, &text, |pass, sha| {
+                        let files = pass.contents(repo, sha, &caller.files)?;
+                        let edits =
+                            repin_caller(&files, &c.wrappers, project, &to, |path, pin| {
+                                pass.caller_pin_moves_forward(&to.pin, repo, path, pin)
+                            })?;
                         changed = !edits.is_empty();
                         Ok(edits)
                     })?;
                     if changed {
-                        urls.push(url.unwrap_or_else(|| format!("(dry run on {repo})")));
+                        let url = url.unwrap_or_else(|| format!("(dry run on {repo})"));
+                        if self.named(repo, 1)? {
+                            urls.push(url);
+                        } else {
+                            self.log(&format!("opened, not named on the issue: {url}"))?;
+                            unnamed += 1;
+                        }
                     }
+                }
+                if unnamed > 0 {
+                    urls.push(format!(
+                        "{unnamed} in callers that are not public, listed in the pass output"
+                    ));
                 }
                 if urls.is_empty() {
                     return Ok(());
@@ -3240,7 +3717,7 @@ impl Pass<'_> {
                     ),
                 )
             }
-            Step::Wait(_) => Ok(()),
+            Step::Wait(_) | Step::WaitFor { .. } => Ok(()),
         }
     }
 }

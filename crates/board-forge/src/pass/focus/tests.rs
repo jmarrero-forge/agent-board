@@ -47,6 +47,7 @@ fn epic(number: u64, open: &[u64], closed: &[u64], body: &str, changed: u64) -> 
         sub_details: (open.iter().chain(closed))
             .map(|&n| (format!("o/t#{n}"), detail(n)))
             .collect(),
+        observation: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn step(number: u64, reason: &str) -> poll::Stepped {
         ran: false,
         moved_at: None,
         waiting: poll::WaitReason::Person,
+        blocked_by: None,
     }
 }
 

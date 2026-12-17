@@ -450,8 +450,8 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                         && review_hold(self.config, &current).is_none(),
                     "dependency PR changed or held before write"
                 );
-                // A retarget away from and back to the default branch can
-                // leave the same base name while changing what the head carries.
+                // Releasing or updating depends on what the head carries;
+                // imposing a hold does not depend on the live base tip.
                 if (ready || update)
                     && let Some(why) = self.stack_admission(pull, &current)
                 {
@@ -565,6 +565,7 @@ impl<R: Rest, G: Transport> Pass<'_, R, G> {
                 reason,
                 moved_at: moved_at(pull),
                 waiting: WaitReason::Followed { since: None },
+                blocked_by: None,
                 ran: planned
                     && capped.is_none()
                     && allowed

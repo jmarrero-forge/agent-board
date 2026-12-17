@@ -17,6 +17,8 @@ const BASE_SET: &str = "2026-10-22T03:25:47Z";
 /// After the head was pushed but before the approval and command.
 const STALE: &str = "2026-10-22T12:00:00Z";
 const COMMAND: &str = "2026-10-23T00:00:00Z";
+/// Later than the recording's `now`, as for a comment posted during the pass.
+const AFTER_NOW: &str = "2099-01-01T00:00:00Z";
 const POLICY_FIXTURE: &str =
     include_str!("../../../../fixtures/promote/policy-public-2026-11-04.json");
 const TRACKER: &str = "repos/cgwalters-forge/tracker";
@@ -497,6 +499,80 @@ fn awaiting_cached_policy_read_failures_remain_failures() {
         let error = evaluator.reason(&replay, REPO, 34, replay.now).unwrap_err();
         assert!(error.is::<ReadFailure>(), "{error:#}");
         assert!(format!("{error:#}").contains("policy unreadable"));
+    }
+}
+
+/// Evidence newer than the pass clock leaves the PR for the next pass; only
+/// disorder within the evidence is a failure of the pass.
+#[test]
+fn awaiting_evidence_after_the_pass_clock_waits() {
+    // Expected: None for the unedited outcome, else held or failed with a reason.
+    type Case = (&'static str, fn(&mut Replay), Option<(bool, &'static str)>);
+    for (name, edit, expected) in [
+        (
+            "late comment",
+            |r| {
+                *comments(r) = json!([{"id":1,"user":{"login":"cgwalters-bot"},"created_at":AFTER_NOW,"updated_at":AFTER_NOW,"body":"Rebased."}]);
+                sync_metadata(r);
+            },
+            None,
+        ),
+        (
+            "late visitor review",
+            |r| {
+                let review = json!({"id":2,"user":{"login":"visitor"},"state":"COMMENTED","submitted_at":AFTER_NOW});
+                reviews(r).as_array_mut().unwrap().push(review);
+            },
+            None,
+        ),
+        (
+            "late operator review",
+            |r| {
+                let review = json!({"id":2,"user":{"login":"cgwalters"},"state":"COMMENTED","submitted_at":AFTER_NOW});
+                reviews(r).as_array_mut().unwrap().push(review);
+            },
+            Some((true, "review after the pass clock; next pass decides")),
+        ),
+        (
+            "late push",
+            |r| activity(r)[0]["timestamp"] = json!(AFTER_NOW),
+            Some((true, "push after the pass clock; next pass decides")),
+        ),
+        (
+            "out-of-order reviews",
+            |r| {
+                let mut early = reviews(r)[0].clone();
+                early["id"] = json!(2);
+                early["submitted_at"] = json!(PUSH);
+                reviews(r).as_array_mut().unwrap().push(early);
+            },
+            Some((false, "out-of-order reviews")),
+        ),
+        (
+            "late push behind malformed evidence",
+            |r| {
+                activity(r)[0]["timestamp"] = json!(AFTER_NOW);
+                *comments(r) = json!([{"id":1,"user":{"login":"cgwalters"},"created_at":COMMAND,"updated_at":AFTER_NOW,"body":"/promote"}]);
+            },
+            Some((false, "incomplete comment edit evidence")),
+        ),
+    ] as [Case; 6]
+    {
+        let (mut replay, config) = awaiting_scenario();
+        let unedited = awaiting::Awaiting::new(&config)
+            .reason(&replay, REPO, 34, replay.now)
+            .map_err(|e| format!("{e:#}"));
+        edit(&mut replay);
+        let result = awaiting::Awaiting::new(&config).reason(&replay, REPO, 34, replay.now);
+        match expected {
+            None => assert_eq!(result.map_err(|e| format!("{e:#}")), unedited, "{name}"),
+            Some((held, reason)) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.is::<Held>(), held, "{name}: {error:#}");
+                assert_eq!(error.is::<ReadFailure>(), !held, "{name}: {error:#}");
+                assert!(format!("{error:#}").contains(reason), "{name}: {error:#}");
+            }
+        }
     }
 }
 
@@ -2756,6 +2832,13 @@ struct FakeRewrite {
     legacy_checks: usize,
     /// Every compare prepared: a rebuild is one Git run.
     prepared: Vec<Value>,
+    /// Whether the outgoing commits after a fork base move change the patch.
+    patch_changed: bool,
+    /// If set, only simulate patch changes or conflicts on this base.
+    patch_failure_base: Option<String>,
+    /// Each patch check's base and optional exact replay head.
+    rebased: Vec<(String, Option<String>)>,
+    pushes: usize,
     pushed: Rc<RefCell<Option<String>>>,
 }
 
@@ -2768,6 +2851,10 @@ impl FakeRewrite {
             legacy_upstream_tip: Rc::clone(&forge.legacy_upstream_tip),
             legacy_checks: 0,
             prepared: vec![],
+            patch_changed: false,
+            patch_failure_base: None,
+            rebased: vec![],
+            pushes: 0,
             pushed: Rc::clone(&forge.promote_ref),
         }
     }
@@ -2813,7 +2900,29 @@ impl rewrite::Rewrite for FakeRewrite {
         Ok(())
     }
 
+    fn patch_unchanged(
+        &mut self,
+        _: &Config,
+        _: &pass::promote::Fork,
+        pull: &Value,
+        commits: &rewrite::Commits,
+        onto: &str,
+        published: Option<&str>,
+    ) -> Result<bool> {
+        assert_eq!(pull["head"]["sha"], commits.head());
+        self.rebased
+            .push((onto.into(), published.map(str::to_owned)));
+        let failing_base = self.patch_failure_base.as_deref().is_none_or(|b| b == onto);
+        ensure!(!(failing_base && self.conflict), "rebase conflict");
+        ensure!(
+            published.is_none_or(|sha| sha == Self::head(onto)),
+            "replay head mismatch"
+        );
+        Ok(!(failing_base && self.patch_changed))
+    }
+
     fn publish(&mut self, _: &str, _: &str, head: &str, previous: Option<&str>) -> Result<()> {
+        self.pushes += 1;
         let mut pushed = self.pushed.borrow_mut();
         if let Some(existing) = pushed.as_deref() {
             ensure!(
@@ -4347,6 +4456,278 @@ fn fork_base_advance_after_the_head_push_holds_for_a_new_head() {
     assert!(forge.writes.borrow().is_empty());
 }
 
+/// agent-board#1345: midstream sync moves the fork base after the approved
+/// head was pushed. With `promote.carryRebasedApproval`, the cut stays at the
+/// tip the head was pushed on, and the approval carries only if those commits
+/// go out onto upstream with unchanged patch-ids.
+#[test]
+fn approval_carries_across_a_fork_base_move_only_with_an_unchanged_patch() {
+    let moved = "e".repeat(40);
+    let contained = "f".repeat(40);
+    let behind = "9".repeat(40);
+    // (case, moves since the head was pushed, patch changed, rebase
+    // conflicts, how the history deviates, expected hold)
+    for (case, moves, patch_changed, conflict, deviation, expected) in [
+        ("not moved", 0, false, false, "", None),
+        ("unchanged", 1, false, false, "", None),
+        ("behind", 1, false, false, "behind", None),
+        (
+            "changed",
+            1,
+            true,
+            false,
+            "",
+            Some("change the patch; push a new head"),
+        ),
+        ("conflict", 1, false, true, "", Some("rebase conflict")),
+        (
+            "beyond one page",
+            PAGE_SIZE,
+            false,
+            false,
+            "",
+            Some("moved more than 100 times"),
+        ),
+        (
+            "another ref",
+            1,
+            false,
+            false,
+            "foreign",
+            Some("branch activity for another ref"),
+        ),
+        (
+            "force push",
+            1,
+            false,
+            false,
+            "force",
+            Some("was not fast-forwarded from"),
+        ),
+        // The tip took in the PR's first commit (and reverted it): a review
+        // then showed only the rest, though every patch still matches.
+        (
+            "contains a PR commit",
+            1,
+            false,
+            false,
+            "contained",
+            Some("contains some of the PR's commits"),
+        ),
+    ] {
+        let (mut forge, mut config) = publication();
+        config.promote.as_mut().unwrap().carry_rebased_approval = true;
+        let approved = forge.fresh["base"]["sha"].as_str().unwrap().to_owned();
+        if moves > 0 {
+            let mut observed = forge.fresh.clone();
+            observed["base"]["sha"] = json!(moved);
+            base_evidence(&mut forge.replay, &observed, STALE, None);
+            // The branch's newest pushes, newest first: the moves since the
+            // head was pushed, then the push that set the approved tip, if on
+            // the page.
+            let reference = format!("refs/heads/{}", observed["base"]["ref"].as_str().unwrap());
+            let kind = if deviation == "force" {
+                "force_push"
+            } else {
+                "push"
+            };
+            let mut history: Vec<_> = (0..moves)
+                .map(|n| {
+                    let before = if n + 1 == moves { &approved } else { &moved };
+                    json!({"ref": reference, "before": before, "after": moved,
+                        "activity_type": kind, "timestamp": STALE})
+                })
+                .collect();
+            if moves < PAGE_SIZE {
+                let at = if deviation == "foreign" {
+                    "refs/heads/other"
+                } else {
+                    &reference
+                };
+                history.push(json!({"ref": at, "after": approved, "timestamp": BASE_SET}));
+            }
+            forge.replay.requests.push(json!({"request":{"get":format!(
+                "{API}repos/{REPO}/activity?ref={}&direction=desc&per_page={PAGE_SIZE}",
+                encode(&reference)
+            )},"answer":{"status":200,"body":history}}));
+            // A head cut behind the approved tip has an older merge base.
+            let reviewed = if deviation == "behind" {
+                &behind
+            } else {
+                &approved
+            };
+            let live = if deviation == "contained" {
+                &contained
+            } else {
+                reviewed
+            };
+            for (tip, merge_base) in [(&approved, reviewed), (&moved, live)] {
+                forge.replay.requests.push(json!({"request":{"get":format!(
+                    "{API}repos/{REPO}/compare/{tip}...{}?per_page=1",
+                    forge.fresh["head"]["sha"].as_str().unwrap()
+                )},"answer":{"status":200,"body":{"merge_base_commit":{"sha":merge_base}}}}));
+            }
+        }
+
+        let recorder = pass::Recorder::new(&forge);
+        let lines = preview(&recorder, &config, forge.replay.now).unwrap();
+        if expected.is_none_or(|why| why.contains("patch") || why.contains("conflict")) {
+            assert!(lines[0].starts_with("would promote "), "{case} {lines:?}");
+            assert_eq!(
+                lines[0].contains(&format!("fork base moved to {moved}")),
+                moves > 0,
+                "{case} {lines:?}"
+            );
+        }
+        let fixture = recording(&recorder.fixture(forge.replay.now).unwrap()).unwrap();
+        let recorded = Replay::from_json(&serde_json::from_str(&fixture).unwrap()).unwrap();
+        assert_eq!(preview(&recorded, &config, recorded.now).unwrap(), lines);
+
+        let mut git = FakeRewrite::new(&forge);
+        git.patch_changed = patch_changed;
+        git.conflict = conflict;
+        let applied = publish::apply_with(&forge, &config, forge.replay.now, 3, &mut git).unwrap();
+        match expected {
+            None => {
+                assert!(applied[0].starts_with("promoted "), "{case} {applied:?}");
+                assert_eq!(
+                    applied[0].ends_with(&format!(
+                        "approval carried across fork base move to {moved} (rebased patch unchanged)"
+                    )),
+                    moves > 0,
+                    "{case} {applied:?}"
+                );
+                let writes = forge.writes.borrow();
+                let receipt = handoff::decode(writes[2].2["body"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap();
+                let cut = receipt.cut.unwrap();
+                assert_eq!(cut.fork_base, approved, "{case}");
+                // The outgoing commits are checked on their upstream base.
+                let checked = if moves > 0 {
+                    vec![(
+                        cut.onto,
+                        (!git.prepared.is_empty()).then_some(receipt.published_oid),
+                    )]
+                } else {
+                    vec![]
+                };
+                assert_eq!(git.rebased, checked, "{case}");
+            }
+            Some(why) => {
+                assert!(
+                    applied[0].starts_with(&format!("hold promote {REPO}#34: "))
+                        && applied[0].contains(why),
+                    "{case} {applied:?}"
+                );
+                assert!(forge.writes.borrow().is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_carried_approval_checks_the_live_base_before_opening_a_draft() {
+    for (patch_changed, conflict, existing) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let (mut forge, mut config) = publication();
+        config.promote.as_mut().unwrap().carry_rebased_approval = true;
+        let mut observed = forge.fresh.clone();
+        let approved = observed["base"]["sha"].as_str().unwrap().to_owned();
+        let moved = "e".repeat(40);
+        observed["base"]["sha"] = json!(moved);
+        base_evidence(&mut forge.replay, &observed, STALE, None);
+        let reference = format!("refs/heads/{}", observed["base"]["ref"].as_str().unwrap());
+        forge.replay.requests.push(json!({"request":{"get":format!(
+            "{API}repos/{REPO}/activity?ref={}&direction=desc&per_page={PAGE_SIZE}", encode(&reference)
+        )},"answer":{"status":200,"body":[
+            {"ref":reference,"before":approved,"after":moved,"activity_type":"push","timestamp":STALE},
+            {"ref":reference,"after":approved,"timestamp":BASE_SET}
+        ]}}));
+        for tip in [&approved, &moved] {
+            forge.replay.requests.push(json!({"request":{"get":format!(
+                "{API}repos/{REPO}/compare/{tip}...{HEAD}?per_page=1"
+            )},"answer":{"status":200,"body":{"merge_base_commit":{"sha":approved}}}}));
+        }
+        body(&mut forge.replay, "/compare/")["behind_by"] = json!(1);
+
+        // Fail either the draft creation or the final receipt write, after
+        // the publication branch has been pushed.
+        forge.fail = Some(if existing { 3 } else { 2 });
+        let mut git = FakeRewrite::new(&forge);
+        assert!(publish::apply_with(&forge, &config, forge.replay.now, 4, &mut git).is_err());
+        let writes = forge.writes.take();
+        assert_eq!(writes[1].0, "POST");
+        assert!(writes[1].1.ends_with("/pulls"));
+        assert_eq!(writes[1].2["draft"], true);
+        let published = forge.promote_ref.borrow().clone().unwrap();
+        let (onto, exact) = git.rebased.pop().unwrap();
+        assert_eq!(exact.as_deref(), Some(published.as_str()));
+        if existing {
+            keep_rewritten(&mut forge, &writes);
+            comments(&mut forge.replay)[1]["body"] = writes[0].2["body"].clone();
+            sync_metadata(&mut forge.replay);
+            forge.fail = None;
+        } else {
+            keep_pending(&mut forge, writes[2].2["body"].clone());
+        }
+        advance_base(&mut forge);
+        let live = body(&mut forge.replay, "composefs-rs/branches/main")["commit"]["sha"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(FakeRewrite::head(&live), published);
+        git.patch_failure_base = Some(live.clone());
+        git.patch_changed = patch_changed;
+        git.conflict = conflict;
+
+        let lines = publish::apply_with(&forge, &config, forge.replay.now, 3, &mut git).unwrap();
+        let mut checked = vec![(onto.clone(), Some(published.clone()))];
+        if !existing {
+            checked.push((live, None));
+        }
+        let writes = forge.writes.borrow();
+        if !existing && (patch_changed || conflict) {
+            let reason = if conflict {
+                "rebase conflict"
+            } else {
+                "change the patch"
+            };
+            assert!(
+                lines[0].starts_with("hold promote ") && lines[0].contains(reason),
+                "{lines:?}"
+            );
+            assert!(writes.is_empty());
+        } else {
+            assert!(lines[0].starts_with("promoted "), "{lines:?}");
+            assert_eq!(writes.len(), 3);
+            if existing {
+                assert_eq!(writes[1].0, "PATCH");
+                assert!(writes[1].1.ends_with("/pulls/70"));
+            } else {
+                assert_eq!(writes[1].0, "POST");
+                assert_eq!(writes[1].2["draft"], true);
+            }
+            let receipt = handoff::decode(writes[2].2["body"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.published_oid, published);
+            assert_eq!(receipt.cut.unwrap().onto, onto);
+        }
+        assert_eq!(git.rebased, checked);
+        assert_eq!(git.prepared.len(), 1);
+        assert_eq!(git.pushes, 1);
+        assert_eq!(
+            forge.promote_ref.borrow().as_deref(),
+            Some(published.as_str())
+        );
+    }
+}
+
 #[test]
 fn fork_comparison_must_answer_for_the_fork_base() {
     for valid in [true, false] {
@@ -5375,6 +5756,39 @@ fn recorded_scenarios() {
             hold("out-of-order comments"),
         ),
         (
+            "comment posted during the pass",
+            |r| {
+                let mut late = comments(r)[0].clone();
+                late["id"] = json!(2);
+                late["created_at"] = json!(AFTER_NOW);
+                late["updated_at"] = json!(AFTER_NOW);
+                late["body"] = json!("/promote --human-text");
+                comments(r).as_array_mut().unwrap().push(late);
+            },
+            candidate(false),
+        ),
+        (
+            "other comment posted during the pass",
+            |r| {
+                let mut late = comments(r)[0].clone();
+                late["id"] = json!(2);
+                late["created_at"] = json!(AFTER_NOW);
+                late["updated_at"] = json!(AFTER_NOW);
+                late["user"]["login"] = json!("someone-else");
+                late["body"] = json!("LGTM");
+                comments(r).as_array_mut().unwrap().push(late);
+            },
+            candidate(false),
+        ),
+        (
+            "command posted during the pass",
+            |r| {
+                comments(r)[0]["created_at"] = json!(AFTER_NOW);
+                comments(r)[0]["updated_at"] = json!(AFTER_NOW);
+            },
+            hold(none),
+        ),
+        (
             "ambiguous command",
             |r| comments(r)[0]["body"] = json!("/promote\n/promote --human-text"),
             hold("ambiguous command lines"),
@@ -6003,6 +6417,7 @@ fn promotion_targets_require_metadata_and_the_actual_parent() {
 fn metadata_discovery_does_not_need_static_fork_entries() {
     for (origin, topic, fork, expected) in [
         ("fork", true, true, "selected"),
+        ("fork", true, true, "selected after deferral"),
         ("owned", true, true, "skip"),
         ("fork", false, true, "skip"),
         ("fork", true, false, "error"),
@@ -6011,7 +6426,7 @@ fn metadata_discovery_does_not_need_static_fork_entries() {
         value["promote"]["forks"] = json!({});
         value["midstream"] = json!({"owner":"cgwalters-forge","topic":"bot-midstream"});
         value["pr"] = json!({"fixPools":["claude"]});
-        let config = Config::parse(&value.to_string()).unwrap();
+        let mut config = Config::parse(&value.to_string()).unwrap();
         assert!(enabled(&config));
         let mut replay = scenario();
         let metadata = json!({"full_name":REPO,"fork":fork,
@@ -6019,11 +6434,20 @@ fn metadata_discovery_does_not_need_static_fork_entries() {
             "topics":if topic {json!(["bot-midstream"])} else {json!([])},
             "parent":{"full_name":"composefs/composefs-rs","default_branch":"trunk"}});
         *body(&mut replay, &format!("repos/{REPO}")) = metadata.clone();
+        let mut inventory = vec![metadata.clone()];
+        if expected == "selected after deferral" {
+            let name = "cgwalters-forge/another-fork";
+            let mut unread = metadata;
+            unread["full_name"] = json!(name);
+            inventory.push(unread);
+            config.deferred_midstreams.insert(name.into());
+            // No detail response for the deferred fork is recorded.
+        }
         replay.requests.push(json!({"request":{"get":format!("{API}orgs/cgwalters-forge/repos?type=public&per_page=100")},
-            "answer":{"status":200,"link":null,"body":[metadata]}}));
+            "answer":{"status":200,"link":null,"body":inventory}}));
         let result = targets(&replay, &config);
         match expected {
-            "selected" => {
+            "selected" | "selected after deferral" => {
                 let found = result.unwrap();
                 assert_eq!(found.len(), 1);
                 assert_eq!(found[REPO].base, "trunk");
@@ -6110,14 +6534,20 @@ fn identity_and_activity_fail_closed() {
             "ambiguous or out-of-order branch activity",
         ),
         (
-            "activity future",
-            |r| activity(r)[0]["timestamp"] = json!("2027-01-01T00:00:00Z"),
-            "ambiguous or out-of-order branch activity",
-        ),
-        (
             "activity chain",
             |r| activity(r)[0]["before"] = json!("f".repeat(40)),
             "incomplete branch activity",
+        ),
+        (
+            "activity order",
+            |r| {
+                let mut pushed = activity(r)[0].clone();
+                pushed["before"] = pushed["after"].clone();
+                pushed["activity_type"] = json!("push");
+                pushed["timestamp"] = json!("2026-10-22T00:00:00Z");
+                activity(r).as_array_mut().unwrap().insert(0, pushed);
+            },
+            "ambiguous or out-of-order branch activity",
         ),
     ];
     for (name, edit, reason) in cases {

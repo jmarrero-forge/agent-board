@@ -29,7 +29,16 @@ If the pass's request, GraphQL-point or time budget cannot finish the Status
 reads, it prints `status deferred: budget` without failing the pass or writing
 any Status changes from that partial read. Status is best-effort after scheduling,
 not reserved to run every pass; existing statuses remain until a later pass.
-Promotion handoff reads likewise defer with `promotion handoff deferred: budget`.
+
+If GitHub still cannot execute a membership query at the smallest page size,
+Status discards the snapshot without deriving or writing any changes. The pass
+prints `status deferred: GitHub membership retries exhausted` with the page
+size, whether a cursor was set, and GitHub's error. This does not fail the pass;
+the next pass reads the board again as usual. Other snapshot and write errors
+still fail the pass unless an existing budget or rate-limit deferral applies.
+A standalone snapshot still fails rather than returning a partial board.
+
+Promotion handoff reads likewise defer on budget with `promotion handoff deferred: budget`.
 Any partially read promotion conclusions stay unknown, rather than becoming
 evidence that no handoff exists; scheduling and Status keep those sources held
 until a later pass can verify them.
@@ -40,4 +49,9 @@ and identity failures never authorize a promotion. Multiple active fork PRs
 claiming one source attach no verified promotion and report each conflicting PR.
 Issues named by a refused candidate's timeline, source or surviving receipt stay
 unread for promotion: no replacement run starts and their Status is kept.
-Failed API requests and incomplete source timelines still refuse the board read.
+With `retryTransport`, handoff reads use the shared GitHub client's bounded
+retry. When a fork PR's handoff runs out of transport retries, the pass logs
+`promotion handoff deferred: OWNER/REPO#N: …`, keeps affected source issues
+unread for promotion for the rest of that pass, and continues with other items.
+Failure to read fork metadata or complete the source timelines still refuses
+the board read, as do other API errors on the handoff.

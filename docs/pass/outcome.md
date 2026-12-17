@@ -26,6 +26,13 @@ command exits non-zero either way. A pass with no failed operation writes
 nothing, as its request and time bounds can cut it short at many points
 without failing it, so `success` is not yet something the pass can claim.
 
+With [`stopOnAuthenticationLoss`](credentials.md#stop-after-authentication-loss),
+a record gains `"degraded": "credential-authentication-lost"` when GitHub
+rejects a credential. This is a single reason for the pass, not one per
+request or client. The field is otherwise absent. `result` and `starts`
+keep their meanings: a pass with a report is `partial` and includes its
+confirmed starts; a pass that failed during setup is `failure`.
+
 It writes nothing to the forge, so it takes no request, write or dispatch
 budget. Publishing the file is for the caller. FILE must not exist when the
 pass starts, or the pass refuses to run, so a file left by an earlier pass is
@@ -58,3 +65,12 @@ not counted in `omitted`. Starts sent with no answer are not listed. A pass
 refused before it begins, such as one without credentials or with a
 configuration it cannot parse, writes nothing; so do a replay, a recording
 and `--check-config`, which refuse the option.
+
+The `pass_outcome_writes_live_failure` CLI test runs the live apply path
+without contacting GitHub. It checks that a failed pass writes nothing by
+default and that `--passes-out` writes one record with the Actions run and
+attempt. A compatibility check wrapped the CLI's file in the
+`<!-- agent-board-passes v1 -->` marker and a `json` fence, then passed it to
+[`parsePasses` at review revision `9b24c37`](https://github.com/cgwalters-forge/review/blob/9b24c37e28095fb723d88c5c243f08ff9643ed7e/src/github/passes.ts).
+It returned one `failure`, zero unreadable records, and no `nothingReady`
+signal.

@@ -166,6 +166,23 @@ impl std::fmt::Display for AuthenticationRequired {
 
 impl std::error::Error for AuthenticationRequired {}
 
+/// GitHub rejected the credential at the HTTP layer, as opposed to denying
+/// access to a repository or a field in a successful GraphQL HTTP response.
+#[derive(Debug)]
+pub(crate) struct HttpAuthenticationRejected;
+
+impl std::fmt::Display for HttpAuthenticationRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub HTTP status 401")
+    }
+}
+
+impl std::error::Error for HttpAuthenticationRejected {}
+
+fn authentication_rejected() -> anyhow::Error {
+    anyhow::Error::from(AuthenticationRequired).context(HttpAuthenticationRejected)
+}
+
 /// A GET answered 404 or 410: what it names is not there, or was deleted.
 #[derive(Debug)]
 pub struct NotFound;
@@ -177,6 +194,32 @@ impl std::fmt::Display for NotFound {
 }
 
 impl std::error::Error for NotFound {}
+
+/// A connection loss or timeout that may clear on a later read. Keep the
+/// diagnostic redacted, as with other request transport errors.
+#[derive(Debug)]
+pub(crate) struct TransientTransport;
+
+impl std::fmt::Display for TransientTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub transport failed")
+    }
+}
+
+impl std::error::Error for TransientTransport {}
+
+/// An opted-in read ran out of transport retries. Only item-scoped reads
+/// may defer on this error; a lost write response is never marked this way.
+#[derive(Debug)]
+pub(crate) struct ReadTransportExhausted;
+
+impl std::fmt::Display for ReadTransportExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub read transport retries exhausted")
+    }
+}
+
+impl std::error::Error for ReadTransportExhausted {}
 
 /// GitHub refused a request under a rate limit, primary or secondary, and
 /// it was not waited out ([`Backoff`]); or a pass stopped by one did not
@@ -195,6 +238,35 @@ impl std::fmt::Display for GraphQlPointsExhausted {
 }
 
 impl std::error::Error for GraphQlPointsExhausted {}
+
+/// A GraphQL execution failure that may clear with a smaller membership page.
+#[derive(Debug)]
+pub(crate) struct GraphQlExecutionFailed(pub String);
+
+impl std::fmt::Display for GraphQlExecutionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GraphQlExecutionFailed {}
+
+/// Snapshot membership still failed to execute at the smallest page size.
+#[derive(Debug)]
+pub(crate) struct MembershipRetriesExhausted {
+    page_size: usize,
+    cursor_set: bool,
+}
+
+impl std::fmt::Display for MembershipRetriesExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GitHub membership retries exhausted (page size {}, cursor set: {})",
+            self.page_size, self.cursor_set
+        )
+    }
+}
 
 impl std::fmt::Display for RateLimited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -509,6 +581,8 @@ pub const SNAPSHOT_REQUEST_LIMIT: usize = 1_000;
 // points per page, measured on a 28-field board), and the rare item that
 // has more is read again by itself, below, with the full page sizes.
 const ITEM_PAGE: usize = 100;
+/// Bound the fallback when even a smaller page cannot execute.
+const MIN_SNAPSHOT_ITEM_PAGE: usize = 12;
 /// Values per item read inline: a value per field set, so more than a board's
 /// usual field count (GitHub's default fields included).
 const VALUE_PAGE: usize = 50;
@@ -547,13 +621,13 @@ fn content_fact_selection(field: &str, selection: &str, page: usize, after: &str
 }
 
 /// One page of the board's items with everything the snapshot reads of each.
-fn snapshot_items_query() -> String {
+fn snapshot_items_query(page: usize) -> String {
     let facts = CONTENT_FACTS
         .map(|(field, selection)| content_fact_selection(field, selection, FACT_PAGE, ""))
         .join(" ");
     let values = field_values_selection(VALUE_PAGE, NESTED_VALUE_PAGE, "");
     format!(
-        "query($id:ID!,$cursor:String){{node(id:$id){{... on ProjectV2{{items(first:{ITEM_PAGE},after:$cursor){{nodes{{id content{{__typename ... on Issue{{id number title state stateReason createdAt updatedAt closedAt repository{{nameWithOwner}} {facts}}} ... on PullRequest{{id number title state createdAt updatedAt closedAt mergedAt repository{{nameWithOwner}} author{{login}} {facts}}}}} {values}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+        "query($id:ID!,$cursor:String){{node(id:$id){{... on ProjectV2{{items(first:{page},after:$cursor){{nodes{{id content{{__typename ... on Issue{{id number title state stateReason createdAt updatedAt closedAt repository{{nameWithOwner}} {facts}}} ... on PullRequest{{id number title state createdAt updatedAt closedAt mergedAt repository{{nameWithOwner}} author{{login}} {facts}}}}} {values}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
     )
 }
 
@@ -652,6 +726,12 @@ impl Client {
         self
     }
 
+    /// Opt in to bounded retries after a connection loss on a read only.
+    pub fn retry_read_transport(mut self, enabled: bool) -> Self {
+        self.api.retry_read_transport = enabled;
+        self
+    }
+
     fn authorize<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         if self.token.is_empty() {
             return request;
@@ -667,6 +747,15 @@ impl Client {
             url.starts_with(API_ROOT),
             "refusing to send the token outside {API_ROOT}"
         );
+        let (bytes, _) = retrying(
+            self.backoff(true),
+            || self.download_once(url, limit).map(|bytes| (bytes, None)),
+            std::thread::sleep,
+        )?;
+        Ok(bytes)
+    }
+
+    fn download_once(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
         let path = url.trim_start_matches(API_ROOT);
         self.requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -683,6 +772,9 @@ impl Client {
             .map_err(transport_error)?;
         self.api.observe_headers(response.headers());
         let status = response.status().as_u16();
+        if status == 401 {
+            return Err(authentication_rejected().context(format!("GET {path}")));
+        }
         if (300..400).contains(&status) {
             let location = response
                 .headers()
@@ -710,6 +802,7 @@ impl Client {
             .with_config()
             .limit(limit)
             .read_to_vec()
+            .map_err(body_transport_error)
             .with_context(|| format!("GET {path}: body unreadable or over {limit} bytes"))
     }
 
@@ -822,6 +915,12 @@ pub(crate) struct Https {
 /// rustls with ring, as ureq's, and the platform's trust store, which
 /// honors locally installed CAs, including sandbox egress proxies.
 fn https_client() -> Result<reqwest::Client> {
+    https_builder()?
+        .build()
+        .context("build the GitHub HTTPS client")
+}
+
+fn https_builder() -> Result<reqwest::ClientBuilder> {
     use rustls_platform_verifier::BuilderVerifierExt;
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -830,12 +929,10 @@ fn https_client() -> Result<reqwest::Client> {
         .with_platform_verifier()
         .context("platform TLS verifier")?
         .with_no_client_auth();
-    reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .timeout(Duration::from_secs(REQUEST_SECONDS))
-        .user_agent("agent-board")
-        .build()
-        .context("build the GitHub HTTPS client")
+        .user_agent("agent-board"))
 }
 
 impl Http for Https {
@@ -844,7 +941,6 @@ impl Http for Https {
             .client
             .get_or_try_init(|| async { https_client() })
             .await?;
-        let failed = |_| anyhow::anyhow!("GitHub transport failed");
         let response = client
             .post(url)
             .bearer_auth(&self.token)
@@ -852,7 +948,7 @@ impl Http for Https {
             .body(body.to_vec())
             .send()
             .await
-            .map_err(failed)?;
+            .map_err(async_transport_error)?;
         self.reply(response).await
     }
 }
@@ -870,12 +966,17 @@ impl Https {
         // completion order when snapshot reads are concurrent.
         self.expiration.get_or_init(|| limits.expiration);
         let status = response.status().as_u16();
+        if status == 401 {
+            return Err(authentication_rejected());
+        }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| anyhow::anyhow!("GitHub transport failed"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            if (200..300).contains(&status) {
+                async_transport_error(error)
+            } else {
+                anyhow::anyhow!("GitHub transport failed")
+            }
+        })? {
             ensure!(
                 body.len() + chunk.len() <= RESPONSE_BYTES,
                 "GitHub response over {RESPONSE_BYTES} bytes"
@@ -903,6 +1004,7 @@ pub(crate) struct Api<H = Https> {
     in_flight: tokio::sync::Semaphore,
     /// No retry waits past it ([`Client::retry_within`]).
     deadline: Option<Instant>,
+    retry_read_transport: bool,
 }
 
 impl Api {
@@ -935,20 +1037,30 @@ impl<H: Http> Api<H> {
             http,
             in_flight: tokio::sync::Semaphore::new(MAX_IN_FLIGHT),
             deadline: None,
+            retry_read_transport: false,
         }
     }
 
     /// POST `body`, and again after each rate-limited refusal while the
     /// bounds allow. A request waiting out a limit holds no slot. The last
     /// reply comes back with why it was not retried, if it was refused.
-    async fn post(&self, url: &str, body: &[u8]) -> Result<(Reply, Option<String>)> {
-        let mut backoff = Backoff::new(self.deadline);
+    async fn post(&self, url: &str, body: &[u8], read: bool) -> Result<(Reply, Option<String>)> {
+        let mut backoff =
+            Backoff::new(self.deadline).with_transport(read && self.retry_read_transport);
         loop {
             let reply = {
                 let _slot = self.in_flight.acquire().await?;
                 self.requests
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.http.post(url, body).await?
+                self.http.post(url, body).await
+            };
+            let now = tokio::time::Instant::now().into_std();
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tokio::time::sleep(backoff.transport(error, now)?).await;
+                    continue;
+                }
             };
             self.expiration.get_or_init(|| reply.limits.expiration);
             let decoded = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
@@ -956,7 +1068,7 @@ impl<H: Http> Api<H> {
             else {
                 return Ok((reply, None));
             };
-            match backoff.next(wait, tokio::time::Instant::now().into_std()) {
+            match backoff.next(wait, now) {
                 Ok(wait) => tokio::time::sleep(wait).await,
                 Err(why) => return Ok((reply, Some(why))),
             }
@@ -967,7 +1079,9 @@ impl<H: Http> Api<H> {
 impl<H: Http> GraphQl for Api<H> {
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
         let request = serde_json::to_vec(&json!({"query":query,"variables":variables}))?;
-        let (reply, gave_up) = self.post(GRAPHQL_URL, &request).await?;
+        let (reply, gave_up) = self
+            .post(GRAPHQL_URL, &request, graphql_read(query))
+            .await?;
         let body: Value = match serde_json::from_slice(&reply.body) {
             Ok(body) => body,
             Err(_) if !(200..300).contains(&reply.status) => json!({}),
@@ -975,6 +1089,17 @@ impl<H: Http> GraphQl for Api<H> {
         };
         http_response_data(reply.status, body).map_err(|error| given_up(error, gave_up))
     }
+}
+
+fn graphql_read(document: &str) -> bool {
+    // The client sends no operationName, so GitHub accepts only a single
+    // operation. Retry only a positively identified query, not an unknown
+    // document or a mutation whose reply may have been lost.
+    let document = document.trim_start();
+    document.starts_with('{')
+        || document.strip_prefix("query").is_some_and(|suffix| {
+            suffix.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '('))
+        })
 }
 
 /// A refusal given up on keeps today's error, and says why, as a
@@ -996,6 +1121,7 @@ enum Wait {
     /// Not a refusal: a GET's server error (5xx), retried by
     /// [`SERVER_ERROR_WAIT`].
     Server,
+    Transport,
 }
 
 /// Whether a GraphQL error is a rate limit's: `RATE_LIMITED` for the
@@ -1079,25 +1205,50 @@ fn rate_limited(status: u16, limits: &Limits, body: &Value, now: SystemTime) -> 
 /// after a GET's server error, [`SERVER_ERROR_WAIT`] doubled); at most
 /// [`RATE_LIMIT_RETRIES`], [`RATE_LIMIT_WAIT`] together, and none past the
 /// deadline. Every transport path retries by it.
-struct Backoff {
+pub(crate) struct Backoff {
     retries: u32,
     waited: Duration,
     deadline: Option<Instant>,
+    retry_transport: bool,
 }
 
 impl Backoff {
-    fn new(deadline: Option<Instant>) -> Self {
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
         Self {
             retries: 0,
             waited: Duration::ZERO,
             deadline,
+            retry_transport: false,
         }
+    }
+
+    pub(crate) fn with_transport(mut self, enabled: bool) -> Self {
+        self.retry_transport = enabled;
+        self
+    }
+
+    pub(crate) fn transport(&mut self, error: anyhow::Error, now: Instant) -> Result<Duration> {
+        if !self.retry_transport
+            || !error.is::<TransientTransport>()
+            || error.is::<ReadTransportExhausted>()
+        {
+            return Err(error);
+        }
+        self.next(Wait::Transport, now)
+            .map_err(|_| error.context(ReadTransportExhausted))
     }
 
     /// How long to wait at `now` before retrying a refusal that asks for
     /// `wait`, or why it is not retried.
     fn next(&mut self, wait: Wait, now: Instant) -> std::result::Result<Duration, String> {
         let doubled = 1u32.checked_shl(self.retries).unwrap_or(u32::MAX);
+        // Share the retry counter with rate limits and 5xx. A mixed failure
+        // sequence cannot extend the transport retry budget.
+        let retry_limit = if wait == Wait::Transport {
+            2
+        } else {
+            RATE_LIMIT_RETRIES
+        };
         let (wait, asked, what) = match wait {
             Wait::Asked(wait) => (wait, "asked to wait", "rate limit"),
             Wait::Unsaid => (
@@ -1110,12 +1261,17 @@ impl Backoff {
                 "backing off",
                 "server error",
             ),
+            Wait::Transport => (
+                Duration::from_secs(u64::from(doubled)),
+                "backing off",
+                "transport",
+            ),
         };
         let total = self.waited.saturating_add(wait);
         let late = self
             .deadline
             .is_some_and(|deadline| now.checked_add(wait).is_none_or(|at| at > deadline));
-        if self.retries >= RATE_LIMIT_RETRIES || total > RATE_LIMIT_WAIT || late {
+        if self.retries >= retry_limit || total > RATE_LIMIT_WAIT || late {
             let past = if late { ", past the time bound" } else { "" };
             return Err(format!(
                 "GitHub {what}: gave up after {} retries and {}s of waiting, {asked} {}s more{past}",
@@ -1144,7 +1300,13 @@ fn retrying<T>(
     mut sleep: impl FnMut(Duration),
 ) -> Result<(T, Option<String>)> {
     loop {
-        let (answer, wait) = send()?;
+        let (answer, wait) = match send() {
+            Ok(answer) => answer,
+            Err(error) => {
+                sleep(backoff.transport(error, Instant::now())?);
+                continue;
+            }
+        };
         let Some(wait) = wait else {
             return Ok((answer, None));
         };
@@ -1185,18 +1347,100 @@ fn select_token_or_else(
     select_token(Some(token), None)
 }
 
+fn transient_transport(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        ureq::Error::Io(e) => transient_io(e),
+        _ => false,
+    }
+}
+
+fn transient_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+fn async_transport_error(error: reqwest::Error) -> anyhow::Error {
+    let mut cause = std::error::Error::source(&error);
+    while let Some(source) = cause {
+        if source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(transient_io)
+            || source.downcast_ref::<hyper::Error>().is_some_and(|error| {
+                error.is_incomplete_message() || error.is_closed() || error.is_body_write_aborted()
+            })
+        {
+            return TransientTransport.into();
+        }
+        cause = source.source();
+    }
+    if error.is_timeout() {
+        TransientTransport.into()
+    } else {
+        anyhow::anyhow!("GitHub transport failed")
+    }
+}
+
 fn transport_error(error: ureq::Error) -> anyhow::Error {
     match error {
-        ureq::Error::StatusCode(401) => AuthenticationRequired.into(),
+        ureq::Error::StatusCode(401) => authentication_rejected(),
         ureq::Error::StatusCode(403) => anyhow::anyhow!(
             "GitHub denied access: check Organization Projects read/write permission, repository Issues read/write permission, organization approval and rate limits"
         ),
         ureq::Error::StatusCode(code) => anyhow::anyhow!("GitHub HTTP status {code}"),
+        error if transient_transport(&error) => TransientTransport.into(),
         _ => anyhow::anyhow!("GitHub transport failed"),
     }
 }
 
+fn response_json(body: &mut ureq::Body) -> Result<Value> {
+    body.read_json().map_err(body_transport_error)
+}
+
+fn body_transport_error(error: ureq::Error) -> anyhow::Error {
+    // Streaming JSON can wrap the reader's I/O error. A syntactically
+    // incomplete JSON document from a complete body is not a disconnect.
+    let error = match error {
+        ureq::Error::Json(e) if e.is_io() => ureq::Error::from(std::io::Error::from(e)),
+        error => error,
+    };
+    if transient_transport(&error) {
+        TransientTransport.into()
+    } else {
+        error.into()
+    }
+}
+
 pub(crate) fn response_data(response: Value) -> Result<Value> {
+    decode_response_data(response, true)
+}
+
+fn execution_error(error: &Value) -> bool {
+    const MESSAGE: &str = "Something went wrong while executing your query";
+    error["type"] == "UNKNOWN"
+        || (error["type"].is_null()
+            && error["message"].as_str().is_some_and(|message| {
+                message == MESSAGE
+                    || message
+                        .strip_prefix(MESSAGE)
+                        .is_some_and(|suffix| suffix.starts_with('.') || suffix.starts_with(" on "))
+            }))
+}
+
+fn decode_response_data(response: Value, classify_execution: bool) -> Result<Value> {
+    // Classify the envelope, not the diagnostic's UNKNOWN fallback for untyped errors.
+    let execution_failed = classify_execution
+        && response["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty() && errors.iter().all(execution_error));
     let details = response["errors"]
         .as_array()
         .map(|errors| {
@@ -1231,6 +1475,12 @@ pub(crate) fn response_data(response: Value) -> Result<Value> {
         }
         return Err(RateLimited(why).into());
     }
+    if execution_failed {
+        return Err(GraphQlExecutionFailed(format!(
+            "GitHub GraphQL: {details}; response may be partial"
+        ))
+        .into());
+    }
     ensure!(
         response
             .get("errors")
@@ -1259,8 +1509,11 @@ impl Transport for Client {
                 .map_err(transport_error)?;
             self.api.observe_headers(response.headers());
             let status = response.status().as_u16();
+            if status == 401 {
+                return Err(authentication_rejected());
+            }
             let limits = Limits::of(response.headers());
-            let body: Value = match response.body_mut().read_json() {
+            let body = match response_json(response.body_mut()) {
                 Ok(body) => body,
                 Err(_) if !(200..300).contains(&status) => json!({}),
                 Err(error) => return Err(error).context("decode GitHub GraphQL response"),
@@ -1268,14 +1521,15 @@ impl Transport for Client {
             let wait = rate_limited(status, &limits, &body, SystemTime::now());
             Ok(((status, body), wait))
         };
-        let ((status, body), gave_up) = retrying(self.backoff(), send, std::thread::sleep)?;
+        let ((status, body), gave_up) =
+            retrying(self.backoff(graphql_read(query)), send, std::thread::sleep)?;
         http_response_data(status, body).map_err(|error| given_up(error, gave_up))
     }
 }
 
 impl Client {
-    fn backoff(&self) -> Backoff {
-        Backoff::new(self.api.deadline)
+    fn backoff(&self, read: bool) -> Backoff {
+        Backoff::new(self.api.deadline).with_transport(read && self.api.retry_read_transport)
     }
 }
 
@@ -1351,14 +1605,20 @@ impl crate::poll::Rest for Client {
             self.api.observe_headers(response.headers());
             let status = response.status().as_u16();
             if status == 401 {
-                return Err(anyhow::Error::from(AuthenticationRequired)
-                    .context(format!("{method} {path}: GitHub HTTP status 401")));
+                return Err(authentication_rejected().context(format!("{method} {path}")));
             }
             let limits = Limits::of(response.headers());
             // 204 (a dispatch without run details) has no body.
             let text = response
                 .body_mut()
                 .read_to_string()
+                .map_err(|error| {
+                    if method == "GET" && (200..300).contains(&status) {
+                        body_transport_error(error)
+                    } else {
+                        error.into()
+                    }
+                })
                 .with_context(|| format!("read {method} {path}"))?;
             let body = if text.trim().is_empty() {
                 Value::Null
@@ -1368,7 +1628,8 @@ impl crate::poll::Rest for Client {
             let wait = rate_limited(status, &limits, &body, SystemTime::now());
             Ok(((status, body), wait))
         };
-        let ((status, body), gave_up) = retrying(self.backoff(), send, std::thread::sleep)?;
+        let ((status, body), gave_up) =
+            retrying(self.backoff(method == "GET"), send, std::thread::sleep)?;
         if let Some(why) = gave_up {
             let message = body["message"].as_str().unwrap_or("message unavailable");
             return Err(
@@ -1415,10 +1676,15 @@ impl crate::poll::Rest for Client {
             let wait = wait
                 .flatten()
                 .or(server_error(status).then_some(Wait::Server));
-            Ok(((response, refusal), wait))
+            let body = if (200..300).contains(&status) {
+                response_json(response.body_mut()).with_context(|| format!("decode GET {path}"))?
+            } else {
+                Value::Null
+            };
+            Ok(((response, refusal, body), wait))
         };
-        let ((mut response, refusal), gave_up) =
-            retrying(self.backoff(), send, std::thread::sleep)?;
+        let ((response, refusal, body), gave_up) =
+            retrying(self.backoff(true), send, std::thread::sleep)?;
         let status = response.status().as_u16();
         if server_error(status) {
             let retried = gave_up.map_or(String::new(), |why| format!(" ({why})"));
@@ -1444,22 +1710,17 @@ impl crate::poll::Rest for Client {
         };
         let (etag, last_modified) = (header("etag"), header("last-modified"));
         let link = header("link");
-        let body = match status {
-            304 => Value::Null,
-            200..300 => response
-                .body_mut()
-                .read_json()
-                .with_context(|| format!("decode GET {path}"))?,
+        match status {
+            304 | 200..300 => {}
             401 => {
-                return Err(anyhow::Error::from(AuthenticationRequired)
-                    .context(format!("GET {path}: GitHub HTTP status 401")));
+                return Err(authentication_rejected().context(format!("GET {path}")));
             }
             404 | 410 => {
                 return Err(anyhow::Error::from(NotFound)
                     .context(format!("GET {path}: GitHub HTTP status {status}")));
             }
             _ => anyhow::bail!("GET {path}: GitHub HTTP status {status}"),
-        };
+        }
         Ok(crate::poll::RestResponse {
             status,
             etag,
@@ -1471,14 +1732,14 @@ impl crate::poll::Rest for Client {
 }
 
 fn http_response_data(status: u16, body: Value) -> Result<Value> {
+    if status == 401 {
+        return Err(authentication_rejected());
+    }
     if !(200..300).contains(&status) {
         let message = body["message"].as_str().unwrap_or("message unavailable");
         let diagnostic = format!("GitHub HTTP status {status}: {message}");
         if body["errors"].as_array().is_some_and(|e| !e.is_empty()) {
-            return response_data(body).with_context(|| diagnostic);
-        }
-        if status == 401 {
-            return Err(anyhow::Error::from(AuthenticationRequired).context(diagnostic));
+            return decode_response_data(body, false).with_context(|| diagnostic);
         }
         if status == 429 || (status == 403 && rate_limit_message(&body)) {
             return Err(RateLimited(diagnostic).into());
@@ -1550,15 +1811,26 @@ async fn continue_connection(
     t: &impl GraphQl,
     first: Option<&Value>,
     query: &str,
-    mut variables: Value,
+    variables: Value,
     pointer: &str,
+) -> Result<(Vec<Value>, bool)> {
+    collect_connection(first, variables, async |variables| {
+        read_page(t, query, variables, pointer).await
+    })
+    .await
+}
+
+async fn collect_connection(
+    first: Option<&Value>,
+    mut variables: Value,
+    mut read: impl AsyncFnMut(&Value) -> Result<Value>,
 ) -> Result<(Vec<Value>, bool)> {
     let mut nodes = Vec::new();
     let mut cursors = BTreeSet::new();
     let mut complete = true;
     let mut conn = match first {
         Some(first) => first.clone(),
-        None => read_page(t, query, &variables, pointer).await?,
+        None => read(&variables).await?,
     };
     loop {
         let page = conn["nodes"]
@@ -1583,7 +1855,7 @@ async fn continue_connection(
             }
             None => return Ok((nodes, false)),
         }
-        conn = read_page(t, query, &variables, pointer).await?;
+        conn = read(&variables).await?;
     }
 }
 
@@ -1598,6 +1870,34 @@ async fn read_page(
         .pointer_mut(pointer)
         .map(Value::take)
         .context("missing GitHub connection")
+}
+
+/// Retry only snapshot membership, whose inline connections can make a full
+/// page too expensive for GitHub to execute. The caller's transport charges
+/// each attempt; only a successful page can advance the collector's cursor.
+async fn snapshot_members(t: &impl GraphQl, id: &str) -> Result<(Vec<Value>, bool)> {
+    let mut size = ITEM_PAGE;
+    let mut query = snapshot_items_query(size);
+    collect_connection(None, json!({"id": id}), async |variables| {
+        loop {
+            match read_page(t, &query, variables, "/node/items").await {
+                Err(error)
+                    if error.is::<GraphQlExecutionFailed>() && !error.is::<RateLimited>() =>
+                {
+                    if size == MIN_SNAPSHOT_ITEM_PAGE {
+                        return Err(error.context(MembershipRetriesExhausted {
+                            page_size: size,
+                            cursor_set: !variables["cursor"].is_null(),
+                        }));
+                    }
+                    size = (size / 2).max(MIN_SNAPSHOT_ITEM_PAGE);
+                    query = snapshot_items_query(size);
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
 }
 
 /// The connection a field value holds, if it is one of [`NESTED_VALUES`].
@@ -2261,13 +2561,7 @@ impl<T: GraphQl> GitHub<T> {
         let id = text(&project, "id")?;
         let clock = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)?;
-        let (members, members_complete) = connection(
-            &transport,
-            &snapshot_items_query(),
-            json!({"id":id}),
-            "/node/items",
-        )
-        .await?;
+        let (members, members_complete) = snapshot_members(&transport, id).await?;
         complete &= members_complete;
         let mut items = Vec::new();
         for member in members {
@@ -2513,6 +2807,7 @@ mod tests {
             let error = recorder.get(&url, None).err().unwrap();
             assert_eq!(error.is::<NotFound>(), status != 401, "{error:#}");
             assert_eq!(error.is::<AuthenticationRequired>(), status == 401);
+            assert_eq!(error.is::<HttpAuthenticationRejected>(), status == 401);
             let fixture: Value = serde_json::from_str(&recorder.fixture(now).unwrap()).unwrap();
             if status == 401 {
                 assert_eq!(fixture["requests"], json!([]));
@@ -2646,6 +2941,7 @@ mod tests {
     #[derive(Default)]
     struct Scripted {
         replies: RefCell<VecDeque<Reply>>,
+        disconnects: std::cell::Cell<usize>,
         posts: std::cell::Cell<usize>,
         in_flight: std::cell::Cell<usize>,
         peak: std::cell::Cell<usize>,
@@ -2658,6 +2954,10 @@ mod tests {
             self.peak.set(self.peak.get().max(self.in_flight.get()));
             tokio::time::sleep(Duration::from_secs(1)).await;
             self.in_flight.set(self.in_flight.get() - 1);
+            if self.disconnects.get() > 0 {
+                self.disconnects.set(self.disconnects.get() - 1);
+                return Err(TransientTransport.into());
+            }
             Ok(self.replies.borrow_mut().pop_front().unwrap_or(Reply {
                 status: 200,
                 limits: Limits::default(),
@@ -3049,6 +3349,139 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn async_transport_retry_table() {
+        for (document, enabled, failures, deadline, sends, waited, exhausted) in [
+            ("query { viewer { login } }", false, 1, None, 1, 0, false),
+            (
+                "query Read { viewer { login } }",
+                true,
+                1,
+                None,
+                2,
+                1,
+                false,
+            ),
+            ("{ viewer { login } }", true, 2, None, 3, 3, false),
+            ("{ viewer { login } }", true, 3, None, 3, 3, true),
+            ("{ viewer { login } }", true, 1, Some(1), 1, 0, true),
+            (" mutation { doSomething }", true, 1, None, 1, 0, false),
+        ] {
+            let mut api = Api::with_http(Scripted::default());
+            api.http.disconnects.set(failures);
+            api.retry_read_transport = enabled;
+            let start = tokio::time::Instant::now();
+            api.deadline = deadline.map(|s| start.into_std() + Duration::from_secs(s));
+            let result = api.graphql(document, json!({})).await;
+            if sends > failures {
+                assert_eq!(result.unwrap(), json!({"ok":true}));
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.is::<TransientTransport>(), "{error:#}");
+                assert_eq!(error.is::<ReadTransportExhausted>(), exhausted, "{error:#}");
+            }
+            assert_eq!(api.http.posts.get(), sends);
+            assert_eq!(start.elapsed().as_secs(), waited + sends as u64);
+        }
+    }
+
+    #[test]
+    fn sync_transport_retry_table() {
+        for (enabled, failures, hard, sleeps, exhausted) in [
+            (false, 1, false, vec![], false),
+            (true, 1, false, vec![1], false),
+            (true, 3, false, vec![1, 2], true),
+            (true, 1, true, vec![], false),
+        ] {
+            let mut sends = 0;
+            let mut waited = Vec::new();
+            let result = retrying(
+                Backoff::new(None).with_transport(enabled),
+                || {
+                    sends += 1;
+                    if sends > failures {
+                        Ok(((), None))
+                    } else if hard {
+                        Err(AuthenticationRequired.into())
+                    } else {
+                        Err(TransientTransport.into())
+                    }
+                },
+                |wait| waited.push(wait.as_secs()),
+            );
+            assert_eq!(sends, 1 + sleeps.len());
+            assert_eq!(waited, sleeps);
+            assert_eq!(result.is_ok(), sends > failures);
+            assert_eq!(
+                result.is_err_and(|e| e.is::<ReadTransportExhausted>()),
+                exhausted
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn async_transport_retries_wire_disconnects_only_for_reads() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        const TRUNCATED: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{";
+        const MALFORMED: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{";
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        for (first, read, second) in [
+            (&b""[..], true, Some(OK)),
+            (TRUNCATED, true, Some(OK)),
+            (TRUNCATED, false, None),
+            (MALFORMED, true, None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let served = std::thread::spawn(move || {
+                for reply in std::iter::once(first).chain(second) {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = BufReader::new(&mut socket);
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    request.read_exact(&mut [0; 2]).unwrap();
+                    socket.write_all(reply).unwrap();
+                }
+            });
+            let mut api = Api::new(String::new());
+            api.http
+                .client
+                .set(https_builder().unwrap().no_proxy().build().unwrap())
+                .unwrap();
+            api.retry_read_transport = true;
+            let result = api.post(&url, b"{}", read).await;
+            if read {
+                let (reply, _) = result.unwrap();
+                assert_eq!(
+                    reply.body,
+                    if second.is_some() {
+                        &b"{}"[..]
+                    } else {
+                        &b"{"[..]
+                    }
+                );
+            } else {
+                assert!(result.err().unwrap().is::<TransientTransport>());
+            }
+            assert_eq!(
+                api.requests.load(std::sync::atomic::Ordering::Relaxed),
+                1 + usize::from(second.is_some())
+            );
+            served.join().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn in_flight_cap_table() {
         for requests in [1, MAX_IN_FLIGHT, MAX_IN_FLIGHT + 1, 3 * MAX_IN_FLIGHT] {
             let api = Api::with_http(Scripted::default());
@@ -3241,6 +3674,63 @@ mod tests {
     }
 
     #[test]
+    fn transient_transport_error_table() {
+        use std::io::{Error, ErrorKind};
+        for (error, transient) in [
+            (ureq::Error::HostNotFound, true),
+            (ureq::Error::Io(ErrorKind::ConnectionReset.into()), true),
+            (ureq::Error::Io(ErrorKind::TimedOut.into()), true),
+            (ureq::Error::Io(ErrorKind::InvalidData.into()), false),
+            (ureq::Error::Tls("verification failed"), false),
+            (ureq::Error::StatusCode(503), false),
+        ] {
+            let error = transport_error(error);
+            assert_eq!(error.is::<TransientTransport>(), transient, "{error:#}");
+        }
+        let reset = Error::new(ErrorKind::ConnectionReset, "internal transport details");
+        assert_eq!(
+            transport_error(ureq::Error::Io(reset)).to_string(),
+            "GitHub transport failed"
+        );
+    }
+
+    #[test]
+    fn truncated_http_body_is_transient_but_truncated_json_is_not() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for (length, transient) in [(10, true), (1, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut input = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while input.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+                )
+                .unwrap();
+            });
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into();
+            let mut response = agent.get(format!("http://{addr}")).call().unwrap();
+            let error = response_json(response.body_mut()).unwrap_err();
+            serve.join().unwrap();
+            assert_eq!(error.is::<TransientTransport>(), transient, "{error:#}");
+        }
+    }
+
+    #[test]
     fn authentication_table() {
         for (gh, github, expected) in [
             (Some("primary"), Some("fallback"), Some("primary")),
@@ -3272,12 +3762,9 @@ mod tests {
             );
         }
         for (status, authentication) in [(401, true), (403, false), (429, false), (500, false)] {
-            assert_eq!(
-                transport_error(ureq::Error::StatusCode(status))
-                    .context("request")
-                    .is::<AuthenticationRequired>(),
-                authentication
-            );
+            let error = transport_error(ureq::Error::StatusCode(status)).context("request");
+            assert_eq!(error.is::<AuthenticationRequired>(), authentication);
+            assert_eq!(error.is::<HttpAuthenticationRejected>(), authentication);
         }
         for (response, authentication) in [
             (
@@ -3296,6 +3783,7 @@ mod tests {
             let has_message = response["errors"][0]["message"].is_string();
             let error = response_data(response).unwrap_err();
             assert_eq!(error.is::<AuthenticationRequired>(), authentication);
+            assert!(!error.is::<HttpAuthenticationRejected>());
             assert_eq!(error.to_string().contains("not echoed"), has_message);
         }
     }
@@ -3310,11 +3798,16 @@ mod tests {
             let error =
                 http_response_data(status, json!({"message":"Access refused","other":"hidden"}))
                     .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("{status}: Access refused"))
-            );
+            if status == 401 {
+                assert_eq!(error.to_string(), "GitHub HTTP status 401");
+                assert!(error.is::<HttpAuthenticationRejected>());
+            } else {
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("{status}: Access refused"))
+                );
+            }
             assert!(!error.to_string().contains("hidden"));
             assert_eq!(error.is::<AuthenticationRequired>(), status == 401);
         }
@@ -3427,6 +3920,144 @@ mod tests {
             let error = read.unwrap_err();
             assert!(error.to_string().contains("request budget exhausted"));
             assert_eq!(github.transport.variables.borrow().len(), budget);
+        }
+    }
+
+    const TIMESTAMPED_EXECUTION_ERROR: &str = "Something went wrong while executing your query on 2026-12-10T05:16:21Z. Please include `ABCD:1234` when reporting this issue.";
+
+    #[test]
+    fn untyped_execution_error_messages() {
+        for (message, expected) in [
+            (TIMESTAMPED_EXECUTION_ERROR, true),
+            ("Something went wrong while executing your query", true),
+            (
+                "Something went wrong while executing your query. Please try again.",
+                true,
+            ),
+            (
+                "Something went wrong while executing your query on-call",
+                false,
+            ),
+            ("Cannot query field", false),
+        ] {
+            assert_eq!(
+                execution_error(&json!({"message": message})),
+                expected,
+                "{message}"
+            );
+        }
+    }
+
+    struct MembershipPages(RefCell<VecDeque<(usize, Value, Value)>>);
+
+    impl GraphQl for MembershipPages {
+        async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+            let (size, cursor, response) =
+                self.0.borrow_mut().pop_front().expect("unexpected page");
+            assert!(query.contains(&format!("items(first:{size},after:$cursor)")));
+            assert_eq!(variables["cursor"], cursor);
+            response_data(response)
+        }
+    }
+
+    fn membership_page(number: u64, next: Option<&str>) -> Value {
+        json!({"data":{"node":{"items":{"nodes":[{"number": number}],
+            "pageInfo":{"hasNextPage":next.is_some(),"endCursor":next}}}}})
+    }
+
+    #[tokio::test]
+    async fn snapshot_membership_recovers_at_the_same_cursor() {
+        for (fail_first, error) in [
+            (true, json!({"type":"UNKNOWN"})),
+            (false, json!({"message":TIMESTAMPED_EXECUTION_ERROR})),
+        ] {
+            let cursor = if fail_first {
+                Value::Null
+            } else {
+                json!("first")
+            };
+            let mut pages = VecDeque::new();
+            if !fail_first {
+                pages.push_back((100, Value::Null, membership_page(1, Some("first"))));
+            }
+            // The attempted response is partial: neither its nodes nor its cursor count.
+            let mut partial = membership_page(99, Some("discard"));
+            partial["errors"] = json!([error]);
+            pages.push_back((100, cursor.clone(), partial));
+            pages.push_back((50, cursor, membership_page(2, Some("next"))));
+            pages.push_back((50, json!("next"), membership_page(3, None)));
+            let mock = MembershipPages(RefCell::new(pages));
+            let (nodes, complete) = snapshot_members(&mock, "P").await.unwrap();
+            let expected = if fail_first {
+                vec![2, 3]
+            } else {
+                vec![1, 2, 3]
+            };
+            assert_eq!(
+                nodes
+                    .iter()
+                    .map(|node| node["number"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(complete);
+            assert!(mock.0.borrow().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_membership_exhaustion_spends_each_attempt() {
+        for cursor in [None, Some("first")] {
+            let prior = usize::from(cursor.is_some());
+            for limit in 1..=4 {
+                let mut pages = VecDeque::new();
+                if cursor.is_some() {
+                    pages.push_back((100, Value::Null, membership_page(1, cursor)));
+                }
+                let mut partial = membership_page(99, Some("discard"));
+                partial["errors"] = json!([{"message": TIMESTAMPED_EXECUTION_ERROR}]);
+                pages.extend([100, 50, 25, 12].map(|size| (size, json!(cursor), partial.clone())));
+                let mock = MembershipPages(RefCell::new(pages));
+                let error = snapshot_members(&ReadBudget::new(&mock, prior + limit), "P")
+                    .await
+                    .unwrap_err();
+                assert_eq!(mock.0.borrow().len(), 4 - limit);
+                if limit == 4 {
+                    let exhausted = error.downcast_ref::<MembershipRetriesExhausted>().unwrap();
+                    assert_eq!(exhausted.page_size, 12);
+                    assert_eq!(exhausted.cursor_set, cursor.is_some());
+                    assert!(error.is::<GraphQlExecutionFailed>());
+                    assert!(format!("{error:#}").contains("response may be partial"));
+                } else {
+                    assert!(!error.is::<MembershipRetriesExhausted>());
+                    assert!(error.to_string().contains("request budget exhausted"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_membership_does_not_retry_other_errors() {
+        for errors in [
+            json!([{"message":"Cannot query field"}]),
+            json!([{"type":"FORBIDDEN", "message":"Something went wrong while executing your query."}]),
+            json!([{"type":"UNKNOWN"}, {"type":"NOT_FOUND"}]),
+            json!([{"type":"UNKNOWN", "extensions":{"code":"UNAUTHENTICATED"}}]),
+            json!([{"type":"UNKNOWN", "code":"graphql_rate_limit"}]),
+            json!([{"type":"RATE_LIMITED"}]),
+        ] {
+            let mock = MembershipPages(RefCell::new(
+                [(100, Value::Null, json!({"errors":errors}))].into(),
+            ));
+            let error = snapshot_members(&mock, "P").await.unwrap_err();
+            assert!(!error.is::<MembershipRetriesExhausted>());
+            assert!(!error.is::<GraphQlExecutionFailed>());
+            assert!(mock.0.borrow().is_empty());
+            assert_eq!(
+                error.is::<AuthenticationRequired>(),
+                errors[0]["extensions"]["code"] == "UNAUTHENTICATED"
+            );
+            assert_eq!(error.is::<RateLimited>(), rate_limit_error(&errors[0]));
         }
     }
 

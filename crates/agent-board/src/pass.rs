@@ -32,7 +32,7 @@ pub struct Pass {
     /// Decide only this open GitHub PR through stage 2, skipping all other scheduling and publication. Preview by default; --apply retains pacing, holds, overlap, leases, WIP, bounds and caps. The repository must be followed by the trusted config. Example: agent-board pass --pull 'OWNER/REPO#123'; apply locally with --apply --max-dispatch 1 --max-writes 3.
     #[arg(long, value_name = "OWNER/REPO#N", conflicts_with = "check_config")]
     pub pull: Option<board_forge::poll::PullSelector>,
-    /// The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase or continuation round and is left to the operator. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. The policy step stays the boundary.
+    /// The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase or continuation round and is left to the operator. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. With `pr.ownerBranches`, that file's `own-branch-repos` accepts the listed head repositories' own branches without their default branch's acceptance file. The policy step stays the boundary.
     #[arg(long, value_name = "FILE")]
     pub fix_bounds: Vec<PathBuf>,
     /// Take the steps: follow up pull requests, publish the usage snapshot, apply epic plans, start the chosen runs, write board Status and, with holds, publish the hold snapshot as GH_TOKEN's bot, starting runs with DISPATCH_TOKEN if set. Without it the pass previews and writes nothing. In a GitHub Actions run (GITHUB_REPOSITORY, GITHUB_RUN_ID), work starts only while no other run of its workflow is in progress. Outside one, it needs both dispatch and write caps (config or flags), and is not serialized against the scheduled workflow.
@@ -73,6 +73,25 @@ pub struct Pass {
 /// What `pass --check-config` prints for a configuration the pass accepts.
 const CONFIG_OK: &str = "pass: configuration ok";
 
+/// What a pass adds on stderr, beside the unchanged error, when its
+/// configuration names a field this binary does not know: a binary older
+/// than the caller's pinned revision is the usual cause. It names no
+/// revision, which only the caller's reviewed pin can say.
+const SKEW_HINT: &str = "hint: an unknown field may mean this agent-board is older than the revision the caller pins; run the caller's pinned build (docs/setup.md#run-a-callers-pinned-revision-locally)";
+
+/// The configuration, with [`SKEW_HINT`] on stderr if it names an unknown field.
+fn parse_config(path: &PathBuf) -> Result<Config> {
+    let parsed = Config::parse_sources(&read(path)?);
+    if let Err(error) = &parsed
+        && error
+            .chain()
+            .any(|cause| cause.to_string().contains("unknown field `"))
+    {
+        eprintln!("{SKEW_HINT}");
+    }
+    parsed.with_context(|| format!("{}", path.display()))
+}
+
 fn cache_bytes(text: &str) -> Result<usize> {
     let bytes = text.parse()?;
     ensure!(bytes > 0, "cache bytes must be positive");
@@ -102,6 +121,32 @@ fn check_cache_path(
 /// companions, which would make the store look damaged and be rebuilt.
 /// With `fold_case`, also refuse paths that differ only in ASCII case.
 fn check_output_path(
+    option: &str,
+    output: &Path,
+    config_path: &Path,
+    config: &Config,
+    bounds: &[PathBuf],
+    others: &[&Path],
+    fold_case: bool,
+) -> Result<()> {
+    check_output_aliases(
+        option,
+        output,
+        config_path,
+        config,
+        bounds,
+        others,
+        fold_case,
+    )?;
+    // Before a file exists, identity cannot rule out an alias with a journal.
+    ensure!(
+        config.store.is_none() || !board_forge::store::has_companion_suffix(output),
+        "{option} must not use a SQLite companion suffix when store is configured"
+    );
+    Ok(())
+}
+
+fn check_output_aliases(
     option: &str,
     output: &Path,
     config_path: &Path,
@@ -180,12 +225,33 @@ fn check_output_path(
             path.display()
         );
     }
-    // Before either spelling exists, file identity cannot reveal an alias
-    // through case folding or another mount of the store's directory.
-    ensure!(
-        store.is_none() || !board_forge::store::has_companion_suffix(&output),
-        "{option} must not use a SQLite companion suffix when store is configured"
-    );
+    Ok(())
+}
+
+/// The sidecar is optional. Existing pass inputs and outputs keep their paths,
+/// including when the sidecar or one of its SQLite companions would alias them.
+fn check_steps_path(
+    store: &Path,
+    config_path: &Path,
+    config: &Config,
+    bounds: &[PathBuf],
+    others: &[&Path],
+) -> Result<()> {
+    let steps = board_forge::store::steps_path(store);
+    for output in board_forge::store::companion_paths(&steps)
+        .iter()
+        .chain([&steps])
+    {
+        check_output_aliases(
+            "steps database",
+            output,
+            config_path,
+            config,
+            bounds,
+            others,
+            true,
+        )?;
+    }
     Ok(())
 }
 
@@ -429,8 +495,7 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
     }
     let default_path = PathBuf::from(".github/pass.json");
     let path = args.config.as_ref().unwrap_or(&default_path);
-    let mut config =
-        Config::parse_sources(&read(path)?).with_context(|| format!("{}", path.display()))?;
+    let mut config = parse_config(path)?;
     ensure!(
         args.pull.is_none() || config.forgejo_board().is_none(),
         "unsupported_capability: --pull: GitHub-only"
@@ -586,6 +651,23 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
     let own = args.apply.then(|| apply_mode(limits)).transpose()?;
+    // Refuse before forge writes if the configured state cannot be saved
+    // afterward because its directory is missing or is not a directory.
+    if let (Some(None), Some(state)) = (&own, &config.state) {
+        let parent = Path::new(state)
+            .parent()
+            .with_context(|| format!("state file {state} has no parent directory"))?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        ensure!(
+            parent.is_dir(),
+            "state file parent {} must be an existing directory; create it or change the configured state path",
+            parent.display()
+        );
+    }
     writeln!(
         out,
         "pass: {}",
@@ -618,7 +700,9 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
             // No wait under a rate limit outlasts the pass's time bound,
             // which starts with it.
             let deadline = Instant::now() + Duration::from_secs(pass::PASS_SECONDS_LIMIT);
-            let client = pass_client()?.retry_within(deadline);
+            let client = pass_client()?
+                .retry_within(deadline)
+                .retry_read_transport(config.retry_transport);
             match (seed, record) {
                 (Some((seed, _)), Some(path)) => {
                     let seeded = Seeded {
@@ -656,8 +740,11 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                         Some(Some(own)) => Mode::Actions(own),
                         Some(None) => Mode::Local,
                     };
-                    let dispatcher = Client::from_var("DISPATCH_TOKEN")
-                        .map(|dispatcher| dispatcher.retry_within(deadline));
+                    let dispatcher = Client::from_var("DISPATCH_TOKEN").map(|dispatcher| {
+                        dispatcher
+                            .retry_within(deadline)
+                            .retry_read_transport(config.retry_transport)
+                    });
                     let dispatcher = dispatcher.as_ref().unwrap_or(&client);
                     let ran = runtime.block_on(pass::run_with_response_cache(
                         &client,
@@ -673,7 +760,7 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                             mode,
                             run_attempt(),
                             (now, time::OffsetDateTime::now_utc()),
-                            ran.as_ref().ok(),
+                            ran.as_ref(),
                         )?;
                         Some((out, document))
                     });
@@ -715,6 +802,30 @@ pub fn run(args: &Pass, runtime: &Runtime, out: &mut impl Write) -> Result<()> {
                                     "warning: could not save pass response cache {}: {error:#}",
                                     cache_path.display()
                                 );
+                            }
+                        }
+                        if args.apply
+                            && stored
+                            && let Some(store) = &config.store
+                            && let Some(steps) = &report.records.borrow().steps
+                        {
+                            let others: Vec<_> =
+                                [args.cache.as_deref(), args.passes_out.as_deref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                            match check_steps_path(
+                                Path::new(store),
+                                path,
+                                &config,
+                                &bounds,
+                                &others,
+                            ) {
+                                Ok(()) => save_steps(store, steps, now),
+                                Err(error) => eprintln!(
+                                    "warning: stage 2 steps not recorded: {}",
+                                    board_forge::why::clean(&format!("{error:#}"))
+                                ),
                             }
                         }
                         Ok(report)
@@ -835,8 +946,8 @@ fn load_changes(path: &str) -> Option<board_forge::changes::diff::State> {
     }
 }
 
-/// Record the pass's dispatch records, triage verdicts, plans, holds and
-/// changes watermarks in the store.
+/// Record the pass's dispatch records, triage verdicts, plans, holds,
+/// and changes watermarks in the store.
 /// No decision reads it yet, so a store that cannot be saved only warns:
 /// the pass's own writes are done, and the next pass rebuilds it.
 /// Whether the store was saved.
@@ -861,6 +972,31 @@ fn save_store(path: &str, report: &Report, now: time::OffsetDateTime) -> bool {
             eprintln!("warning: store {path} not saved: {error:#}");
             false
         }
+    }
+}
+
+/// Record stage 2's steps beside the store; display only, so a failure
+/// only warns.
+fn save_steps(path: &str, steps: &board_forge::store::Steps, now: time::OffsetDateTime) {
+    let store = std::path::Path::new(path);
+    let file = board_forge::store::steps_path(store);
+    let file = file.display();
+    // SQLite's diagnostics can quote the cached database's own text.
+    use board_forge::why::clean;
+    match board_forge::store::record_steps(store, steps, now) {
+        Ok(saved) => {
+            if let Some(why) = &saved.rebuilt {
+                eprintln!("store: rebuilt {file} ({})", clean(why));
+            }
+            if saved.full {
+                eprintln!("warning: {file} is at its size bound; stage 2's steps not recorded");
+            }
+            eprintln!("store: {} step(s)", saved.steps);
+        }
+        Err(error) => eprintln!(
+            "warning: {file} not saved: {}",
+            clean(&format!("{error:#}"))
+        ),
     }
 }
 
@@ -1093,6 +1229,7 @@ mod next_tests {
             )
         };
         passes_out("passes.json").unwrap();
+        passes_out("other.db-steps").unwrap();
         for path in ["pass.db-journal", "pass.db-wal", "pass.db-shm"] {
             let error = check_cache_path(Path::new(path), config_path, &config, &[]).unwrap_err();
             assert_eq!(
@@ -1262,5 +1399,29 @@ mod next_tests {
         ] {
             assert!(decode(&extra).is_err(), "{extra:?}");
         }
+    }
+
+    #[test]
+    fn optional_step_recording_yields_to_pass_outputs() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-board-step-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.json");
+        let store = dir.join("pass.db");
+        let cache = board_forge::store::steps_path(&store);
+        let mut config =
+            Config::parse_sources(include_str!("../../../fixtures/pass/config.json")).unwrap();
+        config.state = Some(dir.join("state.json").to_str().unwrap().into());
+        config.store = Some(store.to_str().unwrap().into());
+        check_steps_path(&store, &config_path, &config, &[], &[]).unwrap();
+        check_cache_path(&cache, &config_path, &config, &[]).unwrap();
+        for path in [
+            cache,
+            dir.join("PASS.DB-STEPS"),
+            dir.join("pass.db-steps-journal"),
+        ] {
+            assert!(check_steps_path(&store, &config_path, &config, &[], &[&path]).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

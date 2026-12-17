@@ -194,8 +194,15 @@ A pass captures one clock and performs these stages in order:
     the pass's request/time budget and reserve. Unfinished known candidates print
     `promote: N candidate(s) not
     evaluated (budget)`. If even discovery cannot finish, its incomplete fork
-    is named instead of claiming a candidate count. Read failures print
-    `promote error:` and count as pass failures. The summary adds
+     is named instead of claiming a candidate count. Read failures print
+     `promote error:` and count as pass failures. With `promote.retryTransport`,
+     a candidate read that loses its connection or times out is retried after
+     1 and 2 seconds, only while the pass's existing bounds allow. If it still
+     fails with a transient transport error, `promote skipped` names the PR,
+     the view is marked incomplete, and evaluation continues without counting
+      a pass failure. The pass-wide `retryTransport` setting does the retries in
+      the client and also defers exhausted candidate reads, without stacking retry
+      loops. Non-transient errors are unchanged. The summary adds
     `, promote held N (publication prep P, refused R), oldest OWNER/REPO#N
     approved 3d04h ago` for holds whose draft approval the view verified.
     Prep covers rebase, DCO rewrite or unverified staging after the preview's
@@ -310,9 +317,12 @@ considered, starts included, for R requests`), to tell them from the stage's own
 reads: the board, run listings and leases (agent-board#789). After scheduling,
 each pool with positive paced headroom gets one `schedule: POOL under pace;`
 outcome. It lists the items started (or proposed in preview), or says why
-none started on that pool. If the scan stops early, the outcome reports how
-many candidates remain unread and names the first deferred item; unread
-candidates are not counted as holds. Whenever no candidate started,
+none started on that pool. If the scan stops early, the outcome reports why,
+how many candidates were deferred and the first deferred item. Deferrals
+during discovery are reported separately from the ranked walk's stop. Candidates
+with incomplete decisions (for example, a promotion handoff that needs the
+supervisor) are counted separately: they do not mean the walk stopped early.
+Whenever no candidate started,
 stage 4 also says which candidate came first in its order and what became of
 it, and the first found ready, which only `--max-dispatch` leaves unstarted
 (`schedule: no candidate started; first candidate OWNER/REPO#N: held: …; first

@@ -1,12 +1,13 @@
 //! Shared promotion configuration and read-only pass visibility.
 use super::*;
+use crate::github::{Backoff, ReadTransportExhausted};
 
 const MAX_BOT_AUTHOR_EMAILS: usize = 16;
 
 /// `promote` in the configuration ([`Config::promote`]): which of our forks
 /// send command-authorized pull requests to which upstream, and as whom. Configuration,
 /// never a pull request's body, which anyone can edit, says where one goes.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Promote {
     /// Permit standalone publication with --apply. Off by default so existing
@@ -21,6 +22,11 @@ pub struct Promote {
     #[serde(default)]
     pub on_approval: bool,
 
+    /// Retry transient transport errors while the pass evaluates a candidate.
+    /// If still unreadable, defer that candidate without failing the pass.
+    #[serde(default)]
+    pub retry_transport: bool,
+
     /// Once a fork pull request's publication is verified and its upstream
     /// pull request open, stage 2 records the hand-over in the fork pull
     /// request's receipt, says so on its source issue, and leaves upstream
@@ -29,6 +35,14 @@ pub struct Promote {
     /// gate. The fork pull request stays open. Off by default; needs `publish`.
     #[serde(default)]
     pub follow_upstream: bool,
+
+    /// When the fork base moved after the approved head was pushed, keep the
+    /// approved cut and carry the approval only if those commits, rebased onto
+    /// the upstream base they go out on, keep their verbatim patch-ids
+    /// (agent-board#1345);
+    /// a conflict or a changed patch still asks for a new head. Off by default.
+    #[serde(default)]
+    pub carry_rebased_approval: bool,
 
     /// Exact former Git author emails for replay and sign-off of commits with
     /// no mapped author and an expected bot committer. Empty leaves this exception off.
@@ -47,6 +61,23 @@ pub struct Promote {
     pub policy_repository: Option<String>,
     /// The directory of the records in it; None: its top level.
     pub policy_path: Option<String>,
+}
+
+// Preserve the original holds/v1 hash input. Retry behavior changes neither
+// the scope nor the meaning of a hold.
+impl std::fmt::Debug for Promote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Promote")
+            .field("publish", &self.publish)
+            .field("on_approval", &self.on_approval)
+            .field("follow_upstream", &self.follow_upstream)
+            .field("bot_author_emails", &self.bot_author_emails)
+            .field("forks", &self.forks)
+            .field("signoff", &self.signoff)
+            .field("policy_repository", &self.policy_repository)
+            .field("policy_path", &self.policy_path)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -142,20 +173,55 @@ impl Promote {
 /// still uses its Budget; the reserve prevents diagnostics starving later work.
 struct Reads<'a, 'b, C> {
     client: &'a Budget<'b, C>,
+    retry_transport: bool,
     exhausted: Cell<bool>,
-    failed: RefCell<Option<String>>,
+    failed: RefCell<Option<ReadError>>,
+}
+
+struct ReadError {
+    transient: bool,
+    detail: String,
 }
 
 impl<C> Reads<'_, '_, C> {
-    fn admit(&self) -> Result<()> {
+    fn can_read_at(&self, at: Instant) -> bool {
         let b = self.client.bounds;
-        if b.left.get() <= WRITE_RESERVE + b.reserve.get().max(b.kept.get())
-            || Instant::now() > b.admit_by
-        {
-            self.exhausted.set(true);
-            bail!("promotion read budget spent");
+        b.left.get() > WRITE_RESERVE + b.reserve.get().max(b.kept.get()) && at <= b.admit_by
+    }
+
+    fn read<T>(&self, mut request: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut backoff =
+            Backoff::new(Some(self.client.bounds.admit_by)).with_transport(self.retry_transport);
+        loop {
+            if !self.can_read_at(Instant::now()) {
+                self.exhausted.set(true);
+                bail!("promotion read budget spent");
+            }
+            match request() {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if self.retry_transport
+                        && !self.can_read_at(Instant::now())
+                        && error.is::<crate::github::TransientTransport>()
+                        && !error.is::<ReadTransportExhausted>()
+                    {
+                        return self.observe(Err(error.context(ReadTransportExhausted)));
+                    }
+                    match backoff.transport(error, Instant::now()) {
+                        Ok(wait) => std::thread::sleep(wait),
+                        Err(error) => return self.observe(Err(error)),
+                    }
+                }
+            }
         }
-        Ok(())
+    }
+
+    fn failed(&self, error: ReadError) {
+        let mut failed = self.failed.borrow_mut();
+        // A later transient failure must not hide an earlier hard failure.
+        if !error.transient || failed.as_ref().is_none_or(|e| e.transient) {
+            *failed = Some(error);
+        }
     }
 
     fn observe<T>(&self, result: Result<T>) -> Result<T> {
@@ -165,7 +231,10 @@ impl<C> Reads<'_, '_, C> {
             if budget_spent(e) {
                 self.exhausted.set(true);
             } else {
-                *self.failed.borrow_mut() = Some(format!("{e:#}"));
+                self.failed(ReadError {
+                    transient: e.is::<ReadTransportExhausted>(),
+                    detail: format!("{e:#}"),
+                });
             }
         }
         result
@@ -174,12 +243,14 @@ impl<C> Reads<'_, '_, C> {
 
 impl<C: Rest> Rest for Reads<'_, '_, C> {
     fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
-        self.admit()?;
-        let response = self.observe(self.client.get(url, validator))?;
+        let response = self.read(|| self.client.get(url, validator))?;
         // 404 can mean a missing policy record or optional directory. Those
         // are gate facts, not transport failures.
         if response.status != 200 && response.status != 404 {
-            *self.failed.borrow_mut() = Some(format!("GET {url}: HTTP {}", response.status));
+            self.failed(ReadError {
+                transient: false,
+                detail: format!("GET {url}: HTTP {}", response.status),
+            });
         }
         Ok(response)
     }
@@ -192,8 +263,7 @@ impl<C: Rest> Rest for Reads<'_, '_, C> {
 impl<C: Rest + Transport> Transport for Reads<'_, '_, C> {
     fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
         ensure!(!is_mutation(query), "promotion pass view is read-only");
-        self.admit()?;
-        self.observe(self.client.graphql(query, variables))
+        self.read(|| self.client.graphql(query, variables.clone()))
     }
 }
 
@@ -310,10 +380,14 @@ pub(super) fn view<C: Rest + Transport>(
     if !crate::promote::enabled(config) {
         return (vec!["promote: off".into()], 0, None);
     }
-    let mut holds = Holds::default();
+    let mut holds = Holds {
+        incomplete: !config.deferred_midstreams.is_empty(),
+        ..Holds::default()
+    };
     let unknown = || Holds::unevaluated(config);
-    let reads = Reads {
+    let mut reads = Reads {
         client,
+        retry_transport: false,
         exhausted: Cell::new(false),
         failed: RefCell::new(None),
     };
@@ -349,6 +423,7 @@ pub(super) fn view<C: Rest + Transport>(
             }
         }
     }
+    reads.retry_transport = config.promote.as_ref().is_some_and(|p| p.retry_transport);
     let mut evaluator = crate::promote::awaiting::Awaiting::new(config);
     for (i, (repo, number)) in candidates.iter().enumerate() {
         let (result, facts) = evaluator.observe(&reads, repo, *number, now);
@@ -374,12 +449,21 @@ pub(super) fn view<C: Rest + Transport>(
                 .as_ref()
                 .err()
                 .filter(|e| e.is::<crate::promote::ReadFailure>())
-                .map(|e| format!("{e:#}"))
+                .map(|e| ReadError {
+                    transient: false,
+                    detail: format!("{e:#}"),
+                })
         });
-        if let Some(error) = failed {
-            failures += 1;
+        if let Some(ReadError { transient, detail }) = failed {
             holds.incomplete = true;
-            lines.push(format!("promote error: {repo}#{number}: {error}"));
+            if transient {
+                lines.push(format!(
+                    "promote skipped {repo}#{number}: {detail}; try next pass"
+                ));
+            } else {
+                failures += 1;
+                lines.push(format!("promote error: {repo}#{number}: {detail}"));
+            }
         } else {
             holds.note((repo, *number), &facts, now);
             let reason = result.unwrap_or_else(|e| format!("{e:#}"));

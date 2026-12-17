@@ -44,6 +44,56 @@ Since the workspace started at 0.1.0 it has gained:
   `Generated-by: https://github.com/cgwalters/#llms`) and signs every comment
   and issue it writes with it, its pull request poll's included, where it
   signed with the default whatever the file said.
+- With `pr.rebaseBehind: N`, a clean bot pull request waiting on the operator
+  (a midstream draft to promote, or an approve or withheld wait in our own
+  space) more than N commits behind its base is rebased onto it first where
+  GitHub says it rebases, at most one a repository each pass, logging
+  `update: C commits behind BASE, …` (agent-board#1419).
+
+- After a step PR has been open and unchanged for an hour, the release train
+  logs a wait if GitHub confirms neither its current head nor its test merge
+  commit has check runs or commit statuses. It does not halt the train, and
+  pending or failed checks do not trigger the diagnostic (agent-board#1371).
+
+- With `pr.stopLapses` and `assignHolds`, a pass stop whose review request
+  still holds a pull request after its head moved lapses: the pass removes its
+  own request, unless someone else renewed it or the operator commented or
+  reviewed since, and follows
+  the pull request again with fresh rounds, logging `stop lapse: …`
+  (agent-board#1329).
+
+- With `pr.landableFirst` and `openPrCap`, only an older bot pull request
+  that is approved or at most one fix round in holds overlapping younger
+  work: the wait names it, why, and the older ones it passed over. Registry
+  files (CHANGELOG, features list, configuration table) are no overlap
+  (agent-board#1351).
+
+- With `pr.stopRepeatedEmpty`, the poll stops a pull request, as at the fix
+  limit, when its second fix round on the same head pushes nothing, instead
+  of spending the rest of `fixRounds` there. The marker records the earlier
+  run as `empty_before` (agent-board#1169).
+
+- With `pr.runReports`, a head that the poll's own fix round left unchanged,
+  whose run succeeded with a checked reason for pushing nothing, stops with that reason
+  quoted instead of taking the next counted fix round, and a stop quoting its
+  run's reason is not started again on that head when its label comes off
+  (agent-board#1301).
+
+- With `pr.baseFailures`, a pull request whose failed checks all fail as the
+  same checks at the tip of its base branch waits, logging `pre-existing failure
+  on base: CHECK (BASE RUN)`, instead of taking a fix round or a stop
+  (agent-board#1312).
+
+- With `changeSweepHours`, a narrowed walk also revisits a pull request
+  waiting behind a merge-queue entry, or with `pr.actionFirst` an auto-merge
+  skip, when its base branch's tip has moved, from one bounded read of the
+  tracked tips per pass. Before, such a pull request waited for the next full
+  walk (agent-board#1075).
+
+- A fix round the poll started whose run failed or pushed no new head is
+  counted toward `fixRounds` and the next fix round starts, instead of
+  stopping for the operator. A spent budget, the diagnostic round, a cancelled
+  run and an operator-directed round still stop (agent-board#1294).
 
 - With `pr.agentRecovery`, a draft still checkpointed at its continuation cap
   goes to re-planning triage rather than getting a fresh continuation budget.

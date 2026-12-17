@@ -1,6 +1,9 @@
 use crate::supervise::read;
 use anyhow::{Context, Result, ensure};
-use board_forge::poll::{self, State, bounds::FixBoundsSet};
+use board_forge::{
+    github::{Client, Transport},
+    poll::{self, Rest, State, bounds::FixBoundsSet},
+};
 use std::borrow::Cow;
 use std::{io::Write, path::PathBuf};
 
@@ -13,7 +16,7 @@ pub struct Poll {
     /// Repository-owned pools file (each pool's `tier`), from the same trusted checkout, needed only where fixPools or kindPools names a tier such as tier-1.
     #[arg(long, value_name = "FILE")]
     pub pools: Option<PathBuf>,
-    /// The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase, continuation or answer round and is left to the operator, nor does a fix round on the operator's comments start there. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. The policy step stays the boundary.
+    /// The caller's agentic-job bounds file for its `fix` kind (such as .github/agentic-job/fix.toml), from the same trusted checkout, never a dispatched head or workflow input: a pull request whose repository is outside its `repos` (unless push_to_pull_request_branch's `own_author` is the pull request's author), or whose head branch is outside its push_to_pull_request_branch `branches`, gets no fix, rebase, continuation or answer round and is left to the operator, nor does a fix round on the operator's comments start there. Repeatable: a pull request is inside where any one file admits both its repository and its head branch. With `ownerBranches`, that file's `own-branch-repos` accepts the listed head repositories' own branches without their default branch's acceptance file. The policy step stays the boundary.
     #[arg(long, value_name = "FILE")]
     pub fix_bounds: Vec<PathBuf>,
     /// Print the step a pass would take for each pull request and take none.
@@ -111,13 +114,32 @@ pub fn run(
     args: &Poll,
     board: impl FnOnce() -> Result<Option<board_core::Snapshot>>,
 ) -> Result<()> {
+    run_with_client(
+        args,
+        board,
+        || {
+            let client = Client::from_env()?;
+            Ok((client, Client::from_var("DISPATCH_TOKEN")))
+        },
+        time::OffsetDateTime::now_utc,
+        || std::io::stdout().lock(),
+    )
+}
+
+fn run_with_client<C: Rest + Transport, W: Write>(
+    args: &Poll,
+    board: impl FnOnce() -> Result<Option<board_core::Snapshot>>,
+    connect: impl FnOnce() -> Result<(C, Option<C>)>,
+    clock: impl FnOnce() -> time::OffsetDateTime,
+    output: impl FnOnce() -> W,
+) -> Result<()> {
     let value = args
         .config
         .as_deref()
         .map(crate::config::read)
         .transpose()?;
     let pools = args.pools.as_deref().map(read).transpose()?;
-    let now = time::OffsetDateTime::now_utc();
+    let now = clock();
     let (effective, mut policy) = configured(args, value.as_ref(), pools.as_ref(), now)?;
     policy.fix_bounds = FixBoundsSet::read(&args.fix_bounds)?;
     let args = &effective;
@@ -162,7 +184,7 @@ pub fn run(
                 .map(|item| item.identity.repository.clone()),
         );
     }
-    let client = board_forge::github::Client::from_env()?;
+    let (client, dispatcher) = connect()?;
     // Editable/stale Run text must not suppress the existing PR poll's duties.
     let preview_error = status_preview(
         &client,
@@ -171,7 +193,6 @@ pub fn run(
         &config.operator,
         &mut std::io::stderr().lock(),
     );
-    let dispatcher = board_forge::github::Client::from_var("DISPATCH_TOKEN");
     let apply = args.apply.then(|| poll::Apply {
         dispatcher: dispatcher.as_ref().unwrap_or(&client),
         workflow: args.dispatch_workflow.clone().unwrap_or_default(),
@@ -192,7 +213,7 @@ pub fn run(
         std::fs::write(path, serde_json::to_vec(&outcome.state.to_json())?)
             .with_context(|| format!("write {}", path.display()))?;
     }
-    let mut out = std::io::stdout().lock();
+    let mut out = output();
     let prefix = if args.apply { "" } else { "[dry-run] " };
     for (index, line) in outcome.lines.iter().enumerate() {
         write_decision(&mut out, prefix, line, outcome.stalled_heads.get(&index))?;
@@ -221,6 +242,9 @@ pub fn run(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod overlap_preview;
 
 /// Diagnostics and receipts share stdout; only receipt data may emit the delimiter.
 pub(crate) fn escape_stalled_head_delimiter(text: &str) -> Cow<'_, str> {

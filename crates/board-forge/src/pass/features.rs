@@ -188,7 +188,21 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
             poll::POLL_OPTIONS.contains(&name.as_str()),
             "unknown PR option {name}"
         );
-        if default == false && name != "directionFirst" {
+        if default == false
+            && !matches!(
+                name.as_str(),
+                "directionFirst"
+                    | "recoverAutoMergeQueue"
+                    | "baseFailures"
+                    | "stopRepeatedEmpty"
+                    | "landableFirst"
+                    | "fixRecommendations"
+                    | "waitRunnerTimeouts"
+                    | "runReports"
+                    | "expireQueuedFixes"
+                    | "expireQueuedReviews"
+            )
+        {
             catalog.insert(format!("pr.{name}"), Bool);
         }
     }
@@ -234,8 +248,30 @@ pub(super) fn classify(source: &Value) -> Result<Off> {
         off.legacy.classify(source, name, activation);
     }
     if !forgejo {
-        off.display_only
-            .classify(source, "holds.memoEpicActivity".to_owned(), Bool);
+        for name in [
+            "holds.memoEpicActivity",
+            "maintain.today",
+            "operatorIntakeFirst",
+            "stopOnAuthenticationLoss",
+            "pr.baseFailures",
+            "pr.expireQueuedFixes",
+            "pr.expireQueuedReviews",
+            "pr.fixRecommendations",
+            "pr.landableFirst",
+            "pr.recoverAutoMergeQueue",
+            "pr.runReports",
+            "pr.stopRepeatedEmpty",
+            "pr.waitRunnerTimeouts",
+            "promote.carryRebasedApproval",
+            "promote.retryTransport",
+            "replanIndependentPr",
+            "retryTransport",
+        ] {
+            off.display_only.classify(source, name.to_owned(), Bool);
+        }
+        for name in ["pr.stopLapses", "pr.rebaseBehind"] {
+            off.display_only.classify(source, name.to_owned(), Positive);
+        }
     }
     Ok(off)
 }
@@ -258,6 +294,7 @@ mod tests {
         assert!(github.unconfigured.contains("reuseGraphqlItems"));
         assert!(github.unconfigured.contains("pr.agentRecovery"));
         assert!(github.unconfigured.contains("pr.reviewTurn"));
+        assert!(!github.unconfigured.contains("replanIndependentPr"));
         let configured = classify(&json!({"pr": {"reviewTurn": {}}})).unwrap().legacy;
         assert!(!configured.unconfigured.contains("pr.reviewTurn"));
         assert!(!configured.disabled.contains("pr.reviewTurn"));

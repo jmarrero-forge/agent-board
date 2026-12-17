@@ -52,6 +52,29 @@ and the [prompt and policy migration audit](#prompt-and-policy-migration-audit) 
 [maintain](pass/maintain.md), [daily sessions](pass/daily-sessions.md) and
 [the weekly sweep](pass/weekly-sweep.md).
 
+### Change-driven epic replans
+
+With [`changeSweepHours`](pass/change-walk.md#change-driven-pull-request-walk),
+stage 3 can skip re-reading an epic's comment thread when a previous full
+decision found its plan applied and nothing left to replan. The live epic
+listing and complete sub-issue census map stage 0 changes to their epics,
+including closed children and children in other repositories. For items
+outside the diff scope, the live version is the change detector. The Project
+read still detects membership and field edits that don't update the issue.
+A missing or too-recent version, incomplete or ambiguous relationship, or
+unread diff for a repository in scope never counts as unchanged. A missing
+store also forces a fresh decision, even for epics outside the diff scope.
+
+The idle result expires after `changeSweepHours` from the last full decision,
+not from the last time it was reused. Backstop reads take the existing epic
+stage's request share. Epics already verified idle can stay cheap on later
+passes while those not reached remain due. Verified observations live in
+trusted `state`, not in the `store`, and don't survive a scope reset. Neither
+the diff nor the idle observation can authorize any action. Apply, recovery,
+run completion, direction changes, cooldowns, and fresh pre-action checks
+still take the ordinary path. With `epics.heldPlanHours`, even an idle epic
+can become due on a timer, so its comment thread is always read.
+
 ## What the operator sees
 
 [The holds snapshot](pass/holds.md), [needs you](pass/needs-you.md), [today](pass/today.md),
@@ -82,7 +105,7 @@ not migrated by this change:
 | `pass/forgejo/epics.rs`: Forgejo planning task | Planning procedure remains built in; `guidance` is not yet supported on Forgejo. Migration there is deferred rather than silently accepting an unsupported mapping. |
 | `pass/revisit.rs`, `pass/forgejo.rs`, `pass/sweep.rs`: revisit/sweep tasks | Evidence, close/plan/question and epic-attachment guidance remain built in. Feature controls select work, not caller prose. |
 | `pass/maintain.rs`: digest task and `PLAN_PLACEHOLDER` | Digest format, assessment and reply-drafting instructions remain built in; caller config selects the digest, not its editorial policy. |
-| `poll.rs`: continuation, rebase, fix, queue-diagnostic and review tasks | Remaining task procedure should use repository or midstream guidance. Existing poll settings choose routing and bounds, not replacement prompts. |
+| `poll.rs` and `poll/`: continuation, rebase, fix, queue-diagnostic and review tasks | Remaining task procedure should use repository or midstream guidance. Existing poll settings choose routing and bounds, not replacement prompts. |
 | `pass/holds.rs`: hold/inbox asks and recommendations | Derived review/promotion/approval and digest wording remains built in. It describes controller decisions, not agent instructions; separate presentation policy from schemas and action identities before moving any of it. |
 
 Neutral protocol text stays: plan/verdict fences and schemas, receipt markers,
@@ -111,13 +134,23 @@ whose head is our fork's `bot/` branch, its brief ending with "Do not comment
 on the pull request or anywhere else upstream." A fix run rewrites that
 branch in place. The pass starts an
 accepted fix plan as it starts an implement plan, without the overlap,
-stacking and work-repository checks, which are about issues. It holds the
-plan for the operator unless `--fix-bounds` is given and admits the pull
-request's repository and head branch, the pull request is open and the bot's
-from a head it may push to (its fork, or a `pr.headOwners` repository),
-labelled neither `hold` nor `needs-human`, with no run in flight on it, and
-the brief carries that sentence (a check of the plan, not of what the run
-does). It reads the pull request again just before its first write, and then
+stacking and work-repository checks, which are about issues. If the brief
+lacks that sentence or the target pull request reads as closed or merged
+in a repository read as public, the pass treats the fix plan as stale; a
+closed or merged one elsewhere holds as before. With `triage` it supersedes the plan
+on the original issue using ordinary triage limits, asking it to plan only
+what remains. Without `triage`, or if a replacement was already requested
+for that target on this issue, the pass skips the stale plan without a hold.
+With `pr.ownSpaceOnly`, it holds a stale plan on an issue outside our own
+space for the operator rather than writing there.
+It neither falls back to an older plan nor writes to the target pull request.
+An unreadable state does not make a plan stale.
+
+A fix start still needs `--fix-bounds` admitting the pull request's
+repository and head branch, an open pull request authored by the bot from
+a head it may push to (its fork, or a `pr.headOwners` repository), neither
+`hold` nor `needs-human`, and no run in flight. It reads the pull request
+again just before its first write, and then
 checks `pr.ownerBranches` and the same fail-closed associated-PR guard as
 stage 2: every open PR sharing the head must be in a followed repository.
 It charges the next stage 2 fix round in our own space. For upstream work,

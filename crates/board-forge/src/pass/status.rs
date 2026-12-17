@@ -190,12 +190,18 @@ impl<'a, C: Rest + Transport + crate::github::GraphQl> Scheduler<'a, C> {
             return Ok(());
         };
         let github = self.github(board);
-        // A snapshot is all-or-nothing. Its size is only known while reading;
-        // if admission stops mid-read, discard it before deriving or writing
-        // anything. Forge/decoding errors remain errors, not budget deferrals.
+        // Discard the snapshot before deriving or writing anything if admission
+        // stops mid-read or GitHub cannot execute even the smallest membership
+        // page. Other snapshot failures still fail Status.
         let snapshot = match github.snapshot().await {
             Ok(snapshot) => snapshot,
             Err(error) if self.read_deferred(&error) => return Ok(()),
+            Err(error) if error.is::<crate::github::MembershipRetriesExhausted>() => {
+                self.line(format!(
+                    "status deferred: {error:#}; board snapshot discarded"
+                ));
+                return Ok(());
+            }
             Err(error) => return Err(error.context("reading the whole board")),
         };
         // What scheduling read is reused, and what it failed to read, which
@@ -219,7 +225,16 @@ impl<'a, C: Rest + Transport + crate::github::GraphQl> Scheduler<'a, C> {
         }
         let pulls = "the open issues' pull requests could not be read";
         let open = match self.board.take() {
-            Some(read) => read,
+            Some(mut read) => {
+                if let Some(read) = &mut read {
+                    self.client
+                        .bounds
+                        .deferred_handoffs
+                        .borrow()
+                        .mark_unknown(&mut read.items);
+                }
+                read
+            }
             None => {
                 let read = self.board();
                 if read.as_ref().is_err_and(|error| self.read_deferred(error)) {
@@ -635,6 +650,152 @@ mod tests {
                 Some(Promotion::Unknown),
                 "limit {limit}"
             );
+        }
+    }
+
+    #[test]
+    fn promotion_handoff_transport_exhaustion_defers_only_with_retry_enabled() {
+        use crate::github::{ReadTransportExhausted, TransientTransport};
+
+        const REPO: &str = "cgwalters-forge/composefs-rs";
+        let (mut replay, mut config) = crate::promote::tests::handoff_scenario();
+        replay.requests.push(json!({
+            "request": {"get": format!("{API_ROOT}repos/{REPO}/issues/30/timeline?per_page=100&page=1")},
+            "answer": {"status": 200, "body": [{"event": "cross-referenced", "source": {"issue": {
+                "html_url": format!("https://github.com/{REPO}/pull/33"), "pull_request": {}
+            }}}]}
+        }));
+
+        struct UnreadablePull<'a> {
+            replay: &'a Replay,
+            retried: bool,
+            reads: Cell<usize>,
+        }
+
+        impl Rest for UnreadablePull<'_> {
+            fn get(&self, url: &str, validator: Option<(&str, &str)>) -> Result<RestResponse> {
+                if url.ends_with("/pulls/33") {
+                    self.reads.set(self.reads.get() + 1);
+                    let error = anyhow::Error::from(TransientTransport);
+                    return Err(if self.retried {
+                        error.context(ReadTransportExhausted)
+                    } else {
+                        error
+                    });
+                }
+                self.replay.get(url, validator)
+            }
+
+            fn send(&self, method: &str, url: &str, body: &Value) -> Result<(u16, Value)> {
+                self.replay.send(method, url, body)
+            }
+        }
+
+        impl Transport for UnreadablePull<'_> {
+            fn graphql(&self, query: &str, vars: Value) -> Result<Value> {
+                Transport::graphql(self.replay, query, vars)
+            }
+        }
+
+        for enabled in [false, true] {
+            config.retry_transport = enabled;
+            let client = UnreadablePull {
+                replay: &replay,
+                retried: enabled,
+                reads: Cell::new(0),
+            };
+            let mut items = [30, 31]
+                .map(|n| crate::pass::tests::facts(REPO, n, "2026-10-23T00:00:00Z"))
+                .into_iter()
+                .map(|facts| (key(&facts.issue), facts))
+                .collect::<BTreeMap<_, _>>();
+            let mut recheck = items.clone();
+            let mut deferred = crate::promote::handoff::Deferred::default();
+            let mut enrich = |items: &mut BTreeMap<String, Facts>| {
+                crate::promote::handoff::enrich_with_deferred(
+                    &client,
+                    &config,
+                    items,
+                    &mut deferred,
+                )
+            };
+            let result = enrich(&mut items);
+            if enabled {
+                assert_eq!(
+                    result.unwrap(),
+                    [format!(
+                        "promotion handoff deferred: {REPO}#33: {ReadTransportExhausted}"
+                    )]
+                );
+                assert!(enrich(&mut recheck).unwrap().is_empty());
+                let mut cached = BoardRead {
+                    options: vec![],
+                    items: recheck.clone(),
+                };
+                let old = cached.items.get_mut(&format!("{REPO}#30")).unwrap();
+                old.promotion = Some(Promotion::Merged);
+                let ours = Ours {
+                    operator: &config.operator,
+                    bot: &config.bot,
+                    stale_before: None,
+                };
+                let status = |read: &BoardRead, n| {
+                    let item = serde_json::from_value(json!({
+                        "identity": read.items[&format!("{REPO}#{n}")].issue,
+                        "title": "Source", "state": "open", "status": "Todo",
+                        "priority": null, "turn": null,
+                        "fields_complete": true, "content_kind": "issue"
+                    }))
+                    .unwrap();
+                    derive(&item_facts(
+                        &item,
+                        Some(&BTreeMap::new()),
+                        Some(read),
+                        &ours,
+                    ))
+                    .map(|change| change.to)
+                };
+                assert_eq!(status(&cached, 30), Some(Done));
+                deferred.mark_unknown(&mut cached.items);
+                assert_eq!(status(&cached, 30), None);
+                assert_eq!(status(&cached, 31), Some(InProgress));
+                for read in [items, recheck] {
+                    assert_eq!(
+                        read[&format!("{REPO}#30")].promotion,
+                        Some(Promotion::Unknown)
+                    );
+                    assert!(matches!(
+                        read[&format!("{REPO}#31")].promotion,
+                        Some(Promotion::Open(_))
+                    ));
+                }
+            } else {
+                assert!(result.unwrap_err().is::<TransientTransport>());
+            }
+            assert_eq!(client.reads.get(), 1);
+
+            if enabled {
+                // Spend the last request on #33; the budget stop at #34
+                // still needs to report which earlier handoff was deferred.
+                let bounds =
+                    Bounds::new(WRITE_RESERVE + 4, Instant::now() + Duration::from_secs(60));
+                let budgeted = Budget {
+                    inner: &client,
+                    bounds: &bounds,
+                };
+                let mut items = [30, 31]
+                    .map(|n| crate::pass::tests::facts(REPO, n, "2026-10-23T00:00:00Z"))
+                    .into_iter()
+                    .map(|facts| (key(&facts.issue), facts))
+                    .collect();
+                assert_eq!(
+                    crate::promote::handoff::enrich(&budgeted, &config, &mut items).unwrap(),
+                    [
+                        "promotion handoff deferred: budget".into(),
+                        format!("promotion handoff deferred: {REPO}#33: {ReadTransportExhausted}"),
+                    ]
+                );
+            }
         }
     }
 
@@ -1341,6 +1502,16 @@ mod tests {
                     report.lines
                 );
                 assert!(
+                    report.lines.iter().any(|line| {
+                        line.starts_with("schedule: claude under pace; no start:")
+                            && line.ends_with(
+                                "; 0 candidate(s) deferred; 1 candidate decision(s) incomplete",
+                            )
+                    }),
+                    "{case}: {:#?}",
+                    report.lines
+                );
+                assert!(
                     !report
                         .lines
                         .iter()
@@ -1396,6 +1567,7 @@ mod tests {
     }
 
     const REFUSED_PAGE: &str = "point-budget-exhausted";
+    const FAILED_PAGE: &str = "execution-failed";
 
     impl Board {
         /// The recorded board items.
@@ -1457,6 +1629,11 @@ mod tests {
         fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
             if variables["cursor"] == REFUSED_PAGE {
                 return crate::github::response_data(json!({"errors": [{"type": "RATE_LIMITED"}]}));
+            }
+            if variables["cursor"] == FAILED_PAGE {
+                assert!(query.contains("items(first:"));
+                return crate::github::response_data(json!({"errors": [{"type": "UNKNOWN",
+                    "message": "Something went wrong while executing your query."}]}));
             }
             if query.starts_with("mutation") {
                 if let Some(kind) = self.refuse_second_mutation
@@ -1701,7 +1878,7 @@ mod tests {
 
     #[test]
     fn status_defers_only_a_primary_graphql_refusal() {
-        for (kind, deferred) in [("RATE_LIMITED", true), ("RATE_LIMIT", false)] {
+        for kind in ["RATE_LIMITED", "RATE_LIMIT", "UNKNOWN"] {
             let board = Board {
                 replay: replay(),
                 since: BTreeMap::new(),
@@ -1713,13 +1890,19 @@ mod tests {
                 &board,
                 &config(),
                 State::default(),
-                (Mode::Local, Limits::default()),
+                (
+                    Mode::Local,
+                    Limits {
+                        writes: Some(2),
+                        ..Limits::default()
+                    },
+                ),
                 board.replay.now,
             ))
             .unwrap();
             assert_eq!(board.writes.borrow().len(), 1);
-            assert!(report.spent.rate_limited);
-            if deferred {
+            assert_eq!(report.spent.rate_limited, kind != "UNKNOWN");
+            if kind == "RATE_LIMITED" {
                 assert_eq!(report.failures, 0);
                 assert_eq!(
                     stage(&report)[1..],
@@ -1728,13 +1911,25 @@ mod tests {
                         "status deferred: GitHub's GraphQL points are exhausted; 35 change(s) wait for the next pass"
                     ]
                 );
-            } else {
+            } else if kind == "RATE_LIMIT" {
                 assert_eq!(report.failures, 1);
                 assert!(
                     report
                         .lines
                         .iter()
                         .any(|line| line.starts_with("rate-limited:"))
+                );
+            } else {
+                assert_eq!(report.failures, 1);
+                assert!(
+                    stage(&report)
+                        .iter()
+                        .any(|line| line.contains("GitHub GraphQL: UNKNOWN:"))
+                );
+                assert!(
+                    !stage(&report)
+                        .iter()
+                        .any(|line| line.starts_with("status deferred:"))
                 );
             }
         }
@@ -1802,6 +1997,109 @@ mod tests {
                 .unwrap()
             });
         }
+    }
+
+    #[test]
+    fn status_membership_retry_exhaustion_and_budget_leave_no_writes() {
+        let mut replay = replay();
+        let first_page = replay
+            .requests
+            .iter_mut()
+            .find_map(|entry| entry["answer"].pointer_mut("/data/node/items"))
+            .unwrap();
+        assert!(!first_page["nodes"].as_array().unwrap().is_empty());
+        first_page["pageInfo"] = json!({"hasNextPage": true, "endCursor": FAILED_PAGE});
+        let board = Board {
+            replay,
+            since: BTreeMap::new(),
+            writes: RefCell::new(vec![]),
+            refuse_second_mutation: None,
+        };
+        let config = config();
+        let now = board.replay.now;
+        let pass = |limit| {
+            block(run_within(
+                &board,
+                &board,
+                &config,
+                (State::default(), Mode::Local, Limits::default(), now),
+                &Bounds::new(limit, Instant::now() + Duration::from_secs(60)),
+            ))
+            .unwrap()
+        };
+        let spent = |report: &Report| report.spent.by_stage[Stage::Status as usize];
+        let terminal = pass(PASS_REQUEST_LIMIT);
+        assert_eq!(spent(&terminal), 7); // Schema, first page, and all four attempts.
+        assert_eq!(terminal.failures, 0, "{:?}", terminal.lines);
+        assert!(terminal.failed_operations.is_empty());
+        assert!(!terminal.spent.rate_limited);
+        let lines = stage(&terminal);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(
+            "status deferred: GitHub membership retries exhausted (page size 12, cursor set: true):"
+        ));
+        assert!(lines[0].contains("GitHub GraphQL: UNKNOWN:"));
+        assert!(lines[0].ends_with("; board snapshot discarded"));
+        assert!(board.writes.borrow().is_empty());
+        let deferred = pass(terminal.spent.requests - 2 + WRITE_RESERVE);
+        assert_eq!(spent(&deferred), 5);
+        assert_eq!(deferred.failures, 0, "{:?}", deferred.lines);
+        assert_eq!(stage(&deferred), ["status deferred: budget"]);
+        assert!(board.writes.borrow().is_empty());
+
+        // A fresh recording must keep the classification, not just its text.
+        let recorder = crate::pass::Recorder::new(&board);
+        let preview = |client: &Replay| {
+            block(run(
+                client,
+                client,
+                &config,
+                State::default(),
+                (Mode::Preview, Limits::default()),
+                now,
+            ))
+            .unwrap()
+        };
+        block(run(
+            &recorder,
+            &recorder,
+            &config,
+            State::default(),
+            (Mode::Preview, Limits::default()),
+            now,
+        ))
+        .unwrap();
+        let fixture = serde_json::from_str(&recorder.fixture(now).unwrap()).unwrap();
+        let replayed = preview(&Replay::from_json(&fixture).unwrap());
+        assert_eq!(spent(&replayed), 7);
+        assert_eq!(replayed.failures, 0, "{:?}", replayed.lines);
+        assert_eq!(stage(&replayed), stage(&terminal));
+    }
+
+    #[test]
+    fn status_schema_execution_error_still_fails_the_pass() {
+        let mut replay = replay();
+        let schema_answer = replay
+            .requests
+            .iter_mut()
+            .map(|entry| &mut entry["answer"])
+            .find(|answer| answer.pointer("/data/node/fields/nodes").is_some())
+            .unwrap();
+        *schema_answer = json!({(EXECUTION_FAILED): true, "error": "GitHub GraphQL: UNKNOWN: schema read failed"});
+        let report = block(run(
+            &replay,
+            &replay,
+            &config(),
+            State::default(),
+            (Mode::Local, Limits::default()),
+            replay.now,
+        ))
+        .unwrap();
+        assert_eq!(report.failures, 1, "{:?}", report.lines);
+        let lines = stage(&report);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("status error: reading the whole board:"));
+        assert!(lines[0].ends_with("GitHub GraphQL: UNKNOWN: schema read failed"));
     }
 
     #[test]
